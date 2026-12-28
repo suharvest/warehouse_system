@@ -1556,6 +1556,122 @@ class TestMCPStockOutDefaultReason:
         assert resp2["ok"] is True
         assert captured["args"] == ("螺母 M4", 1, "sell")
 
+    def test_ambiguous_sku_candidate_displays_canonical_material_name(self):
+        """SKU 条目命中为候选时（如 ELC-CM4），播报与卡片 name 必须展示物料名而非重复 SKU。"""
+        warehouse_mcp = _import_warehouse_mcp()
+        raw_cands = [
+            {
+                "name": "螺母 M4", "score": 95.0, "entity_type": "material", "entity_id": 1,
+                "extra": {"sku": "MCH-NUT-M4", "canonical_name": "螺母 M4", "variants": []},
+            },
+            {
+                "name": "ELC-CM4", "score": 93.3, "entity_type": "material", "entity_id": 2,
+                "extra": {"sku": "ELC-CM4", "canonical_name": "树莓派 CM4 模组", "variants": []},
+            },
+            {
+                "name": "螺栓 M4x12", "score": 92.9, "entity_type": "material", "entity_id": 3,
+                "extra": {"sku": "MCH-BOLT-M4", "canonical_name": "螺栓 M4x12", "variants": []},
+            },
+        ]
+        for op in ("stock_out", "query_stock", "resolve_name"):
+            payload = (
+                {"confident": False, "candidates": raw_cands}
+                if op == "resolve_name"
+                else {"success": False, "error": "ambiguous_name", "candidates": raw_cands}
+            )
+            wrapped = warehouse_mcp._wrap_response(op, payload)
+            assert wrapped["say_kind"] == "ask"
+            assert "树莓派 CM4 模组（ELC-CM4）" in wrapped["say"]
+            assert "ELC-CM4（ELC-CM4）" not in wrapped["say"]
+            names = [c["name"] for c in wrapped["data"]["candidates"]]
+            assert names == ["螺母 M4", "树莓派 CM4 模组", "螺栓 M4x12"]
+            assert wrapped["data"]["candidates"][1]["sku"] == "ELC-CM4"
+
+        # resolve_name 精确命中 SKU 条目时也展示物料名
+        resolved = warehouse_mcp._wrap_response("resolve_name", {
+            "confident": True,
+            "best_match": raw_cands[1],
+            "candidates": [raw_cands[1]],
+        })
+        assert resolved["data"]["name"] == "树莓派 CM4 模组"
+        assert resolved["say"] == "我识别为树莓派 CM4 模组。"
+
+    def test_stock_out_m4_ambiguity_e2e_blocks_deduction_and_shows_names(
+            self, monkeypatch, admin_client, default_warehouse_id):
+        """端到端复现 J4012 现场：出库 'M四' 不得静默扣减 '螺母 M4'，应返回多候选消歧且展示真实物料名。"""
+        from db import get_engine
+        from metadata import batches as _t_batches, materials as _t_materials
+
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        inserted_mids = []
+        nut_mid = None
+        with eng.begin() as conn:
+            nut_mid = conn.execute(_t_materials.insert().values(
+                name="螺母 M4", sku=f"MCH-NUT-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(nut_mid)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BNUT-{tag}", material_id=nut_mid,
+                quantity=10, initial_quantity=10, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="A-01", tenant_id=1,
+            ))
+            bolt_mid = conn.execute(_t_materials.insert().values(
+                name="螺栓 M4x12", sku=f"MCH-BOLT-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(bolt_mid)
+            cm4_mid = conn.execute(_t_materials.insert().values(
+                name="树莓派 CM4 模组", sku="ELC-CM4", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(cm4_mid)
+
+        from app import get_fuzzy_matcher
+        get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+        warehouse_mcp = _import_warehouse_mcp()
+        from providers.default import DefaultProvider
+
+        class _TestClientProvider(DefaultProvider):
+            def __init__(self):
+                self.max_results = 10
+
+            def http_post(self, path, payload=None):
+                r = admin_client.post(f"/api{path}", json=payload or {})
+                return r.json()
+
+        monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _TestClientProvider())
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", lambda *a, **k: (None, None))
+        try:
+            fn = getattr(warehouse_mcp.stock_out, "fn", warehouse_mcp.stock_out)
+            resp = asyncio.run(fn(product_name="M四", quantity=1))
+            assert resp["ok"] is False
+            assert resp["executed"] is False
+            assert resp["say_kind"] == "ask"
+            assert "螺母 M4" in resp["say"]
+            assert "树莓派 CM4 模组（ELC-CM4）" in resp["say"]
+            assert "ELC-CM4（ELC-CM4）" not in resp["say"]
+            assert "螺栓 M4x12" in resp["say"]
+            # 确认数据库库存零扣减
+            from sqlalchemy import select as _select
+            with eng.connect() as conn:
+                qty = conn.execute(
+                    _select(_t_batches.c.quantity).where(_t_batches.c.material_id == nut_mid)
+                ).scalar_one()
+            assert qty == 10
+        finally:
+            with eng.begin() as conn:
+                if nut_mid is not None:
+                    conn.execute(_t_batches.delete().where(_t_batches.c.material_id == nut_mid))
+                if inserted_mids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
+            get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
 
 class TestMCPDomainVocabulary:
     """只读领域词表暴露：tool + resource，去重/排序/limit/租户隔离，严禁外联 OVS。"""

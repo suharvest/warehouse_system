@@ -193,11 +193,12 @@ class DefaultProvider(BaseProvider):
             return extra.get("variant") or "/".join(extra.get("variants") or [])
 
         def _fmt(c):
+            disp_name = (c.get("extra") or {}).get("canonical_name") or c["name"]
             spec = _spec_of(c)
             if spec:
-                return f"{c['name']}（{spec}）"
+                return f"{disp_name}（{spec}）"
             sku = (c.get("extra") or {}).get("sku", "")
-            return f"{c['name']}（SKU: {sku}）" if sku else c["name"]
+            return f"{disp_name}（SKU: {sku}）" if sku and sku != disp_name else disp_name
 
         # 精确查询成功时，仍需检查是否存在同名多条（精确匹配只返回第一条）
         if "error" not in data:
@@ -257,12 +258,15 @@ class DefaultProvider(BaseProvider):
                 candidates = resolve_result.get("candidates", [])
                 if candidates:
                     def _fmt_candidate(c):
+                        disp_name = (c.get("extra") or {}).get("canonical_name") or c["name"]
                         spec = _spec_of(c)
                         score = c["score"]
                         if spec:
-                            return f"{c['name']}（{spec}，{score}分）"
+                            return f"{disp_name}（{spec}，{score}分）"
                         sku = c.get("extra", {}).get("sku", "")
-                        return f"{c['name']}（SKU: {sku}，{score}分）" if sku else f"{c['name']}（{score}分）"
+                        if sku and sku != disp_name:
+                            return f"{disp_name}（SKU: {sku}，{score}分）"
+                        return f"{disp_name}（{score}分）"
                     ranked = [_fmt_candidate(c) for c in candidates[:5]]
                     return {
                         "success": False,

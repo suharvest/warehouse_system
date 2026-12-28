@@ -5002,7 +5002,10 @@ async def stock_in(
                 if row:
                     product_name = row.name
         elif result['candidates']:
-            names = [c['name'] for c in result['candidates'][:5]]
+            names = [
+                (c.get('extra') or {}).get('canonical_name') or c['name']
+                for c in result['candidates'][:5]
+            ]
             return StockInResponse(
                 success=False,
                 error="ambiguous_name",
@@ -5239,7 +5242,10 @@ async def stock_out(
                 if row:
                     product_name = row.name
         elif result['candidates']:
-            names = [c['name'] for c in result['candidates'][:5]]
+            names = [
+                (c.get('extra') or {}).get('canonical_name') or c['name']
+                for c in result['candidates'][:5]
+            ]
             return StockOutResponse(
                 success=False, error="ambiguous_name",
                 message=f"无法确定产品 '{product_name}'，候选：{', '.join(names)}",

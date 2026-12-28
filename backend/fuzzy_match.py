@@ -463,7 +463,10 @@ class FuzzyMatcher:
             return False
         if len(candidates) == 1:
             return best["score"] >= 75.0
-        if best["score"] >= 95.0:
+        # 只有精确匹配（score >= 100.0 且严格高于次优，上面已排除平分）才跳过 gap 检查；
+        # 非精确的短串子串命中（如 "M4" 命中 "螺母 M4" 得 95.0）若同时存在相近的
+        # 次优候选（如 93.3 / 92.9），必须经过 gap > 5.0 校验才能判 confident。
+        if best["score"] >= 100.0:
             return True
         gap = best["score"] - candidates[1]["score"]
         if best["score"] >= 90.0:

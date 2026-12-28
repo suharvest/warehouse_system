@@ -400,3 +400,66 @@ class TestSpokenSpecFuzzyResolution:
                     conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
                 if isolated_wh is not None:
                     conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))
+
+    def test_short_substring_ambiguity_is_not_confident(self, admin_client):
+        """回归：'M4'/'M四' 命中短名 '螺母 M4' 得 95.0 且存在 93.3/92.9 竞争候选时，
+        绝不能盲短路判 confident=True；精确 '螺母 M4'/'螺母 M四' 仍应 confident=True。"""
+        from db import get_engine
+        from metadata import materials as _t_materials, warehouses as _t_warehouses
+
+        tag = uuid.uuid4().hex[:6]
+        catalog = [
+            ("螺母 M4", f"MCH-NUT-{tag}"),
+            ("螺栓 M4x12", f"MCH-BOLT-{tag}"),
+            ("树莓派 CM4 模组", "ELC-CM4"),
+        ]
+        eng = get_engine()
+        seeded_ids = []
+        isolated_wh = None
+        try:
+            with eng.begin() as conn:
+                res = conn.execute(_t_warehouses.insert().values(
+                    slug=f"m4-ambig-{tag}", name=f"M4歧义测试仓-{tag}",
+                    is_default=0, is_disabled=0, tenant_id=1,
+                ))
+                isolated_wh = res.inserted_primary_key[0]
+                for name, sku in catalog:
+                    r = conn.execute(_t_materials.insert().values(
+                        name=name, sku=sku, category="T", quantity=0,
+                        unit="pcs", safe_stock=0, location="",
+                        warehouse_id=isolated_wh, tenant_id=1, is_disabled=0,
+                    ))
+                    seeded_ids.append(r.inserted_primary_key[0])
+
+            matcher = _fresh_matcher()
+            matcher.invalidate_cache(entity_type="material")
+
+            for q in ("M4", "M四"):
+                res = matcher.resolve(q, entity_type="material", warehouse_id=isolated_wh)
+                assert res["confident"] is False, f"{q!r} 存在多候选竞争，不应判 confident: {res}"
+                assert len(res["candidates"]) >= 3
+                assert res["candidates"][0]["score"] == 95.0
+                assert res["candidates"][0]["extra"]["canonical_name"] == "螺母 M4"
+                cnames = [c["extra"]["canonical_name"] for c in res["candidates"]]
+                assert "螺栓 M4x12" in cnames
+                assert "树莓派 CM4 模组" in cnames
+
+            # 精确匹配（100.0 且无平分）仍应直接 confident=True
+            for q in ("螺母 M4", "螺母 M四"):
+                res = matcher.resolve(q, entity_type="material", warehouse_id=isolated_wh)
+                assert res["confident"] is True, f"精确查询 {q!r} 应为 confident: {res}"
+                assert res["best_match"]["name"] == "螺母 M4"
+                assert res["best_match"]["score"] == 100.0
+
+            # 边界单测：单候选 >= 75.0 仍 confident；95.0 分差 > 5.0 仍 confident
+            assert matcher._judge_confident([{"score": 75.0}]) is True
+            assert matcher._judge_confident([{"score": 95.0}, {"score": 93.3}]) is False
+            assert matcher._judge_confident([{"score": 95.0}, {"score": 89.5}]) is True
+            assert matcher._judge_confident([{"score": 100.0}, {"score": 96.0}]) is True
+            assert matcher._judge_confident([{"score": 100.0}, {"score": 100.0}]) is False
+        finally:
+            with eng.begin() as conn:
+                if seeded_ids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
+                if isolated_wh is not None:
+                    conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))

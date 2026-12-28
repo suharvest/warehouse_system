@@ -536,7 +536,7 @@ def _fmt_candidate_say(c: dict) -> str:
     sku = c.get("sku") or ""
     if spec:
         n += f"（{spec}）"
-    elif sku:
+    elif sku and sku != n:
         n += f"（{sku}）"
     stock = c.get("stock")
     if stock is not None:
@@ -622,8 +622,11 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         for c in (resp.get("candidates") or [])[:limit]:
             extra = c.get("extra") or {}
             spec = extra.get("variant") or "/".join(extra.get("variants") or [])
+            # SKU / name+variant 组合索引条目的 c["name"] 可能是纯 SKU（如 "ELC-CM4"），
+            # 优先取 extra.canonical_name 展示真实物料名，避免播报成 "ELC-CM4（ELC-CM4）"。
+            name = extra.get("canonical_name") or c.get("name", "")
             out.append({
-                "name": c.get("name", ""),
+                "name": name,
                 "sku": extra.get("sku", "") or c.get("sku", ""),
                 "spec": spec or "",
                 "score": c.get("score"),
@@ -871,8 +874,9 @@ def _wrap_response(operation: str, resp: dict) -> dict:
     elif operation == "resolve_name":
         if resp.get("confident") and resp.get("best_match"):
             best = resp["best_match"]
-            say = f"我识别为{best.get('name', '')}。"
-            data = {"name": best.get("name")}
+            best_name = (best.get("extra") or {}).get("canonical_name") or best.get("name", "")
+            say = f"我识别为{best_name}。"
+            data = {"name": best_name}
         elif resp.get("candidates"):
             candidates = _candidates()
             data["candidates"] = candidates
