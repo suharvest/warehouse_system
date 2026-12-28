@@ -41,9 +41,144 @@ _CN_DIGIT_RUN = re.compile(
     r'(?<![十百千万亿])[零〇一幺二三四五六七八九]{3,}(?![十百千万亿])'
 )
 
+# 与 mcp/providers/normalize.py 保持完全对称（tests/test_query_normalization.py 锁定）。
+_SPOKEN_DIGIT_MAP = {
+    "零": 0, "〇": 0, "一": 1, "幺": 1, "二": 2, "两": 2, "三": 3,
+    "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_SPOKEN_UNIT_VALS = {"十": 10, "百": 100, "千": 1000}
+
+
+def _cn_num_to_int(s: str):
+    if not s:
+        return None
+    if all(c in _SPOKEN_DIGIT_MAP for c in s):
+        return int("".join(str(_SPOKEN_DIGIT_MAP[c]) for c in s))
+    total, cur = 0, 0
+    last_unit = 0
+    zero_seen = False
+    for c in s:
+        if c in _SPOKEN_DIGIT_MAP:
+            d = _SPOKEN_DIGIT_MAP[c]
+            if d == 0:
+                zero_seen = True
+                cur = 0
+            else:
+                cur = d
+        elif c in _SPOKEN_UNIT_VALS:
+            u = _SPOKEN_UNIT_VALS[c]
+            total += (cur if cur else 1) * u
+            cur = 0
+            last_unit = u
+            zero_seen = False
+        else:
+            return None
+    if cur and not zero_seen and last_unit >= 100:
+        total += cur * (last_unit // 10)
+    else:
+        total += cur
+    return total
+
+
+def _cn_num_to_str(s: str):
+    if not s:
+        return None
+    if "点" in s:
+        ip_raw, fp_raw = s.split("点", 1)
+        ip = _cn_num_to_int(ip_raw)
+        if ip is None or not fp_raw:
+            return None
+        if all(c in _SPOKEN_DIGIT_MAP for c in fp_raw):
+            fp = "".join(str(_SPOKEN_DIGIT_MAP[c]) for c in fp_raw)
+        else:
+            fp_int = _cn_num_to_int(fp_raw)
+            if fp_int is None:
+                return None
+            fp = str(fp_int)
+        return f"{ip}.{fp}"
+    val = _cn_num_to_int(s)
+    return None if val is None else str(val)
+
+
+_CN_X_CN_RE = re.compile(
+    r"([零〇一幺二两三四五六七八九十]{1,3})\s*[xX乘×]\s*"
+    r"(零点?[零〇一幺二三四五六七八九十]{1,4}"
+    r"|[零〇一幺二两三四五六七八九十]{1,3}点[零〇一幺二三四五六七八九十]{1,4}"
+    r"|[零〇一幺二两三四五六七八九十]{1,3})"
+)
+_ALPHA_CN_DIGITS_RE = re.compile(
+    r"([A-Za-z]+)([零〇一幺二三四五六七八九]{1,4})(?![十百千万亿])"
+)
+_CN_UNIT_RE = re.compile(
+    r"(?<![点.])([零〇一幺二两三四五六七八九十百千]{1,6}(?:点[零〇一幺二三四五六七八九]{1,3})?)"
+    r"\s*(瓦特|瓦|伏特|伏|安培|安|路|米)"
+)
+_UNIT_MAP = {
+    "瓦特": "W", "瓦": "W",
+    "伏特": "V", "伏": "V",
+    "安培": "A", "安": "A",
+    "路": "路",
+    "米": "m",
+}
+
+
+def _normalize_spoken_specs(text: str) -> str:
+    if not text:
+        return text
+
+    def _x_sub(m):
+        a = _cn_num_to_int(m.group(1))
+        b_raw = m.group(2)
+        if a is None:
+            return m.group(0)
+        if "点" in b_raw:
+            b_str = _cn_num_to_str(b_raw)
+            if b_str is not None:
+                return f"{a}x{b_str}"
+        elif b_raw.startswith("零") and len(b_raw) >= 2:
+            dec_raw = b_raw[1:]
+            if all(c in _SPOKEN_DIGIT_MAP for c in dec_raw):
+                dec_str = "".join(str(_SPOKEN_DIGIT_MAP[c]) for c in dec_raw)
+                return f"{a}x0.{dec_str}"
+            dec = _cn_num_to_int(dec_raw)
+            if dec is not None:
+                return f"{a}x0.{dec}"
+        b = _cn_num_to_int(b_raw)
+        if b is not None:
+            return f"{a}x{b}"
+        return m.group(0)
+
+    text = _CN_X_CN_RE.sub(_x_sub, text)
+    text = _ALPHA_CN_DIGITS_RE.sub(
+        lambda m: m.group(1) + m.group(2).translate(_CN_DIGIT_MAP), text
+    )
+
+    out = []
+    last_end = 0
+    prev_unit_end = None
+    for m in _CN_UNIT_RE.finditer(text):
+        val = _cn_num_to_str(m.group(1))
+        if val is None:
+            continue
+        start, end = m.span()
+        out.append(text[last_end:start])
+        if prev_unit_end is not None and start == prev_unit_end:
+            out.append(" ")
+        out.append(f"{val}{_UNIT_MAP[m.group(2)]}")
+        last_end = end
+        prev_unit_end = end
+    if last_end:
+        out.append(text[last_end:])
+        text = "".join(out)
+
+    return text
+
 
 def _cn_digits_to_arabic(text: str) -> str:
-    """把连续的中文数字单字串转成阿拉伯数字，其余原样保留。"""
+    """把连续的中文数字单字串及口语规格转成阿拉伯数字，其余原样保留。"""
+    if not text:
+        return text
+    text = _normalize_spoken_specs(text)
     return _CN_DIGIT_RUN.sub(lambda m: m.group().translate(_CN_DIGIT_MAP), text)
 
 
@@ -80,7 +215,7 @@ class FuzzyMatcher:
         也能合并成一段连续数字串再整体转换。
         """
         t = re.sub(r'[\s\-－/／\(\)（）\[\]【】,，、]+', '', text)
-        return _cn_digits_to_arabic(t).lower()
+        return re.sub(r'\s+', '', _cn_digits_to_arabic(t)).lower()
 
     @staticmethod
     def _tokenize(text: str) -> str:

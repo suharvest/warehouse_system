@@ -1508,3 +1508,283 @@ class TestPushFacesToDevice:
         # local 模式不自动生成 token。
         assert admin_client.get(
             "/api/face/config").json()["auth_token"] == "loctok"
+
+
+class TestMCPStockOutDefaultReason:
+    """stock_out 默认 reason_category='consume'，与 stock_in('purchase') 对齐。"""
+
+    def test_stock_out_schema_has_default_consume(self):
+        warehouse_mcp = _import_warehouse_mcp()
+        tools = asyncio.run(warehouse_mcp.mcp.get_tools())
+        schema = tools["stock_out"].to_mcp_tool().inputSchema
+        assert "reason_category" not in (schema.get("required") or [])
+        assert schema["properties"]["reason_category"]["default"] == "consume"
+        assert set(schema.get("required") or []) == {"product_name", "quantity"}
+
+    def test_stock_out_omitting_reason_category_forwards_consume(self, monkeypatch):
+        warehouse_mcp = _import_warehouse_mcp()
+        captured = {}
+
+        class _StubProvider:
+            def stock_out(self, product_name, quantity, reason_category, reason_note,
+                          operator, fuzzy, variant=None, location=None,
+                          batch_no=None, location_fuzzy=False,
+                          allow_partial_fallback=False, actual_operator=None):
+                captured["args"] = (product_name, quantity, reason_category)
+                return {
+                    "success": True,
+                    "product": {
+                        "name": product_name,
+                        "out_quantity": quantity,
+                        "new_quantity": 8,
+                        "unit": "个",
+                    },
+                    "batch_consumptions": [],
+                }
+
+        monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _StubProvider())
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", lambda *a, **k: (None, None))
+
+        fn = getattr(warehouse_mcp.stock_out, "fn", warehouse_mcp.stock_out)
+        resp = asyncio.run(fn(product_name="螺母 M四", quantity=2))
+        assert resp["ok"] is True
+        assert resp["executed"] is True
+        assert captured["args"] == ("螺母 M4", 2, "consume")
+
+        # 显式传入 reason_category 仍覆盖默认值
+        resp2 = asyncio.run(fn(product_name="螺母 M4", quantity=1, reason_category="sell"))
+        assert resp2["ok"] is True
+        assert captured["args"] == ("螺母 M4", 1, "sell")
+
+
+class TestMCPDomainVocabulary:
+    """只读领域词表暴露：tool + resource，去重/排序/limit/租户隔离，严禁外联 OVS。"""
+
+    def test_tool_schema_is_read_only_with_default_limit_80(self):
+        warehouse_mcp = _import_warehouse_mcp()
+        tools = asyncio.run(warehouse_mcp.mcp.get_tools())
+        assert "get_domain_vocabulary" in tools
+        mcp_tool = tools["get_domain_vocabulary"].to_mcp_tool()
+        assert mcp_tool.annotations is not None
+        assert mcp_tool.annotations.readOnlyHint is True
+        schema = mcp_tool.inputSchema
+        assert schema["properties"]["limit"]["default"] == 80
+        assert "limit" not in (schema.get("required") or [])
+        assert not (mcp_tool.meta and mcp_tool.meta.get("requires_face"))
+
+    def test_resources_are_registered(self):
+        warehouse_mcp = _import_warehouse_mcp()
+        resources = asyncio.run(warehouse_mcp.mcp.get_resources())
+        templates = asyncio.run(warehouse_mcp.mcp.get_resource_templates())
+        assert "warehouse://vocabulary" in resources
+        assert "warehouse://vocabulary/{limit}" in templates
+
+    def test_default_provider_dedup_priority_limit_and_error(self):
+        _import_warehouse_mcp()
+        from providers.default import DefaultProvider
+
+        class _MockDefault(DefaultProvider):
+            def __init__(self, payload):
+                self._payload = payload
+
+            def http_get(self, endpoint, params=None):
+                assert endpoint == "/materials/all"
+                return self._payload
+
+        rows = [
+            {"name": "零库存旧件", "quantity": 0},
+            {"name": "螺母 M4", "quantity": 20},
+            {"name": " 螺母 M4 ", "quantity": 15},   # 重复名应去重并累加频次与库存
+            {"name": "伺服电机 400W", "quantity": 50},
+            {"name": "拖链电缆 4x0.75", "quantity": 10},
+            {"name": "   ", "quantity": 5},          # 空名称跳过
+        ]
+        p = _MockDefault(rows)
+        res = p.get_domain_vocabulary(limit=3)
+        assert res["success"] is True
+        assert res["total"] == 4
+        assert res["count"] == 3
+        assert res["limit"] == 3
+        assert res["truncated"] is True
+        # 活跃库存优先，同活跃下高频/高库存优先，零库存排最后被截断
+        assert res["terms"] == ["螺母 M4", "伺服电机 400W", "拖链电缆 4x0.75"]
+
+        # 异常 limit（<=0）回退默认 80；超上限钳制到 MAX_VOCABULARY_LIMIT
+        res_default = p.get_domain_vocabulary(limit=0)
+        assert res_default["limit"] == 80
+        assert res_default["truncated"] is False
+        assert len(res_default["terms"]) == 4
+        res_capped = p.get_domain_vocabulary(limit=9999)
+        assert res_capped["limit"] == DefaultProvider.MAX_VOCABULARY_LIMIT
+
+        # 后端错误透传
+        err_res = _MockDefault({"success": False, "error": "backend_unreachable", "message": "连不上"}).get_domain_vocabulary()
+        assert err_res["success"] is False
+        assert err_res["error"] == "backend_unreachable"
+
+    def test_base_provider_fallback_uses_search(self):
+        _import_warehouse_mcp()
+        from providers.base import BaseProvider
+
+        class _ExternalProvider(BaseProvider):
+            def resolve_name(self, text, entity_type="all"): return {}
+            def query_stock(self, product_name, show_batches=False): return {}
+            def stock_in(self, *a, **k): return {}
+            def stock_out(self, *a, **k): return {}
+            def get_today_statistics(self): return {}
+
+            def search(self, query, entity_type, category, status, contact_type,
+                       fuzzy, include_batches=False, max_results=0):
+                assert entity_type == "material"
+                assert max_results == 2
+                return {
+                    "success": True,
+                    "total": 12,
+                    "items": [
+                        {"name": "外接物料A", "current_stock": 5},
+                        {"name": "外接物料B", "current_stock": 3},
+                    ],
+                }
+
+        p = _ExternalProvider({"api_base_url": "http://ext.invalid"})
+        res = p.get_domain_vocabulary(limit=2)
+        assert res["success"] is True
+        assert res["terms"] == ["外接物料A", "外接物料B"]
+        assert res["total"] == 12
+        assert res["truncated"] is True
+
+    def test_tool_does_not_call_face_guard_and_wraps_response(self, monkeypatch):
+        warehouse_mcp = _import_warehouse_mcp()
+        face_called = []
+
+        def _boom(*a, **k):
+            face_called.append(True)
+            raise AssertionError("get_domain_vocabulary 不应触发人脸门禁")
+
+        class _StubProvider:
+            def get_domain_vocabulary(self, limit=80):
+                return {
+                    "success": True,
+                    "terms": ["螺母 M4", "伺服电机 400W"],
+                    "count": 2,
+                    "total": 2,
+                    "limit": limit,
+                    "truncated": False,
+                }
+
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", _boom)
+        monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _StubProvider())
+
+        fn = getattr(warehouse_mcp.get_domain_vocabulary, "fn", warehouse_mcp.get_domain_vocabulary)
+        resp = asyncio.run(fn(limit=50))
+        assert not face_called
+        assert resp["ok"] is True
+        assert resp["executed"] is False
+        assert resp["say_kind"] == "tell"
+        assert resp["data"] == {
+            "terms": ["螺母 M4", "伺服电机 400W"],
+            "count": 2,
+            "total": 2,
+            "limit": 50,
+            "truncated": False,
+        }
+
+        # 同源 MCP resources 也能正常读出 JSON
+        res_default = asyncio.run(warehouse_mcp.domain_vocabulary_resource.fn())
+        parsed = _json.loads(res_default)
+        assert parsed["ok"] is True
+        assert parsed["terms"] == ["螺母 M4", "伺服电机 400W"]
+        assert parsed["limit"] == 80
+
+        res_limited = asyncio.run(warehouse_mcp.domain_vocabulary_limited_resource.fn(limit=10))
+        parsed_limited = _json.loads(res_limited)
+        assert parsed_limited["ok"] is True
+        assert parsed_limited["limit"] == 10
+
+    def test_e2e_scoped_by_tenant_and_warehouse(self, monkeypatch, admin_client, default_warehouse_id):
+        """真链路验证：仅返回当前租户/授权仓库内的启用物料，排除停用和跨仓物料。"""
+        from db import get_engine
+        from metadata import (
+            batches as _t_batches,
+            materials as _t_materials,
+            tenants as _t_tenants,
+            warehouses as _t_warehouses,
+        )
+
+        tag = uuid.uuid4().hex[:6]
+        active_name = f"词表启用件-{tag}"
+        disabled_name = f"词表停用件-{tag}"
+        other_tenant_name = f"词表跨租户件-{tag}"
+
+        eng = get_engine()
+        inserted_mids = []
+        other_tid = None
+        other_wh = None
+        mid_active = None
+        with eng.begin() as conn:
+            other_tid = conn.execute(_t_tenants.insert().values(
+                slug=f"vocab-t-{tag}", name=f"词表隔离租户-{tag}", is_active=1,
+            )).inserted_primary_key[0]
+            other_wh = conn.execute(_t_warehouses.insert().values(
+                slug=f"vocab-wh-{tag}", name=f"词表隔离仓-{tag}",
+                is_default=1, is_disabled=0, tenant_id=other_tid,
+            )).inserted_primary_key[0]
+
+            mid_active = conn.execute(_t_materials.insert().values(
+                name=active_name, sku=f"VA-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_active)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"VB-{tag}", material_id=mid_active,
+                quantity=100, initial_quantity=100, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="A-01", tenant_id=1,
+            ))
+
+            mid_disabled = conn.execute(_t_materials.insert().values(
+                name=disabled_name, sku=f"VD-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=1,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_disabled)
+
+            mid_other = conn.execute(_t_materials.insert().values(
+                name=other_tenant_name, sku=f"VO-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=other_wh, tenant_id=other_tid, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_other)
+
+        warehouse_mcp = _import_warehouse_mcp()
+        from providers.default import DefaultProvider
+
+        class _TestClientProvider(DefaultProvider):
+            def __init__(self):
+                self.max_results = 10
+
+            def http_get(self, path, params=None):
+                r = admin_client.get(f"/api{path}", params=params or {})
+                if r.status_code != 200:
+                    return {"success": False, "error": r.text}
+                return r.json()
+
+        monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _TestClientProvider())
+        try:
+            fn = getattr(warehouse_mcp.get_domain_vocabulary, "fn", warehouse_mcp.get_domain_vocabulary)
+            resp = asyncio.run(fn(limit=200))
+            assert resp["ok"] is True
+            terms = resp["data"]["terms"]
+            assert active_name in terms
+            assert disabled_name not in terms
+            assert other_tenant_name not in terms
+        finally:
+            with eng.begin() as conn:
+                if mid_active is not None:
+                    conn.execute(_t_batches.delete().where(_t_batches.c.material_id == mid_active))
+                if inserted_mids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
+                if other_wh is not None:
+                    conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == other_wh))
+                if other_tid is not None:
+                    conn.execute(_t_tenants.delete().where(_t_tenants.c.id == other_tid))

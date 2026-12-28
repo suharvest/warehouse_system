@@ -969,6 +969,23 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         else:
             say = _fail_text("统计查询失败。")
 
+    elif operation == "get_domain_vocabulary":
+        if success:
+            terms = list(resp.get("terms") or [])
+            total = int(resp.get("total") if resp.get("total") is not None else len(terms))
+            limit_val = int(resp.get("limit") or len(terms))
+            truncated = bool(resp.get("truncated", len(terms) < total))
+            say = f"已获取领域词表，共{total}条，返回{len(terms)}条。"
+            data = {
+                "terms": terms,
+                "count": len(terms),
+                "total": total,
+                "limit": limit_val,
+                "truncated": truncated,
+            }
+        else:
+            say = _fail_text("领域词表获取失败。")
+
     if say is None:
         say = _fail_text("操作失败。")
         say_kind = "fail"
@@ -1228,7 +1245,7 @@ def stock_in(product_name: str, quantity: int,
 @_normalize_query_args("product_name")
 @_antihallucination("stock_out")
 def stock_out(product_name: str, quantity: int,
-              reason_category: str, reason_note: str = "",
+              reason_category: str = "consume", reason_note: str = "",
               operator: str = "MCP系统",
               variant: str = None, location: str = None,
               batch_no: str = None,
@@ -1236,7 +1253,7 @@ def stock_out(product_name: str, quantity: int,
               face_image_b64: str = None,
               face_embedding_b64: str = None,
               face_model_tag: str = None) -> dict:
-    """出库。reason_category: sell|lend|consume|loss|transfer_out|other_out（也接受中文别名/use→consume/scrap→loss）。
+    """出库。reason_category: sell|lend|consume|loss|transfer_out|other_out（默认 consume，也接受中文别名/use→consume/scrap→loss）。
     同名多规格物料歧义时，候选会带规格；追问用户后把规格填入 variant 参数（或"名称 规格"一起放 product_name）。"""
     blocked, face_name = _enforce_face(
         "stock_out",
@@ -1324,6 +1341,76 @@ def get_today_statistics() -> dict:
         return _get_provider().get_today_statistics()
     except Exception as e:
         return _tool_error("统计查询", e)
+
+
+def _fetch_domain_vocabulary(limit: int = 80) -> dict:
+    """只读提取当前租户/仓库的物料词表（供 MCP tool 与 resource 共用）。"""
+    try:
+        return _get_provider().get_domain_vocabulary(limit=limit)
+    except Exception as e:
+        return _tool_error("领域词表获取", e)
+
+
+@mcp.tool(
+    annotations={
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+@log_mcp_call
+@_antihallucination("get_domain_vocabulary")
+def get_domain_vocabulary(limit: int = 80) -> dict:
+    """只读：返回当前仓库去重物料词表（供客户端 ASR 热词偏置，非库存查询工具）。"""
+    return _fetch_domain_vocabulary(limit=limit)
+
+
+def _domain_vocabulary_resource_payload(limit: int = 80) -> dict:
+    raw = _fetch_domain_vocabulary(limit=limit)
+    if not isinstance(raw, dict) or not raw.get("success"):
+        return {
+            "ok": False,
+            "terms": [],
+            "count": 0,
+            "total": 0,
+            "limit": limit,
+            "truncated": False,
+            "error": (raw.get("error") if isinstance(raw, dict) else "vocabulary_fetch_failed"),
+            "message": (raw.get("message") if isinstance(raw, dict) else "领域词表获取失败"),
+        }
+    terms = list(raw.get("terms") or [])
+    total = int(raw.get("total") if raw.get("total") is not None else len(terms))
+    eff_limit = int(raw.get("limit") or limit)
+    return {
+        "ok": True,
+        "terms": terms,
+        "count": len(terms),
+        "total": total,
+        "limit": eff_limit,
+        "truncated": bool(raw.get("truncated", len(terms) < total)),
+    }
+
+
+@mcp.resource(
+    "warehouse://vocabulary",
+    name="domain_vocabulary",
+    description="当前租户/仓库只读物料词表（默认 Top 80，供 ASR 热词偏置）",
+    mime_type="application/json",
+)
+async def domain_vocabulary_resource() -> str:
+    payload = await asyncio.to_thread(_domain_vocabulary_resource_payload, 80)
+    return json.dumps(payload, ensure_ascii=False)
+
+
+@mcp.resource(
+    "warehouse://vocabulary/{limit}",
+    name="domain_vocabulary_limited",
+    description="当前租户/仓库只读物料词表（按 limit 截断，供 ASR 热词偏置）",
+    mime_type="application/json",
+)
+async def domain_vocabulary_limited_resource(limit: int) -> str:
+    payload = await asyncio.to_thread(_domain_vocabulary_resource_payload, limit)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 # 启动服务器

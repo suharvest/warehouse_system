@@ -356,3 +356,128 @@ async def test_shared_runtime_retries_failed_session(monkeypatch):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.asyncio
+async def test_domain_vocabulary_tool_and_resource_over_mcp_protocol(monkeypatch):
+    from mcp_shared_runtime import SharedMCPRuntime
+
+    class _VocabProviderStub:
+        def __init__(self, key):
+            self.key = key
+
+        def get_domain_vocabulary(self, limit=80):
+            terms = [f'{self.key}-螺母 M4', f'{self.key}-伺服电机 400W', f'{self.key}-拖链电缆 4x0.75']
+            sliced = terms[:limit]
+            return {
+                'success': True,
+                'terms': sliced,
+                'count': len(sliced),
+                'total': len(terms),
+                'limit': limit,
+                'truncated': len(sliced) < len(terms),
+            }
+
+    runtime = SharedMCPRuntime()
+    await runtime.start()
+    monkeypatch.setattr(
+        runtime._warehouse_mcp,
+        '_load_provider_from_db_or_default',
+        lambda config: _VocabProviderStub(config['auth']['key']),
+    )
+
+    observed = {}
+    finished = asyncio.Event()
+
+    async def watcher(websocket):
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'id': 0,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': '2025-06-18',
+                'capabilities': {},
+                'clientInfo': {'name': 'vocab-test', 'version': '1.0'},
+            },
+        }))
+        init_resp = json.loads(await websocket.recv())
+        assert init_resp['id'] == 0 and 'result' in init_resp
+
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'method': 'notifications/initialized',
+            'params': {},
+        }))
+
+        # 1. tools/call get_domain_vocabulary
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'tools/call',
+            'params': {'name': 'get_domain_vocabulary', 'arguments': {'limit': 2}},
+        }))
+        observed['tool'] = json.loads(await websocket.recv())
+
+        # 2. resources/list
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'id': 2,
+            'method': 'resources/list',
+            'params': {},
+        }))
+        observed['resources_list'] = json.loads(await websocket.recv())
+
+        # 3. resources/read warehouse://vocabulary
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'id': 3,
+            'method': 'resources/read',
+            'params': {'uri': 'warehouse://vocabulary'},
+        }))
+        observed['resource_default'] = json.loads(await websocket.recv())
+
+        # 4. resources/read warehouse://vocabulary/2
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'id': 4,
+            'method': 'resources/read',
+            'params': {'uri': 'warehouse://vocabulary/2'},
+        }))
+        observed['resource_limited'] = json.loads(await websocket.recv())
+
+        finished.set()
+        await finished.wait()
+
+    server = await websockets.serve(watcher, '127.0.0.1', 0, ping_interval=None)
+    port = server.sockets[0].getsockname()[1]
+    state = runtime.create_session_state('http://127.0.0.1:9/api', 'tenant-vocab')
+    task = asyncio.create_task(runtime.run_connection(f'ws://127.0.0.1:{port}', state, 'vocab-conn'))
+
+    try:
+        await asyncio.wait_for(finished.wait(), timeout=10)
+        tool_text = observed['tool']['result']['content'][0]['text']
+        tool_payload = json.loads(tool_text)
+        assert tool_payload['ok'] is True
+        assert tool_payload['executed'] is False
+        assert tool_payload['data']['terms'] == ['tenant-vocab-螺母 M4', 'tenant-vocab-伺服电机 400W']
+        assert tool_payload['data']['truncated'] is True
+
+        uris = [r['uri'] for r in observed['resources_list']['result']['resources']]
+        assert 'warehouse://vocabulary' in uris
+
+        res_default = json.loads(observed['resource_default']['result']['contents'][0]['text'])
+        assert res_default['ok'] is True
+        assert len(res_default['terms']) == 3
+        assert res_default['truncated'] is False
+
+        res_limited = json.loads(observed['resource_limited']['result']['contents'][0]['text'])
+        assert res_limited['ok'] is True
+        assert len(res_limited['terms']) == 2
+        assert res_limited['truncated'] is True
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        server.close()
+        await server.wait_closed()
+        await runtime.stop()

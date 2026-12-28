@@ -341,3 +341,62 @@ class TestChineseNumeralNormalization:
         assert spoken, "口语编号应能召回候选"
         assert [c["entity_id"] for c in spoken] == [c["entity_id"] for c in typed], \
             "口语编号与直接输入阿拉伯数字应召回同一批候选"
+
+
+class TestSpokenSpecFuzzyResolution:
+    """口语规格 ITN 端到端模糊匹配验证：高置信度自动命中。"""
+
+    def test_spoken_specs_achieve_confident_auto_match(self, admin_client):
+        from db import get_engine
+        from metadata import materials as _t_materials, warehouses as _t_warehouses
+
+        tag = uuid.uuid4().hex[:6]
+        catalog = [
+            ("螺母 M4", f"SPEC-NUT-{tag}"),
+            ("伺服电机 400W", f"SPEC-SERVO-{tag}"),
+            ("拖链电缆 4x0.75", f"SPEC-CABLE-{tag}"),
+            ("开关电源 24V 5A", f"SPEC-PSU-{tag}"),
+            ("核心板 CM4", f"SPEC-BOARD-{tag}"),
+        ]
+        eng = get_engine()
+        seeded_ids = []
+        isolated_wh = None
+        try:
+            with eng.begin() as conn:
+                res = conn.execute(_t_warehouses.insert().values(
+                    slug=f"spec-wh-{tag}", name=f"规格测试仓-{tag}",
+                    is_default=0, is_disabled=0, tenant_id=1,
+                ))
+                isolated_wh = res.inserted_primary_key[0]
+                for name, sku in catalog:
+                    r = conn.execute(_t_materials.insert().values(
+                        name=name, sku=sku, category="T", quantity=0,
+                        unit="pcs", safe_stock=0, location="",
+                        warehouse_id=isolated_wh, tenant_id=1, is_disabled=0,
+                    ))
+                    seeded_ids.append(r.inserted_primary_key[0])
+
+            matcher = _fresh_matcher()
+            matcher.invalidate_cache(entity_type="material")
+
+            cases = [
+                ("螺母 M四", "螺母 M4", 100.0),
+                ("罗姆M四", "螺母 M4", 85.0),
+                ("伺服电机 四百瓦", "伺服电机 400W", 100.0),
+                ("拖链电缆 四x零七十五", "拖链电缆 4x0.75", 100.0),
+                ("开关电源 二十四伏五安", "开关电源 24V 5A", 100.0),
+                ("核心板 CM四", "核心板 CM4", 100.0),
+            ]
+            for query, expected_name, expected_score in cases:
+                res = matcher.resolve(query, entity_type="material", warehouse_id=isolated_wh)
+                assert res["confident"] is True, f"{query!r} 未达到 confident: {res}"
+                assert res["best_match"]["name"] == expected_name, f"{query!r} 命中错误: {res}"
+                assert res["best_match"]["score"] == expected_score, (
+                    f"{query!r} 分数期望 {expected_score}，实际 {res['best_match']['score']}"
+                )
+        finally:
+            with eng.begin() as conn:
+                if seeded_ids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
+                if isolated_wh is not None:
+                    conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))

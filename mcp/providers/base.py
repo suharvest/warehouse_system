@@ -13,6 +13,7 @@ connect_timeout 才失败，语音侧表现为长时间无响应。
 """
 
 import base64
+import json
 import logging
 import threading
 import time
@@ -470,3 +471,105 @@ class BaseProvider(ABC):
             "error": "not_implemented",
             "message": "当前 Provider 未实现外部用户探测（list_users）",
         }
+
+    # ↓↓↓ 只读领域词表暴露（供客户端如 xiaozhi-server 拉取后透传给 ASR 做热词偏置）。
+    # 架构红线：warehouse_system 仅提供只读词表能力，绝不感知或直连任何 OVS / ASR 服务。
+    DEFAULT_VOCABULARY_LIMIT = 80
+    MAX_VOCABULARY_LIMIT = 500
+    VOCABULARY_BUDGET_BYTES = 10_000
+
+    @classmethod
+    def _normalize_vocab_limit(cls, limit: int | None) -> int:
+        if limit is None:
+            return cls.DEFAULT_VOCABULARY_LIMIT
+        try:
+            val = int(limit)
+        except (TypeError, ValueError):
+            return cls.DEFAULT_VOCABULARY_LIMIT
+        if val <= 0:
+            return cls.DEFAULT_VOCABULARY_LIMIT
+        return min(val, cls.MAX_VOCABULARY_LIMIT)
+
+    @classmethod
+    def _build_vocabulary_result(cls, items: list, limit: int) -> dict:
+        """从物料记录提取去重词表，按活跃库存优先 + 数量/名称确定性排序，并受 limit 与字节预算双重约束。"""
+        stats: dict[str, list[int]] = {}  # term -> [occurrences, total_qty]
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            raw_name = item.get("name") or item.get("material_name")
+            if not isinstance(raw_name, str):
+                continue
+            term = raw_name.strip()
+            if not term:
+                continue
+            raw_qty = item.get("quantity")
+            if raw_qty is None:
+                raw_qty = item.get("current_stock")
+            try:
+                qty = max(0, int(raw_qty or 0))
+            except (TypeError, ValueError):
+                qty = 0
+            entry = stats.get(term)
+            if entry is None:
+                stats[term] = [1, qty]
+            else:
+                entry[0] += 1
+                entry[1] += qty
+
+        ranked = sorted(
+            stats.items(),
+            key=lambda kv: (-(1 if kv[1][1] > 0 else 0), -kv[1][0], -kv[1][1], kv[0]),
+        )
+        total_unique = len(ranked)
+
+        selected: list[str] = []
+        used_bytes = 2  # JSON array brackets "[]"
+        for term, _ in ranked[:limit]:
+            term_bytes = len(json.dumps(term, ensure_ascii=False).encode("utf-8")) + 2
+            if selected and used_bytes + term_bytes > cls.VOCABULARY_BUDGET_BYTES:
+                break
+            selected.append(term)
+            used_bytes += term_bytes
+
+        truncated = len(selected) < total_unique
+        return {
+            "success": True,
+            "terms": selected,
+            "count": len(selected),
+            "total": total_unique,
+            "limit": limit,
+            "truncated": truncated,
+            "message": f"获取领域词表成功，共 {total_unique} 条，返回 {len(selected)} 条",
+        }
+
+    def get_domain_vocabulary(self, limit: int = DEFAULT_VOCABULARY_LIMIT) -> dict:
+        """只读提取当前租户/仓库的去重物料词表（供客户端 ASR 热词偏置）。
+
+        默认回退到 search(entity_type="material")，兼容所有既有外部 ERP Provider；
+        DefaultProvider 会覆盖本方法，直接调 /materials/all 获取全量物料再排序截断。
+        """
+        eff_limit = self._normalize_vocab_limit(limit)
+        resp = self.search(
+            query=None,
+            entity_type="material",
+            category=None,
+            status=None,
+            contact_type=None,
+            fuzzy=False,
+            include_batches=False,
+            max_results=eff_limit,
+        )
+        if not isinstance(resp, dict) or not resp.get("success"):
+            err = (resp.get("error") if isinstance(resp, dict) else None) or "vocabulary_fetch_failed"
+            msg = (resp.get("message") if isinstance(resp, dict) else None) or "获取领域词表失败"
+            return {"success": False, "error": err, "message": msg}
+        result = self._build_vocabulary_result(resp.get("items") or [], eff_limit)
+        reported_total = int(resp.get("total") or 0)
+        if reported_total > result["total"]:
+            result["total"] = reported_total
+            result["truncated"] = result["count"] < reported_total
+            result["message"] = (
+                f"获取领域词表成功，共 {reported_total} 条，返回 {result['count']} 条"
+            )
+        return result

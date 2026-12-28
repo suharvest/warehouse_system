@@ -56,6 +56,68 @@ class TestChineseNumerals:
         assert cn_digits_to_arabic(src) == src
 
 
+class TestSpokenSpecNormalization:
+    """中文口语规格 ITN：尺寸乘积、字母+数字型号、数值+单位。"""
+
+    @pytest.mark.parametrize("src,want", [
+        # 字母 + 中文数字型号
+        ("M四", "M4"),
+        ("CM四", "CM4"),
+        ("E三Z", "E3Z"),
+        ("螺母 M四", "螺母 M4"),
+        ("罗姆M四", "罗姆M4"),
+        # 数值 + 单位
+        ("四百瓦", "400W"),
+        ("四百瓦特", "400W"),
+        ("伺服电机 四百瓦", "伺服电机 400W"),
+        ("一百五瓦", "150W"),
+        ("一百零五瓦", "105W"),
+        ("二十四伏五安", "24V 5A"),
+        ("二十四伏 五安", "24V 5A"),
+        ("开关电源 二十四伏五安", "开关电源 24V 5A"),
+        ("三点三伏", "3.3V"),
+        ("五安培", "5A"),
+        ("八路继电器", "8路继电器"),
+        ("五米线缆", "5m线缆"),
+        # NxM 乘积（必须在字母+数字之前执行，防止 x零七 被提前切分）
+        ("四x零七十五", "4x0.75"),
+        ("四X零七十五", "4x0.75"),
+        ("四乘零七十五", "4x0.75"),
+        ("四×零七十五", "4x0.75"),
+        ("四x零点七五", "4x0.75"),
+        ("四x零零五", "4x0.05"),
+        ("三x一点五", "3x1.5"),
+        ("四x十二", "4x12"),
+        ("拖链电缆 四x零七十五", "拖链电缆 4x0.75"),
+    ])
+    def test_converts_spoken_specs(self, src, want):
+        assert cn_digits_to_arabic(src) == want
+        assert normalize_query(src) == want
+
+    @pytest.mark.parametrize("src", [
+        "三通",
+        "一字螺丝刀",
+        "四氟垫片",
+        "六角螺栓",
+        "三十五",
+        "一二三十五",
+        "两百三十五个",
+        "10-8四通",
+        "A-三十五个",
+        "X二十个",
+    ])
+    def test_does_not_corrupt_ordinary_names_or_counts(self, src):
+        assert cn_digits_to_arabic(src) == src
+
+    @pytest.mark.parametrize("src", [
+        "M四", "CM四", "四百瓦", "二十四伏五安", "四x零七十五",
+        "拖链电缆 四x零七十五", "螺母 M四", "开关电源 二十四伏五安",
+    ])
+    def test_spoken_spec_idempotent(self, src):
+        once = normalize_query(src)
+        assert normalize_query(once) == once
+
+
 class TestQueryPrefix:
     """LLM 把用户话里的引导词一起塞进参数。"""
 
@@ -182,6 +244,11 @@ class TestConsistencyWithFuzzyMatch:
             "二三", "三十五", "一二三十五", "两百三十五个",
             "100201", "上钳口", "M3 螺丝", "1950110011073A",
             "查询型号一零零二零一的库存", "",
+            "M四", "CM四", "E三Z", "四百瓦", "一百五瓦", "一百零五瓦",
+            "二十四伏五安", "二十四伏 五安", "三点三伏", "八路继电器", "五米线缆",
+            "四x零七十五", "四x零点七五", "四x零零五", "三x一点五", "四x十二",
+            "螺母 M四", "罗姆M四", "伺服电机 四百瓦", "拖链电缆 四x零七十五",
+            "开关电源 二十四伏五安", "10-8四通", "X二十个",
         ]
         mismatched = [
             (s, cn_digits_to_arabic(s), backend_itn(s))

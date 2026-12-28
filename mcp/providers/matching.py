@@ -67,7 +67,7 @@ def norm_for_match(text) -> str:
     if not text:
         return ""
     t = re.sub(r'[\s\-－/／\(\)（）\[\]【】,，、]+', '', str(text))
-    return cn_digits_to_arabic(t).lower()
+    return re.sub(r'\s+', '', cn_digits_to_arabic(t)).lower()
 
 
 def tokenize_for_match(text) -> str:

@@ -76,6 +76,10 @@ class TestNormalization:
 
     def test_applies_itn(self):
         assert norm_for_match("一零零二零一") == "100201"
+        assert norm_for_match("螺母 M四") == "螺母m4"
+        assert norm_for_match("伺服电机 四百瓦") == "伺服电机400w"
+        assert norm_for_match("拖链电缆 四x零七十五") == "拖链电缆4x0.75"
+        assert norm_for_match("开关电源 二十四伏五安") == norm_for_match("开关电源 24V 5A")
 
     def test_lowercases(self):
         assert norm_for_match("LV0045") == norm_for_match("lv0045")

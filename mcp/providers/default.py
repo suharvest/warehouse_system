@@ -548,3 +548,21 @@ class DefaultProvider(BaseProvider):
         if product_name is not None:
             payload["product_name"] = product_name
         return self.http_post("/materials/batches/move-location", payload)
+
+    def get_domain_vocabulary(self, limit: int = BaseProvider.DEFAULT_VOCABULARY_LIMIT) -> dict:
+        """从当前租户/仓库作用域提取去重物料词表（只读，按库存活跃度优先截断）。"""
+        eff_limit = self._normalize_vocab_limit(limit)
+        data = self.http_get("/materials/all")
+        if isinstance(data, dict):
+            return {
+                "success": False,
+                "error": data.get("error", "vocabulary_fetch_failed"),
+                "message": data.get("message") or f"获取领域词表失败: {data.get('error', '')}",
+            }
+        if not isinstance(data, list):
+            return {
+                "success": False,
+                "error": "invalid_vocabulary_response",
+                "message": "获取领域词表失败：后端返回格式异常",
+            }
+        return self._build_vocabulary_result(data, eff_limit)
