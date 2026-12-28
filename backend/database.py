@@ -6,10 +6,9 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
+import random
 
 from time_utils import local_today_str, resolve_timezone, utc_now
-from typing import Optional
-import random
 
 from models import RecordType, RoleName
 
