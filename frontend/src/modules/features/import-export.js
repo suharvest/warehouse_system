@@ -2,6 +2,7 @@
 import { t } from '../../../i18n.js';
 import { API_BASE_URL, getCurrentWarehouseId } from '../api.js';
 import { getCurrentProductName, getCurrentTab, getCurrentWarehouse } from '../state.js';
+import { getBrowserTimeZone } from '../time.js';
 import { showToast } from '../ui-components.js';
 
 // 回调函数引用
@@ -86,6 +87,7 @@ export function exportInventory() {
     if (name) params.set('name', name);
     if (category) params.set('category', category);
     if (selectedStatuses.length > 0) params.set('status', selectedStatuses.join(','));
+    params.set('tz', getBrowserTimeZone());
 
     window.location.href = `${API_BASE_URL}/materials/export-excel?${params}`;
 }
@@ -103,6 +105,7 @@ export function exportRecords() {
     if (type) params.set('record_type', type);
     const warehouseId = getCurrentWarehouseId();
     if (warehouseId) params.set('warehouse_id', warehouseId);
+    params.set('tz', getBrowserTimeZone());
 
     window.location.href = `${API_BASE_URL}/inventory/export-excel?${params}`;
 }
@@ -113,6 +116,7 @@ export function exportProductRecords() {
     params.set('product_name', getCurrentProductName());
     const warehouseId = getCurrentWarehouseId();
     if (warehouseId) params.set('warehouse_id', warehouseId);
+    params.set('tz', getBrowserTimeZone());
     window.location.href = `${API_BASE_URL}/inventory/export-excel?${params}`;
 }
 
@@ -527,7 +531,10 @@ async function executeImport(confirmNewSkusFlag) {
     try {
         const response = await fetch(`${API_BASE_URL}/materials/import-excel/confirm`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Timezone': getBrowserTimeZone()
+            },
             credentials: 'include',
             body: JSON.stringify({
                 changes: importPreviewData.preview,

@@ -2,7 +2,7 @@
 Dashboard tests: statistics, trends, alerts.
 """
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -189,7 +189,7 @@ def _seed_dashboard_setup(admin_client):
         (f"LEGACY-DMB-{suffix}", mat_b, wh_b, t_b),
     )
 
-    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     for _ in range(5):
         cur.execute(
             "INSERT INTO inventory_records (material_id, type, quantity, "

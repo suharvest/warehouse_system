@@ -3,6 +3,7 @@
 import { API_BASE_URL } from '../api.js';
 import { t } from '../../../i18n.js';
 import { getDbFileOps } from '../state.js';
+import { getBrowserTimeZone } from '../time.js';
 
 // MySQL 部署下整库导出/导入恒返回 400（它们直接操作 .db 文件），入口留着只会让人
 // 点了才知道不行。「清空库存数据」与「先导出再清空」不受影响——前者走
@@ -18,7 +19,8 @@ export function applyDbFileOpsVisibility() {
 // ============ Export Database ============
 export function exportDatabase() {
     // 直接跳转到导出 URL，浏览器会自动下载
-    window.location.href = `${API_BASE_URL}/database/export`;
+    const tz = encodeURIComponent(getBrowserTimeZone());
+    window.location.href = `${API_BASE_URL}/database/export?tz=${tz}`;
 }
 
 // 后端的全局异常处理器（backend/app.py 的 http_exception_handler）把所有 HTTPException
@@ -134,7 +136,10 @@ function filenameFromResponse(response, fallback) {
 }
 
 async function downloadExport(path, fallbackName) {
-    const response = await fetch(`${API_BASE_URL}${path}`, { credentials: 'include' });
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+        credentials: 'include',
+        headers: { 'X-Timezone': getBrowserTimeZone() }
+    });
     if (!response.ok) {
         const data = await response.json().catch(() => null);
         throw new Error(extractApiError(data, response, t('exportFailed') || '导出失败'));

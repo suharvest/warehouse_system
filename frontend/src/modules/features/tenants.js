@@ -3,6 +3,7 @@ import { t } from '../../../i18n.js';
 import { getDeployMode, setDeployMode, setFaceEnabled, setDbFileOps, getCurrentUser } from '../state.js';
 import { showToast, showModalSuccessState } from '../ui-components.js';
 import { warehousesApi, usersApi } from '../api.js';
+import { formatDate } from '../time.js';
 import { switchTab } from '../ui/tabs.js';
 
 const API_BASE = '/api';
@@ -312,7 +313,7 @@ function renderTenantsTableRows(isGlobalAdmin) {
                     ${tenant.is_active ? tt('tenantStatusActive', t('enabled')) : tt('tenantStatusInactive', t('disabled'))}
                 </span>
             </td>
-            <td style="color:#999;">${escapeHtml((tenant.created_at || '').split('T')[0] || '-')}</td>
+            <td style="color:#999;">${escapeHtml(formatDate(tenant.created_at))}</td>
             ${isGlobalAdmin ? `<td>${renderTenantActions(tenant)}</td>` : ''}
         </tr>
         `,

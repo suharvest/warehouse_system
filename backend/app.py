@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
@@ -127,6 +128,18 @@ from deps import (
     ensure_contact_tenant,
     require_warehouse_id,
     resolve_tenant_id_for_write,
+    get_request_timezone,
+)
+from time_utils import (
+    datetime_bound,
+    format_in_tz,
+    format_utc_iso,
+    local_day_utc_range,
+    local_today_date,
+    local_today_str,
+    resolve_timezone,
+    utc_naive_to_db_str,
+    utc_now,
 )
 
 # ============================================
@@ -271,7 +284,7 @@ class DynamicCORSMiddleware(BaseHTTPMiddleware):
         if "Access-Control-Allow-Origin" in response.headers:
             response.headers["Access-Control-Allow-Credentials"] = "true"
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key, X-Timezone"
             response.headers["Access-Control-Max-Age"] = "86400"
 
         return response
@@ -646,8 +659,7 @@ async def list_warehouses(
         id=r.id, slug=r.slug, name=r.name,
         address=r.address, is_default=bool(r.is_default),
         is_disabled=bool(r.is_disabled),
-        created_at=(r.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                    if isinstance(r.created_at, datetime) else r.created_at),
+        created_at=format_utc_iso(r.created_at) or '',
         tenant_id=r.tenant_id,
         tenant_name=r.tenant_name,
         external_warehouse_id=r.external_warehouse_id,
@@ -668,14 +680,11 @@ _WAREHOUSE_OUT_COLUMNS = [
 
 
 def _warehouse_to_out(row) -> WarehouseItem:
-    ca = row.created_at
-    if isinstance(ca, datetime):
-        ca = ca.strftime('%Y-%m-%d %H:%M:%S')
     return WarehouseItem(
         id=row.id, slug=row.slug, name=row.name,
         address=row.address, is_default=bool(row.is_default),
         is_disabled=bool(row.is_disabled),
-        created_at=ca,
+        created_at=format_utc_iso(row.created_at) or '',
         tenant_id=row.tenant_id,
     )
 
@@ -719,7 +728,7 @@ def _warehouse_values_for_create(sa_conn, current_user, request: CreateWarehouse
         "name": request.name,
         "address": request.address,
         "tenant_id": wh_tenant_id,
-        "created_at": datetime.now(),
+        "created_at": utc_now(),
     }
 
 
@@ -881,8 +890,7 @@ async def list_tenants(current_user: CurrentUser = Depends(require_permission(Re
         TenantItem(
             id=r.id, slug=r.slug, name=r.name,
             is_active=bool(r.is_active),
-            created_at=(r.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                        if isinstance(r.created_at, datetime) else r.created_at),
+            created_at=format_utc_iso(r.created_at) or '',
         )
         for r in rows
     ]
@@ -912,8 +920,8 @@ async def create_tenant(
         if existing:
             raise HTTPException(status_code=400, detail="租户标识已存在")
 
-        created_at_dt = datetime.now()
-        created_at = created_at_dt.strftime("%Y-%m-%d %H:%M:%S")
+        created_at_dt = utc_now()
+        created_at = format_utc_iso(created_at_dt)
         result = sa_conn.execute(
             insert(_t_tenants).values(
                 slug=request.slug, name=request.name, created_at=created_at_dt,
@@ -973,8 +981,7 @@ async def update_tenant(
         return TenantItem(
             id=r.id, slug=r.slug, name=r.name,
             is_active=bool(r.is_active),
-            created_at=(r.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                        if isinstance(r.created_at, datetime) else r.created_at),
+            created_at=format_utc_iso(r.created_at) or '',
         )
 
 
@@ -1003,7 +1010,7 @@ async def delete_tenant(
         sa_conn.execute(
             update(_t_tenants).where(_t_tenants.c.id == tenant_id).values(is_active=0)
         )
-        revoked_at_dt = datetime.now()
+        revoked_at_dt = utc_now()
         users_subq = select(_t_users.c.id).where(_t_users.c.tenant_id == tenant_id)
         sa_conn.execute(
             update(_t_sessions).where(
@@ -1168,7 +1175,8 @@ async def register_tenant(request: Request, body: RegisterRequest, response: Res
     tenant_slug_base = f"tenant-{secrets.token_hex(4)}"
     password_hash = hash_password(password)
     token = generate_session_token()
-    expires_at = datetime.now() + timedelta(hours=24)
+    now_dt = utc_now()
+    expires_at = now_dt + timedelta(hours=24)
 
     # ── 事务内：仅 DB 写入，依赖 tenants.device_id UNIQUE 兜底并发竞态 ──
     with get_engine().begin() as sa_conn:
@@ -1178,6 +1186,7 @@ async def register_tenant(request: Request, body: RegisterRequest, response: Res
                     slug=tenant_slug_base,
                     name=f"租户-{device_id}",
                     device_id=device_id,
+                    created_at=now_dt,
                 )
             )
         except IntegrityError:
@@ -1192,7 +1201,7 @@ async def register_tenant(request: Request, body: RegisterRequest, response: Res
                 name="默认仓库",
                 is_default=1,
                 tenant_id=tenant_id,
-                created_at=datetime.now(),
+                created_at=now_dt,
             )
         )
         wh_id = wh_result.inserted_primary_key[0]
@@ -1206,6 +1215,7 @@ async def register_tenant(request: Request, body: RegisterRequest, response: Res
                 role=RoleName.ADMIN.value,
                 tenant_id=tenant_id,
                 created_by=None,
+                created_at=now_dt,
             )
         )
         user_id = result.inserted_primary_key[0]
@@ -1217,7 +1227,9 @@ async def register_tenant(request: Request, body: RegisterRequest, response: Res
 
         # 创建 session 自动登录
         sa_conn.execute(
-            insert(_t_sessions).values(user_id=user_id, token=token, expires_at=expires_at)
+            insert(_t_sessions).values(
+                user_id=user_id, token=token, expires_at=expires_at, created_at=now_dt
+            )
         )
 
     response.set_cookie(
@@ -1333,7 +1345,8 @@ async def setup_admin(request: SetupRequest, response: Response):
     # bcrypt + token gen 在事务外执行（CPU 密集 / 纯 Python）
     password_hash = hash_password(request.password)
     token = generate_session_token()
-    expires_at = datetime.now() + timedelta(hours=24)
+    now_dt = utc_now()
+    expires_at = now_dt + timedelta(hours=24)
     # 全局 admin（tenant_id = NULL）仅在 multi_tenant 下；single_tenant 下 tenant_id = 1
     setup_tenant_id = None if get_deploy_mode() == 'multi_tenant' else 1
 
@@ -1355,7 +1368,7 @@ async def setup_admin(request: SetupRequest, response: Response):
                 role=RoleName.ADMIN.value,
                 display_name=request.display_name,
                 tenant_id=setup_tenant_id,
-                created_at=datetime.now(),
+                created_at=now_dt,
             )
         )
         user_id = result.inserted_primary_key[0]
@@ -1365,7 +1378,7 @@ async def setup_admin(request: SetupRequest, response: Response):
                 user_id=user_id,
                 token=token,
                 expires_at=expires_at,
-                created_at=datetime.now(),
+                created_at=now_dt,
             )
         )
 
@@ -1441,7 +1454,8 @@ async def login(request: Request, login_data: LoginRequest, response: Response):
 
     # 创建新会话（允许同账号多端并发登录，不清理旧会话）
     token = generate_session_token()
-    expires_at = datetime.now() + timedelta(hours=24)
+    now_dt = utc_now()
+    expires_at = now_dt + timedelta(hours=24)
 
     with get_engine().begin() as sa_conn:
         if new_hash is not None:
@@ -1453,7 +1467,7 @@ async def login(request: Request, login_data: LoginRequest, response: Response):
                 user_id=user.id,
                 token=token,
                 expires_at=expires_at,
-                created_at=datetime.now(),
+                created_at=now_dt,
             )
         )
 
@@ -1466,7 +1480,7 @@ async def login(request: Request, login_data: LoginRequest, response: Response):
     # 更新 last_login_at
     with get_engine().begin() as sa_conn:
         sa_conn.execute(
-            update(_t_users).where(_t_users.c.id == user.id).values(last_login_at=datetime.now())
+            update(_t_users).where(_t_users.c.id == user.id).values(last_login_at=utc_now())
         )
 
     # 审计日志
@@ -1579,16 +1593,13 @@ async def list_users(current_user: CurrentUser = Depends(require_permission(Reso
                 )
             ).where(_t_user_warehouses.c.user_id == row.id)
             wh_rows = sa_conn.execute(wh_stmt).fetchall()
-            ca = row.created_at
-            if isinstance(ca, datetime):
-                ca = ca.strftime('%Y-%m-%d %H:%M:%S')
             result.append(UserListItem(
                 id=row.id,
                 username=row.username,
                 display_name=row.display_name,
                 role=row.role,
                 is_disabled=bool(row.is_disabled),
-                created_at=ca,
+                created_at=format_utc_iso(row.created_at),
                 tenant_id=row.tenant_id,
                 warehouse_ids=[r.id for r in wh_rows],
                 warehouse_names=[r.name for r in wh_rows],
@@ -1608,16 +1619,13 @@ _USER_OUT_COLUMNS = [
 
 
 def _user_to_out(row) -> UserListItem:
-    ca = row.created_at
-    if isinstance(ca, datetime):
-        ca = ca.strftime('%Y-%m-%d %H:%M:%S')
     return UserListItem(
         id=row.id,
         username=row.username,
         display_name=row.display_name,
         role=row.role,
         is_disabled=bool(row.is_disabled),
-        created_at=ca,
+        created_at=format_utc_iso(row.created_at),
         tenant_id=row.tenant_id,
         # warehouse_ids / warehouse_names left as default None — matches the
         # original create_user / update_user response (LIST handler is the
@@ -1670,7 +1678,7 @@ def _user_values_for_create(sa_conn, current_user, request: CreateUserRequest) -
         "display_name": request.display_name,
         "created_by": current_user.id,
         "tenant_id": new_tenant_id,
-        "created_at": datetime.now(),
+        "created_at": utc_now(),
     }
 
 
@@ -1765,7 +1773,7 @@ def _user_values_for_update(sa_conn, current_user, request: UpdateUserRequest, r
         sa_conn.execute(
             update(_t_sessions)
             .where(and_(_t_sessions.c.user_id == user_id, _t_sessions.c.revoked_at.is_(None)))
-            .values(revoked_at=datetime.now())
+            .values(revoked_at=utc_now())
         )
 
     return values
@@ -1782,7 +1790,7 @@ def _user_before_delete(sa_conn, current_user, row):
     sa_conn.execute(
         update(_t_sessions)
         .where(and_(_t_sessions.c.user_id == user_id, _t_sessions.c.revoked_at.is_(None)))
-        .values(revoked_at=datetime.now())
+        .values(revoked_at=utc_now())
     )
 
 
@@ -1852,10 +1860,8 @@ async def list_api_keys(current_user: CurrentUser = Depends(require_permission(R
             name=row.name,
             role=row.role,
             is_disabled=bool(row.is_disabled),
-            created_at=(row.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                        if isinstance(row.created_at, datetime) else row.created_at),
-            last_used_at=(row.last_used_at.strftime('%Y-%m-%d %H:%M:%S')
-                          if isinstance(row.last_used_at, datetime) else row.last_used_at),
+            created_at=format_utc_iso(row.created_at),
+            last_used_at=format_utc_iso(row.last_used_at),
             warehouse_id=row.warehouse_id,
             warehouse_name=row.warehouse_name,
         )
@@ -1920,21 +1926,18 @@ def _apikey_values_for_create(sa_conn, current_user, request: CreateApiKeyReques
         "user_id": current_user.id,
         "tenant_id": key_tenant_id,
         "warehouse_id": wh_id,
-        "created_at": datetime.now(),
+        "created_at": utc_now(),
     }
 
 
 def _apikey_to_out_create(row, *, request, sa_conn, current_user) -> ApiKeyResponse:
     plaintext = getattr(request, "_plaintext_api_key", None)
-    ca = row.created_at
-    if isinstance(ca, datetime):
-        ca = ca.strftime('%Y-%m-%d %H:%M:%S')
     return ApiKeyResponse(
         id=row.id,
         name=row.name,
         role=row.role,
         key=plaintext,
-        created_at=ca,
+        created_at=format_utc_iso(row.created_at),
         # last_used_at is None on a freshly created key — included so the
         # factory's response_model serialises the same shape as the
         # existing handler (Pydantic emits the field with default None).
@@ -1946,12 +1949,9 @@ def _apikey_to_out(row) -> ApiKeyResponse:
     # GET-by-id is not exposed; this is only here to satisfy the factory
     # signature requirement. PUT is also disabled. If either is ever
     # re-enabled, this will return the read-only shape (no plaintext).
-    ca = row.created_at
-    if isinstance(ca, datetime):
-        ca = ca.strftime('%Y-%m-%d %H:%M:%S')
     return ApiKeyResponse(
         id=row.id, name=row.name, role=row.role, key=None,
-        created_at=ca, last_used_at=None,
+        created_at=format_utc_iso(row.created_at), last_used_at=None,
     )
 
 
@@ -2115,10 +2115,8 @@ async def update_api_key(
         name=out.name,
         role=out.role,
         is_disabled=bool(out.is_disabled),
-        created_at=(out.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                    if isinstance(out.created_at, datetime) else out.created_at),
-        last_used_at=(out.last_used_at.strftime('%Y-%m-%d %H:%M:%S')
-                      if isinstance(out.last_used_at, datetime) else out.last_used_at),
+        created_at=format_utc_iso(out.created_at),
+        last_used_at=format_utc_iso(out.last_used_at),
         warehouse_id=out.warehouse_id,
         warehouse_name=out.warehouse_name,
     )
@@ -2160,7 +2158,7 @@ def _ensure_default_warehouse_for_tenant(cursor, tenant_id: int) -> int:
     slug = _unique_warehouse_slug(cursor, base_slug, tenant_id=tenant_id)
     cursor.execute(
         'INSERT INTO warehouses (slug, name, is_default, tenant_id, created_at) VALUES (?, ?, 1, ?, ?)',
-        (slug, '默认仓库', tenant_id, datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        (slug, '默认仓库', tenant_id, utc_naive_to_db_str(utc_now()))
     )
     return cursor.lastrowid
 
@@ -2306,7 +2304,7 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
     batch_map = {}
     record_map = {}
 
-    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    now = utc_naive_to_db_str(utc_now())
 
     if 'warehouses' in available_tables:
         import_cursor.execute('SELECT * FROM warehouses')
@@ -2322,7 +2320,7 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
             slug = _unique_warehouse_slug(cursor, f'{slug}-t{tenant_id}', tenant_id=tenant_id)
         new_id = _insert_row_with_overrides(
             cursor, 'warehouses', row, target_columns['warehouses'],
-            {'tenant_id': tenant_id, 'slug': slug, 'created_at': row['created_at'] if 'created_at' in row.keys() else now},
+            {'tenant_id': tenant_id, 'slug': slug, 'created_at': (row['created_at'] if 'created_at' in row.keys() and row['created_at'] else now)},
             {'id'}
         )
         if old_id is not None:
@@ -2474,7 +2472,8 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
 @app.get("/api/database/export")
 def export_database(
     target_tenant_id: Optional[int] = None,
-    current_user: CurrentUser = Depends(require_permission(Resource.SYSTEM, Action.ADMIN))
+    current_user: CurrentUser = Depends(require_permission(Resource.SYSTEM, Action.ADMIN)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """导出仓库数据为SQLite数据库文件（仅管理员）
 
@@ -2549,7 +2548,7 @@ def export_database(
         output = BytesIO(db_content)
         output.seek(0)
 
-        filename = f"warehouse_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+        filename = f"warehouse_data_{local_today_str(request_tz, '%Y%m%d_%H%M%S')}.db"
 
         if ENABLE_AUDIT_LOG:
             logger.info(f"[AUDIT] 用户 {current_user.username or 'unknown'} 导出了数据库")
@@ -2774,9 +2773,6 @@ async def list_contacts(
     else:
         items = []
         for row in rows:
-            ca = row.created_at
-            if isinstance(ca, datetime):
-                ca = ca.strftime('%Y-%m-%d %H:%M:%S')
             items.append(ContactItem(
                 id=row.id,
                 name=row.name,
@@ -2787,7 +2783,7 @@ async def list_contacts(
                 is_customer=bool(row.is_customer),
                 notes=row.notes,
                 is_disabled=bool(row.is_disabled),
-                created_at=ca,
+                created_at=format_utc_iso(row.created_at),
             ))
 
     total_pages = math.ceil(total / page_size) if total > 0 else 1
@@ -2896,9 +2892,6 @@ _CONTACT_OUT_COLUMNS = [
 
 
 def _contact_to_out(row) -> ContactItem:
-    ca = row.created_at
-    if isinstance(ca, datetime):
-        ca = ca.strftime('%Y-%m-%d %H:%M:%S')
     return ContactItem(
         id=row.id,
         name=row.name,
@@ -2909,7 +2902,7 @@ def _contact_to_out(row) -> ContactItem:
         is_customer=bool(row.is_customer),
         notes=row.notes,
         is_disabled=bool(row.is_disabled),
-        created_at=ca,
+        created_at=format_utc_iso(row.created_at),
     )
 
 
@@ -2948,7 +2941,7 @@ def _contact_values_for_create(sa_conn, current_user, request: CreateContactRequ
         "notes": request.notes,
         "warehouse_id": None,
         "tenant_id": contact_tenant_id,
-        "created_at": datetime.now(),
+        "created_at": utc_now(),
     }
 
 
@@ -3007,16 +3000,22 @@ _ResourceRouter(
 @app.get("/api/dashboard/stats", response_model=DashboardStats)
 def get_dashboard_stats(
     warehouse_id: Optional[int] = Query(None),
-    current_user: CurrentUser = Depends(require_permission(Resource.DASHBOARD, Action.READ))
+    current_user: CurrentUser = Depends(require_permission(Resource.DASHBOARD, Action.READ)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """获取仪表盘统计数据（排除禁用物料）— Phase 2e: SA Core read."""
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
     m_scope = list(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
     r_scope = list(build_authorized_scope_predicates(_t_inventory_records, current_user, wh_id))
 
-    today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    today_start_s = today_start.strftime('%Y-%m-%d %H:%M:%S')
-    yesterday_start_s = (datetime.now() - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).strftime('%Y-%m-%d %H:%M:%S')
+    dialect = get_engine().dialect.name
+    today_date = local_today_date(request_tz)
+    yesterday_date = today_date - timedelta(days=1)
+    today_start_utc, today_end_utc = local_day_utc_range(today_date.isoformat(), request_tz)
+    yesterday_start_utc, _ = local_day_utc_range(yesterday_date.isoformat(), request_tz)
+    today_start_b = datetime_bound(today_start_utc, dialect)
+    today_end_b = datetime_bound(today_end_utc, dialect)
+    yesterday_start_b = datetime_bound(yesterday_start_utc, dialect)
 
     # 单一真相源：active batches 聚合
     batch_sum = (
@@ -3044,7 +3043,8 @@ def get_dashboard_stats(
             select(_sa_func.sum(_t_inventory_records.c.quantity)).select_from(j)
             .where(and_(
                 _t_inventory_records.c.type == RecordType.IN.value,
-                _t_inventory_records.c.created_at >= today_start_s,
+                _t_inventory_records.c.created_at >= today_start_b,
+                _t_inventory_records.c.created_at < today_end_b,
                 _t_materials.c.is_disabled == 0,
                 *r_scope,
             ))
@@ -3054,7 +3054,8 @@ def get_dashboard_stats(
             select(_sa_func.sum(_t_inventory_records.c.quantity)).select_from(j)
             .where(and_(
                 _t_inventory_records.c.type == RecordType.OUT.value,
-                _t_inventory_records.c.created_at >= today_start_s,
+                _t_inventory_records.c.created_at >= today_start_b,
+                _t_inventory_records.c.created_at < today_end_b,
                 _t_materials.c.is_disabled == 0,
                 *r_scope,
             ))
@@ -3083,8 +3084,8 @@ def get_dashboard_stats(
             select(_sa_func.sum(_t_inventory_records.c.quantity))
             .where(and_(
                 _t_inventory_records.c.type == RecordType.IN.value,
-                _t_inventory_records.c.created_at >= yesterday_start_s,
-                _t_inventory_records.c.created_at < today_start_s,
+                _t_inventory_records.c.created_at >= yesterday_start_b,
+                _t_inventory_records.c.created_at < today_start_b,
                 *r_scope,
             ))
         ).scalar() or 1
@@ -3093,8 +3094,8 @@ def get_dashboard_stats(
             select(_sa_func.sum(_t_inventory_records.c.quantity))
             .where(and_(
                 _t_inventory_records.c.type == RecordType.OUT.value,
-                _t_inventory_records.c.created_at >= yesterday_start_s,
-                _t_inventory_records.c.created_at < today_start_s,
+                _t_inventory_records.c.created_at >= yesterday_start_b,
+                _t_inventory_records.c.created_at < today_start_b,
                 *r_scope,
             ))
         ).scalar() or 1
@@ -3149,24 +3150,26 @@ def get_category_distribution(
 @app.get("/api/dashboard/weekly-trend", response_model=WeeklyTrend)
 def get_weekly_trend(
     warehouse_id: Optional[int] = Query(None),
-    current_user: CurrentUser = Depends(require_permission(Resource.DASHBOARD, Action.READ))
+    current_user: CurrentUser = Depends(require_permission(Resource.DASHBOARD, Action.READ)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """获取近7天出入库趋势 — Phase 2e: SA Core read."""
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
     scope_preds = list(build_authorized_scope_predicates(_t_inventory_records, current_user, wh_id))
 
+    dialect = get_engine().dialect.name
+    today_date = local_today_date(request_tz)
     dates = []
     in_data = []
     out_data = []
     with get_engine().connect() as sa_conn:
         for i in range(6, -1, -1):
-            date = datetime.now() - timedelta(days=i)
-            date_start = date.replace(hour=0, minute=0, second=0, microsecond=0)
-            date_end = date_start + timedelta(days=1)
-            ds = date_start.strftime('%Y-%m-%d %H:%M:%S')
-            de = date_end.strftime('%Y-%m-%d %H:%M:%S')
+            day = today_date - timedelta(days=i)
+            start_utc, end_utc = local_day_utc_range(day.isoformat(), request_tz)
+            ds = datetime_bound(start_utc, dialect)
+            de = datetime_bound(end_utc, dialect)
 
-            dates.append(date.strftime('%m-%d'))
+            dates.append(day.strftime('%m-%d'))
 
             in_preds = [
                 _t_inventory_records.c.type == RecordType.IN.value,
@@ -3562,8 +3565,7 @@ def _search_contacts(cursor, q, contact_type, fuzzy, fmt, page, page_size, scope
             "phone": row.phone, "email": row.email,
             "is_supplier": bool(row.is_supplier), "is_customer": bool(row.is_customer),
             "notes": row.notes, "is_disabled": bool(row.is_disabled),
-            "created_at": (row.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                           if isinstance(row.created_at, datetime) else row.created_at),
+            "created_at": format_utc_iso(row.created_at),
         } for row in rows]
 
     total_pages = math.ceil(total / page_size) if total > 0 else 1
@@ -3934,7 +3936,8 @@ def get_product_stats(
     name: Optional[str] = Query(None, description="产品名称"),
     material_id: Optional[int] = Query(None, description="物料ID（提供时优先，精确定位同名多料）"),
     warehouse_id: Optional[int] = Query(None, description="仓库ID"),
-    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ))
+    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """获取单个产品的统计数据 — Phase 2e: SA Core read."""
     if material_id is None and not name:
@@ -3943,8 +3946,11 @@ def get_product_stats(
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
     m_scope = list(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
 
-    today = datetime.now().strftime('%Y-%m-%d')
-    yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    dialect = get_engine().dialect.name
+    today_date = local_today_date(request_tz)
+    yesterday_date = today_date - timedelta(days=1)
+    today_range = local_day_utc_range(today_date.isoformat(), request_tz)
+    yesterday_range = local_day_utc_range(yesterday_date.isoformat(), request_tz)
 
     if material_id is not None:
         ident_pred = _t_materials.c.id == material_id
@@ -3979,22 +3985,24 @@ def get_product_stats(
         unit = product.unit
         safe_stock = product.safe_stock
 
-        def _sum_records(rtype: str, date_str: Optional[str] = None) -> int:
+        def _sum_records(rtype: str, utc_range=None) -> int:
             preds = [
                 _t_inventory_records.c.material_id == material_id,
                 _t_inventory_records.c.type == rtype,
             ]
-            if date_str is not None:
-                preds.append(_sa_func.date(_t_inventory_records.c.created_at) == date_str)
+            if utc_range is not None:
+                start_utc, end_utc = utc_range
+                preds.append(_t_inventory_records.c.created_at >= datetime_bound(start_utc, dialect))
+                preds.append(_t_inventory_records.c.created_at < datetime_bound(end_utc, dialect))
             return sa_conn.execute(
                 select(_sa_func.coalesce(_sa_func.sum(_t_inventory_records.c.quantity), 0))
                 .where(and_(*preds))
             ).scalar() or 0
 
-        today_in = _sum_records(RecordType.IN.value, today)
-        yesterday_in = _sum_records(RecordType.IN.value, yesterday)
-        today_out = _sum_records(RecordType.OUT.value, today)
-        yesterday_out = _sum_records(RecordType.OUT.value, yesterday)
+        today_in = _sum_records(RecordType.IN.value, today_range)
+        yesterday_in = _sum_records(RecordType.IN.value, yesterday_range)
+        today_out = _sum_records(RecordType.OUT.value, today_range)
+        yesterday_out = _sum_records(RecordType.OUT.value, yesterday_range)
         total_in = _sum_records(RecordType.IN.value)
         total_out = _sum_records(RecordType.OUT.value)
 
@@ -4065,8 +4073,7 @@ def get_material_batches(
                 "quantity": b.quantity,
                 "location": b.location or '',
                 "contact_name": b.contact_name or '',
-                "created_at": (b.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                               if isinstance(b.created_at, datetime) else b.created_at),
+                "created_at": format_utc_iso(b.created_at),
                 "variant": b.variant or '',
             }
             for b in rows
@@ -4130,8 +4137,7 @@ def get_batch_by_no(
             message=f"未找到批次 '{bn}'",
         )
 
-    created_at_str = (row.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                      if isinstance(row.created_at, datetime) else (row.created_at or ''))
+    created_at_str = format_utc_iso(row.created_at) or ''
     return BatchDetailResponse(
         success=True,
         batch=BatchDetailItem(
@@ -4156,7 +4162,8 @@ def get_batch_by_no(
 def get_product_trend(
     name: str = Query(..., description="产品名称"),
     warehouse_id: Optional[int] = Query(None),
-    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ))
+    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """获取单个产品的近7天趋势"""
     if not name:
@@ -4166,6 +4173,8 @@ def get_product_trend(
     # Phase 2f: SA Core read.
     m_scope = list(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
     r_scope = list(build_authorized_scope_predicates(_t_inventory_records, current_user, wh_id))
+    dialect = get_engine().dialect.name
+    today_date = local_today_date(request_tz)
 
     with get_engine().connect() as sa_conn:
         product = sa_conn.execute(
@@ -4180,16 +4189,19 @@ def get_product_trend(
         in_data = []
         out_data = []
         for i in range(6, -1, -1):
-            d = datetime.now() - timedelta(days=i)
+            d = today_date - timedelta(days=i)
             dates.append(d.strftime('%m-%d'))
-            day = d.strftime('%Y-%m-%d')
+            start_utc, end_utc = local_day_utc_range(d.isoformat(), request_tz)
+            ds = datetime_bound(start_utc, dialect)
+            de = datetime_bound(end_utc, dialect)
 
             in_total = sa_conn.execute(
                 select(_sa_func.coalesce(_sa_func.sum(_t_inventory_records.c.quantity), 0))
                 .where(and_(
                     _t_inventory_records.c.material_id == material_id,
                     _t_inventory_records.c.type == RecordType.IN.value,
-                    _sa_func.date(_t_inventory_records.c.created_at) == day,
+                    _t_inventory_records.c.created_at >= ds,
+                    _t_inventory_records.c.created_at < de,
                     *r_scope,
                 ))
             ).scalar() or 0
@@ -4200,7 +4212,8 @@ def get_product_trend(
                 .where(and_(
                     _t_inventory_records.c.material_id == material_id,
                     _t_inventory_records.c.type == RecordType.OUT.value,
-                    _sa_func.date(_t_inventory_records.c.created_at) == day,
+                    _t_inventory_records.c.created_at >= ds,
+                    _t_inventory_records.c.created_at < de,
                     *r_scope,
                 ))
             ).scalar() or 0
@@ -4260,7 +4273,7 @@ def get_product_records(
                 operator=row.operator,
                 reason_category=row.reason_category,
                 reason_note=row.reason_note,
-                created_at=row.created_at.strftime('%Y-%m-%d %H:%M:%S') if isinstance(row.created_at, datetime) else row.created_at,
+                created_at=format_utc_iso(row.created_at),
                 variant=row.variant or '',
                 batch_no=row.batch_no or '',
             )
@@ -4305,21 +4318,33 @@ def get_inventory_records_paginated(
     sort_order: str = Query("desc", description="排序方向: asc/desc"),
     format: Optional[str] = Query(None, description="brief时精简返回"),
     warehouse_id: Optional[int] = Query(None, description="仓库ID"),
-    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.READ))
+    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.READ)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """获取所有进出库记录（分页+筛选）— Phase 2e: SA Core read."""
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
     r_scope = list(build_authorized_scope_predicates(_t_inventory_records, current_user, wh_id))
+    dialect = get_engine().dialect.name
 
     # 解析状态筛选
     status_filter = status.split(',') if status else None
 
-    # 构建过滤谓词（不含状态筛选 — 该项需在 Python 端二次过滤）
-    preds = list(r_scope)
+    date_preds = []
     if start_date:
-        preds.append(_sa_func.date(_t_inventory_records.c.created_at) >= start_date)
+        try:
+            start_utc, _ = local_day_utc_range(start_date, request_tz)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"无效的开始日期: {start_date}")
+        date_preds.append(_t_inventory_records.c.created_at >= datetime_bound(start_utc, dialect))
     if end_date:
-        preds.append(_sa_func.date(_t_inventory_records.c.created_at) <= end_date)
+        try:
+            _, end_utc = local_day_utc_range(end_date, request_tz)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"无效的结束日期: {end_date}")
+        date_preds.append(_t_inventory_records.c.created_at < datetime_bound(end_utc, dialect))
+
+    # 构建过滤谓词（不含状态筛选 — 该项需在 Python 端二次过滤）
+    preds = list(r_scope) + list(date_preds)
     if product_name:
         like = f'%{product_name}%'
         preds.append(or_(_t_materials.c.name.like(like), _t_materials.c.sku.like(like)))
@@ -4439,9 +4464,7 @@ def get_inventory_records_paginated(
             batch_details = None
             record_id = row.id
             record_type_val = row.type
-            ca = row.created_at
-            if isinstance(ca, datetime):
-                ca = ca.strftime('%Y-%m-%d %H:%M:%S')
+            ca = format_utc_iso(row.created_at)
 
             # 规格来源：入库记录经 batch_id join 拿到 batches.variant；出库记录
             # batch_id 为 NULL（FIFO 跨批次消耗，记于 batch_consumptions），需从
@@ -4503,11 +4526,7 @@ def get_inventory_records_paginated(
 
         # 如果有状态筛选，需要重新计算总数（与原逻辑一致：仅 start/end_date、product_name、record_type 参与该子查询）
         if status_filter:
-            count_preds = list(r_scope)
-            if start_date:
-                count_preds.append(_sa_func.date(_t_inventory_records.c.created_at) >= start_date)
-            if end_date:
-                count_preds.append(_sa_func.date(_t_inventory_records.c.created_at) <= end_date)
+            count_preds = list(r_scope) + list(date_preds)
             if product_name:
                 like = f'%{product_name}%'
                 count_preds.append(or_(_t_materials.c.name.like(like), _t_materials.c.sku.like(like)))
@@ -4620,7 +4639,8 @@ def _fmt_ambiguous_names(candidates) -> str:
 @app.post("/api/materials/stock-in", response_model=StockInResponse)
 async def stock_in(
     request: StockOperationRequest,
-    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.WRITE))
+    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.WRITE)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """入库操作（需要operate权限）- 自动创建批次，支持模糊匹配"""
     product_name = request.product_name
@@ -4749,9 +4769,10 @@ async def stock_in(
             )
 
     record_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
+    effective_tz = request_tz if isinstance(request_tz, ZoneInfo) else resolve_timezone()
     user_supplied_batch_no = bool(request.batch_no and request.batch_no.strip())
-    batch_no = request.batch_no.strip() if user_supplied_batch_no else generate_batch_no(material_id, warehouse_id=wh_id)
-    now_dt = datetime.now()
+    batch_no = request.batch_no.strip() if user_supplied_batch_no else generate_batch_no(material_id, warehouse_id=wh_id, tz=effective_tz)
+    now_dt = utc_now()
 
     with get_engine().begin() as sa_conn:
         # 单一真相源：从 active batches 聚合读取入库前库存（不再写 materials.quantity）。
@@ -4788,7 +4809,7 @@ async def stock_in(
                         detail=f"批次号 '{batch_no}' 在该仓库已存在，请换一个"
                     )
                 # 系统生成的：重新分配一个再试
-                batch_no = generate_batch_no(material_id, warehouse_id=wh_id)
+                batch_no = generate_batch_no(material_id, warehouse_id=wh_id, tz=effective_tz)
         if batch_id is None:
             raise HTTPException(status_code=409, detail="批次号生成冲突，请重试")
 
@@ -5012,7 +5033,7 @@ async def stock_out(
             )
 
     record_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
-    now_dt = datetime.now()
+    now_dt = utc_now()
 
     # ─── 分支 A：指定批次精确扣减 ───
     if stock_data.batch_no:
@@ -5468,7 +5489,8 @@ async def stock_out(
 @app.post("/api/materials/batches/move-location", response_model=BatchMoveResponse)
 async def move_batch_location(
     request: BatchMoveRequest,
-    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.WRITE))
+    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.WRITE)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """批次库位移动。
 
@@ -5578,7 +5600,7 @@ async def move_batch_location(
                          f"{batch.unit}，无法移位 {move_qty} {batch.unit}"),
             )
 
-        now_dt = datetime.now()
+        now_dt = utc_now()
         full_move = (move_qty == batch.quantity)
 
         if full_move:
@@ -5616,7 +5638,7 @@ async def move_batch_location(
             target_batch_id = None
             target_batch_no = None
             for _attempt in range(5):
-                candidate_no = generate_batch_no(batch.material_id, warehouse_id=wh_id)
+                candidate_no = generate_batch_no(batch.material_id, warehouse_id=wh_id, tz=request_tz)
                 try:
                     ins = sa_conn.execute(
                         insert(_t_batches).values(
@@ -5715,7 +5737,8 @@ def export_materials_excel(
     category: Optional[str] = Query(None, description="分类"),
     status: Optional[str] = Query(None, description="状态(逗号分隔)"),
     warehouse_id: Optional[int] = Query(None, description="仓库ID"),
-    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ))
+    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """导出库存数据为Excel — 一行一批次，含批次号、位置、联系方 — Phase 3f: SA Core read."""
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
@@ -5857,7 +5880,7 @@ def export_materials_excel(
     wb.save(output)
     output.seek(0)
 
-    filename = f"inventory_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    filename = f"inventory_{local_today_str(request_tz, '%Y%m%d_%H%M%S')}.xlsx"
     return StreamingResponse(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -6348,7 +6371,8 @@ async def preview_import_excel(
 @app.post("/api/materials/import-excel/confirm", response_model=ExcelImportResponse)
 async def confirm_import_excel(
     request: ExcelImportConfirm,
-    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.WRITE))
+    current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.WRITE)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """确认导入，执行变更单（需要operate权限）— 统一创建批次"""
     wh_id = require_warehouse_id(current_user, request.warehouse_id)
@@ -6359,7 +6383,7 @@ async def confirm_import_excel(
     warnings = []
     operator_user_id = current_user.id
     operator = request.operator if request.operator else current_user.get_operator_name()
-    now_dt = datetime.now()
+    now_dt = utc_now()
 
     # check_warehouse_access ignores its conn parameter (Phase 2b SA Core).
     check_warehouse_access(None, current_user, wh_id)
@@ -6430,7 +6454,7 @@ async def confirm_import_excel(
         # cursor only sees committed rows, so consecutive calls inside one txn
         # would collide. Track allocated numbers in-memory and bump the suffix
         # until unique.
-        today_prefix = datetime.now().strftime('%Y%m%d')
+        today_prefix = local_today_str(request_tz, '%Y%m%d')
         allocated_batch_nos = set()
         _next_batch_seq = None  # lazily seeded from the committed max on first use
 
@@ -6440,7 +6464,7 @@ async def confirm_import_excel(
             # same committed-max + 1 anyway.
             nonlocal _next_batch_seq
             if _next_batch_seq is None:
-                base = generate_batch_no(material_id, warehouse_id=wh_id)
+                base = generate_batch_no(material_id, warehouse_id=wh_id, tz=request_tz)
                 try:
                     _next_batch_seq = int(base.split('-')[-1])
                 except (ValueError, IndexError):
@@ -6891,18 +6915,28 @@ def export_inventory_records(
     product_name: Optional[str] = Query(None, description="产品名称"),
     record_type: Optional[str] = Query(None, description="记录类型(in/out)"),
     warehouse_id: Optional[int] = Query(None, description="仓库ID"),
-    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.READ))
+    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.READ)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """导出出入库记录为Excel（支持筛选，含批次信息）— Phase 3f: SA Core read."""
     from openpyxl import Workbook
 
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
+    dialect = get_engine().dialect.name
 
     preds = list(build_authorized_scope_predicates(_t_inventory_records, current_user, wh_id))
     if start_date:
-        preds.append(_sa_func.date(_t_inventory_records.c.created_at) >= start_date)
+        try:
+            start_utc, _ = local_day_utc_range(start_date, request_tz)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"无效的开始日期: {start_date}")
+        preds.append(_t_inventory_records.c.created_at >= datetime_bound(start_utc, dialect))
     if end_date:
-        preds.append(_sa_func.date(_t_inventory_records.c.created_at) <= end_date)
+        try:
+            _, end_utc = local_day_utc_range(end_date, request_tz)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"无效的结束日期: {end_date}")
+        preds.append(_t_inventory_records.c.created_at < datetime_bound(end_utc, dialect))
     if product_name:
         preds.append(_t_materials.c.name.like(f'%{product_name}%'))
     if record_type and record_type != 'all':
@@ -6988,8 +7022,7 @@ def export_inventory_records(
         elif record.type == RecordType.OUT.value:
             batch_info = batch_details_map.get(record.id, '')
 
-        created_at_str = (record.created_at.strftime('%Y-%m-%d %H:%M:%S')
-                          if isinstance(record.created_at, datetime) else record.created_at)
+        created_at_str = format_in_tz(record.created_at, request_tz)
 
         # 规格：入库用 batch_id join 的 variant；出库从被消耗批次取（batch_id 为 NULL）
         if record.type == RecordType.OUT.value:
@@ -7023,7 +7056,7 @@ def export_inventory_records(
     wb.save(output)
     output.seek(0)
 
-    filename = f"inventory_records_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    filename = f"inventory_records_{local_today_str(request_tz, '%Y%m%d_%H%M%S')}.xlsx"
     return StreamingResponse(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -7035,7 +7068,8 @@ def export_inventory_records(
 async def add_inventory_record(
     http_request: Request,
     request: ManualRecordRequest,
-    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.WRITE))
+    current_user: CurrentUser = Depends(require_permission(Resource.INVENTORY, Action.WRITE)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     """手动新增出入库记录（需要operate权限）- 返回StockInResponse或StockOutResponse"""
     # 使用请求中的operator，如果为空则使用当前用户名
@@ -7056,7 +7090,8 @@ async def add_inventory_record(
                 variant=request.variant,
                 warehouse_id=request.warehouse_id,
             ),
-            current_user
+            current_user,
+            request_tz=request_tz,
         )
         # 入库成功且填写了库位时，更新产品汇总库位（必须限定到 stock_in 实际写入的仓库/租户，
         # 否则同名 SKU 在其他租户/仓库的 location 会被一起改掉）
@@ -7640,7 +7675,7 @@ async def _restore_auto_start_mcp_connections(mcp_manager: MCPProcessManager):
                 sa_conn.execute(
                     update(_t_mcp_connections)
                     .where(_t_mcp_connections.c.id == row.id)
-                    .values(status=status_info['status'], updated_at=datetime.now().isoformat())
+                    .values(status=status_info['status'], updated_at=utc_now().isoformat() + "Z")
                 )
             ready = await mcp_manager.wait_for_protocol_ready(row.id, timeout=30.0)
             if not ready:
@@ -7753,7 +7788,7 @@ async def set_system_mode(
         upd = sa_conn.execute(
             update(_t_system_settings)
             .where(_t_system_settings.c.key == 'system_mode')
-            .values(value=mode, updated_at=datetime.now())
+            .values(value=mode, updated_at=utc_now())
         )
         if upd.rowcount == 0:
             sa_conn.execute(

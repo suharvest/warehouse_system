@@ -7,7 +7,7 @@ end_date, contact_id, operator_user_id, reason_category, sort_order, and
 multi-tenant isolation.
 """
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -55,7 +55,7 @@ def _seed_record(*, material_id, type_, quantity, warehouse_id, tenant_id,
         (material_id, type_, quantity, operator, operator_user_id,
          actual_operator, reason_category, reason_note, contact_id,
          warehouse_id, tenant_id,
-         created_at or datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+         created_at or datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')))
     rid = cur.lastrowid
     conn.commit()
     conn.close()
@@ -238,10 +238,11 @@ def test_records_date_filters_are_inclusive(admin_client,
     mid = _seed_material(name, sku, warehouse_id=default_warehouse_id,
                          tenant_id=1)
 
-    today = datetime.now().date()
-    d_minus_2 = (datetime.now() - timedelta(days=2))
-    d_minus_1 = (datetime.now() - timedelta(days=1))
-    d_today = datetime.now()
+    now_utc = datetime.now(timezone.utc)
+    today = now_utc.date()
+    d_minus_2 = now_utc - timedelta(days=2)
+    d_minus_1 = now_utc - timedelta(days=1)
+    d_today = now_utc
 
     for ts in (d_minus_2, d_minus_1, d_today):
         _seed_record(material_id=mid, type_='in', quantity=1,

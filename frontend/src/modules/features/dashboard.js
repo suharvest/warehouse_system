@@ -2,6 +2,7 @@
 import * as echarts from 'echarts';
 import { t } from '../../../i18n.js';
 import { dashboardApi } from '../api.js';
+import { getLocalDateString } from '../time.js';
 import {
     trendChart, categoryChart, topStockChart,
     setTrendChart, setCategoryChart, setTopStockChart,
@@ -23,12 +24,12 @@ export function onTotalStockClick() {
 }
 
 export function onTodayInClick() {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalDateString();
     if (switchTabFn) switchTabFn('records', { type: 'in', start_date: today, end_date: today });
 }
 
 export function onTodayOutClick() {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalDateString();
     if (switchTabFn) switchTabFn('records', { type: 'out', start_date: today, end_date: today });
 }
 

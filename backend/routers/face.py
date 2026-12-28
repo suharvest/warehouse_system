@@ -8,8 +8,8 @@ The face routers depend only on shared primitives from ``deps.py`` and
 on face submodules in ``backend/face/``; nothing here imports from
 ``app.py`` so we avoid a circular-import on FastAPI app boot.
 """
-from datetime import datetime
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 import base64 as _face_base64  # retained for parity with the previous in-line imports
 import json as _face_json
 import os as _os
@@ -25,9 +25,18 @@ from deps import (
     CurrentUser,
     Resource,
     get_db,
+    get_request_timezone,
     load_or_404,
     require_permission,
     resolve_warehouse_id,
+)
+from time_utils import (
+    format_utc_iso,
+    is_date_only_str,
+    local_day_utc_range,
+    parse_utc_naive,
+    utc_naive_to_db_str,
+    utc_now,
 )
 from metadata import (
     face_auth_logs as _t_face_auth_logs,
@@ -152,8 +161,8 @@ async def face_get_config(
         # 后台批量 embedding 补算进度（配置变更触发）：
         # {model_tag, done, total, running} 或 null（从未跑过）。UI 可选展示。
         "recompute_status": _get_recompute_status(tid),
-        "created_at": row.created_at.strftime('%Y-%m-%d %H:%M:%S') if isinstance(row.created_at, datetime) else row.created_at,
-        "updated_at": row.updated_at.strftime('%Y-%m-%d %H:%M:%S') if isinstance(row.updated_at, datetime) else row.updated_at,
+        "created_at": format_utc_iso(row.created_at),
+        "updated_at": format_utc_iso(row.updated_at),
     }
 
 
@@ -195,7 +204,7 @@ async def face_put_config(
         frequency = "always"
     # deprecated 列反向同步写入（旧版本回滚后仍能读到一致语义）。
     legacy_verify_mode = "session" if frequency == "session" else "interface"
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = utc_naive_to_db_str(utc_now())
     with get_engine().begin() as sa_conn:
         existing = sa_conn.execute(
             select(
@@ -410,7 +419,7 @@ async def face_list_enrollments(
             "id": r.id, "subject_id": r.subject_id, "tenant_id": r.tenant_id,
             "model_tag": r.model_tag, "applies_to_warehouse_ids": applies,
             "is_active": bool(r.is_active),
-            "enrolled_at": r.enrolled_at, "enrolled_by": r.enrolled_by,
+            "enrolled_at": format_utc_iso(r.enrolled_at), "enrolled_by": r.enrolled_by,
         })
     return out
 
@@ -586,6 +595,7 @@ async def face_list_logs(
     page_size: int = 50,
     tenant_id: Optional[int] = None,
     current_user: 'CurrentUser' = Depends(require_permission(Resource.FACE, Action.ADMIN)),
+    request_tz: ZoneInfo = Depends(get_request_timezone),
 ):
     tid = _face_resolve_tenant(current_user, tenant_id)
     if page < 1:
@@ -599,9 +609,27 @@ async def face_list_logs(
     if operation:
         preds.append(_t_face_auth_logs.c.operation == operation)
     if start:
-        preds.append(_t_face_auth_logs.c.created_at >= start)
+        if is_date_only_str(start):
+            try:
+                start_utc, _ = local_day_utc_range(start, request_tz)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"无效的开始日期: {start}")
+            preds.append(_t_face_auth_logs.c.created_at >= utc_naive_to_db_str(start_utc))
+        else:
+            parsed_start = parse_utc_naive(start)
+            bound_start = utc_naive_to_db_str(parsed_start) if parsed_start is not None else start
+            preds.append(_t_face_auth_logs.c.created_at >= bound_start)
     if end:
-        preds.append(_t_face_auth_logs.c.created_at <= end)
+        if is_date_only_str(end):
+            try:
+                _, end_utc = local_day_utc_range(end, request_tz)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"无效的结束日期: {end}")
+            preds.append(_t_face_auth_logs.c.created_at < utc_naive_to_db_str(end_utc))
+        else:
+            parsed_end = parse_utc_naive(end)
+            bound_end = utc_naive_to_db_str(parsed_end) if parsed_end is not None else end
+            preds.append(_t_face_auth_logs.c.created_at <= bound_end)
     offset = (page - 1) * page_size
     with get_engine().connect() as sa_conn:
         total = sa_conn.execute(
@@ -616,8 +644,7 @@ async def face_list_logs(
     items = []
     for r in rows:
         d = dict(r._mapping)
-        if isinstance(d.get('created_at'), datetime):
-            d['created_at'] = d['created_at'].strftime('%Y-%m-%d %H:%M:%S')
+        d['created_at'] = format_utc_iso(d.get('created_at'))
         items.append(d)
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -882,10 +909,8 @@ async def face_list_subjects(
     out = []
     for r in rows:
         d = dict(r._mapping)
-        if isinstance(d.get('created_at'), datetime):
-            d['created_at'] = d['created_at'].strftime('%Y-%m-%d %H:%M:%S')
-        if isinstance(d.get('updated_at'), datetime):
-            d['updated_at'] = d['updated_at'].strftime('%Y-%m-%d %H:%M:%S')
+        d['created_at'] = format_utc_iso(d.get('created_at'))
+        d['updated_at'] = format_utc_iso(d.get('updated_at'))
         out.append(d)
     return out
 
@@ -899,6 +924,7 @@ async def face_create_subject(
     tid = _face_resolve_tenant(current_user, tenant_id)
     if not payload.name or not payload.name.strip():
         raise HTTPException(status_code=400, detail="姓名不能为空")
+    now = utc_naive_to_db_str(utc_now())
     with get_engine().begin() as sa_conn:
         result = sa_conn.execute(
             insert(_t_face_subjects).values(
@@ -908,8 +934,8 @@ async def face_create_subject(
                 note=(payload.note or None),
                 is_active=1 if payload.is_active else 0,
                 created_by=current_user.id,
-                created_at=_sa_func.current_timestamp(),
-                updated_at=_sa_func.current_timestamp(),
+                created_at=now,
+                updated_at=now,
             )
         )
         sid = result.inserted_primary_key[0]
@@ -926,6 +952,7 @@ async def face_update_subject(
     tid = _face_resolve_tenant(current_user, tenant_id)
     if not payload.name or not payload.name.strip():
         raise HTTPException(status_code=400, detail="姓名不能为空")
+    now = utc_naive_to_db_str(utc_now())
     with get_engine().begin() as sa_conn:
         load_or_404(
             sa_conn, _t_face_subjects, subject_id,
@@ -940,7 +967,7 @@ async def face_update_subject(
                 employee_id=(payload.employee_id or None),
                 note=(payload.note or None),
                 is_active=1 if payload.is_active else 0,
-                updated_at=_sa_func.current_timestamp(),
+                updated_at=now,
             )
         )
         return {"success": True, "id": subject_id}

@@ -44,7 +44,8 @@ FROM python:3.12-alpine
 # libgcc: bcrypt 等 C 扩展需要
 # ca-certificates: requests/websockets HTTPS 连接需要
 # procps: pgrep/ps，MCPProcessManager 启动时清理孤儿 mcp_pipe.py 需要
-RUN apk add --no-cache libffi libgcc ca-certificates procps
+# tzdata: Python zoneinfo.ZoneInfo("Asia/Shanghai") 等 IANA 时区换算需要
+RUN apk add --no-cache libffi libgcc ca-certificates procps tzdata
 
 RUN adduser -D -u 1000 appuser && mkdir -p /data /app/logs
 WORKDIR /app

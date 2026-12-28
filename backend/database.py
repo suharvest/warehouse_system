@@ -5,6 +5,10 @@ import hashlib
 import secrets
 from datetime import datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
+
+from time_utils import local_today_str, resolve_timezone, utc_now
+from typing import Optional
 import random
 
 from models import RecordType, RoleName
@@ -991,7 +995,12 @@ def get_materials_quantity_map(material_ids):
         return {int(r.material_id): int(r.qty or 0) for r in conn.execute(stmt).fetchall()}
 
 
-def generate_batch_no(material_id: int, warehouse_id: int, cursor=None) -> str:
+def generate_batch_no(
+    material_id: int,
+    warehouse_id: int,
+    cursor=None,
+    tz: Optional[ZoneInfo] = None,
+) -> str:
     """生成批次号: YYYYMMDD-XXX (warehouse-scoped unique)
 
     传入 cursor 可在同一事务内看到未提交的批次（避免批量创建时序号冲突）。
@@ -1013,7 +1022,8 @@ def generate_batch_no(material_id: int, warehouse_id: int, cursor=None) -> str:
             "(batch_no, warehouse_id) 是复合唯一约束，NULL/0/非整型会绕过 DB 层保护，"
             "可能导致跨租户批次号碰撞。请在调用前通过 require_warehouse_id() 解析。"
         )
-    today = datetime.now().strftime('%Y%m%d')
+    effective_tz = tz if isinstance(tz, ZoneInfo) else resolve_timezone()
+    today = local_today_str(effective_tz, '%Y%m%d')
     like_pat = f'{today}-%'
 
     if cursor is not None:
@@ -1253,7 +1263,7 @@ def generate_mock_data():
     # 缓存列（与 import-excel 路径一致写 0）。每个 mock 物料建一条初始批次
     # 承载库存，并配套一条带 batch_id 的入库记录——保证 mock 环境与真实
     # 业务入口（stock-in / import-excel）产出的数据形态一致，不存在无批次物料。
-    seed_date = datetime.now() - timedelta(days=30)
+    seed_date = utc_now() - timedelta(days=30)
     seed_batch_prefix = seed_date.strftime('%Y%m%d')
     seed_time_str = seed_date.replace(hour=10, minute=0, second=0).strftime('%Y-%m-%d %H:%M:%S')
     for seq, material in enumerate(materials_data, start=1):
@@ -1308,7 +1318,7 @@ def generate_mock_data():
 
     # 生成过去7天的记录
     for day_offset in range(7, 0, -1):
-        record_date = datetime.now() - timedelta(days=day_offset)
+        record_date = utc_now() - timedelta(days=day_offset)
         # 每天5-15条记录
         num_records = random.randint(5, 15)
 
@@ -1330,7 +1340,7 @@ def generate_mock_data():
             ''', (material_id, record_type, quantity, operator, reason_category, reason_note, record_time.strftime('%Y-%m-%d %H:%M:%S')))
 
     # 生成今天的记录（更多一些）
-    today = datetime.now()
+    today = utc_now()
     num_today_records = random.randint(15, 25)
 
     for _ in range(num_today_records):
@@ -1341,7 +1351,7 @@ def generate_mock_data():
         reason_category, reason_note = _pick_reason(record_type)
 
         # 今天的随机时间
-        hour = random.randint(8, datetime.now().hour if datetime.now().hour > 8 else 9)
+        hour = random.randint(0, today.hour)
         minute = random.randint(0, 59)
         record_time = today.replace(hour=hour, minute=minute)
 

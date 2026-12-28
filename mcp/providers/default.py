@@ -9,10 +9,30 @@
 
 import json
 import logging
+import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .base import BaseProvider
+
+
+def _resolve_mcp_timezone() -> tuple[ZoneInfo, str | None]:
+    """Resolve business timezone for headless MCP requests: APP_TIMEZONE -> TZ -> UTC.
+
+    Returns ``(tz, header_name)``. ``header_name`` is ``None`` when no valid
+    explicit timezone env is configured, so standalone MCP callers do not
+    override the backend's own ``APP_TIMEZONE``.
+    """
+    for raw in (os.environ.get("APP_TIMEZONE"), os.environ.get("TZ")):
+        name = (raw or "").strip().lstrip(":")
+        if not name:
+            continue
+        try:
+            return ZoneInfo(name), name
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            continue
+    return ZoneInfo("UTC"), None
 
 # Cloud WS gateway (watcher-agent-api.seeed.cc) caps inbound frames around 13 KB.
 # Trim per-tool responses to a safer threshold so a single big result can't kill
@@ -136,6 +156,13 @@ class DefaultProvider(BaseProvider):
             }
         super().__init__(config)
         self.max_results = int(config.get("max_results", 10))
+
+    def get_auth_headers(self) -> dict:
+        headers = super().get_auth_headers()
+        _, tz_name = _resolve_mcp_timezone()
+        if tz_name:
+            headers["X-Timezone"] = tz_name
+        return headers
 
     def resolve_name(self, text, entity_type="all"):
         return self.http_get("/fuzzy-match", params={"q": text, "entity_type": entity_type})
@@ -440,6 +467,7 @@ class DefaultProvider(BaseProvider):
 
     def get_today_statistics(self):
         try:
+            tz, _ = _resolve_mcp_timezone()
             data = self.http_get("/dashboard/stats")
 
             if isinstance(data, dict) and "error" in data:
@@ -449,7 +477,7 @@ class DefaultProvider(BaseProvider):
                     "message": f"查询统计数据失败: {data['error']}",
                 }
 
-            today = datetime.now().strftime("%Y-%m-%d")
+            today = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
 
             return {
                 "success": True,

@@ -61,6 +61,9 @@ services:
       # 云端/线上版默认不开放人脸识别；私有部署需要时显式设 FACE_ENABLED=true。
       - FACE_ENABLED=${FACE_ENABLED:-false}
       - FACE_WE2_SIMULATOR_ENABLED=${FACE_WE2_SIMULATOR_ENABLED:-0}
+      # 可选：无浏览器场景（语音/MCP 等未传 X-Timezone/tz 时）的默认业务 IANA 时区，
+      # 仅影响自然日口径、导出时间与批次号日期前缀；数据库存储恒为 UTC，修改此值不污染历史数据。
+      - APP_TIMEZONE=${APP_TIMEZONE:-}
     restart: unless-stopped
     deploy:
       resources:

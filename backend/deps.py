@@ -17,11 +17,11 @@ verbatim (no logic changes) so that the snapshot in
 import logging
 import os
 from contextlib import contextmanager
-from datetime import datetime
 from enum import Enum, IntEnum
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import and_, false, or_, select, update
 
 from database import (
@@ -40,6 +40,15 @@ from metadata import (
     warehouses as _t_warehouses,
 )
 from models import RoleName
+from time_utils import format_utc_iso, parse_utc_naive, resolve_timezone, utc_now
+
+
+def get_request_timezone(
+    request: Request,
+    tz: Optional[str] = Query(None, description="IANA 时区名（如 Asia/Shanghai）"),
+) -> ZoneInfo:
+    """Resolve business timezone for a request: query ``tz`` > ``X-Timezone`` > env > UTC."""
+    return resolve_timezone(tz, request.headers.get("X-Timezone"))
 
 
 # Module-level constants used by audit_log. Mirror the values previously
@@ -235,7 +244,7 @@ async def get_current_user(request: Request) -> CurrentUser:
                 sa_conn.execute(
                     update(_t_api_keys)
                     .where(_t_api_keys.c.id == key_row.id)
-                    .values(last_used_at=datetime.now())
+                    .values(last_used_at=utc_now())
                 )
 
         if key_row:
@@ -278,12 +287,8 @@ async def get_current_user(request: Request) -> CurrentUser:
 
         if session_row:
             # 检查是否过期 — SA returns DateTime as datetime or string depending on dialect
-            ea = session_row.expires_at
-            if isinstance(ea, datetime):
-                expires_at = ea
-            else:
-                expires_at = datetime.strptime(str(ea), '%Y-%m-%d %H:%M:%S')
-            if expires_at > datetime.now():
+            expires_at = parse_utc_naive(session_row.expires_at)
+            if expires_at is not None and expires_at > utc_now():
                 return CurrentUser(
                     user_id=session_row.user_id,
                     username=session_row.username,
@@ -491,7 +496,7 @@ def audit_log(action: str, user_id: int = None, username: str = None, details: d
         "action": action,
         "user_id": user_id,
         "username": username,
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": format_utc_iso(utc_now()),
         "details": details or {}
     }
     logger.info(f"AUDIT: {action} | user={username}({user_id}) | {details}")

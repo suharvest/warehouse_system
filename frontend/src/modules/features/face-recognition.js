@@ -3,6 +3,7 @@ import { t } from '../../../i18n.js';
 import { faceApi, warehousesApi } from '../api.js';
 import { showToast } from '../ui-components.js';
 import { getCurrentUser, API_BASE_URL } from '../state.js';
+import { formatDate, formatDateTime } from '../time.js';
 import { initFilterDrawers } from '../ui/filter-drawer.js';
 
 const DEFAULT_CONFIG = {
@@ -882,8 +883,7 @@ function renderEnrollmentRow(item) {
     const whText = whIds.length === 0
         ? tt('faceAppliesAll', '全部仓库')
         : whIds.map(id => (allWarehouses.find(w => w.id === id) || {}).name || `#${id}`).join(', ');
-    // 后端时间可能是 "2026-07-01T08:35:57" 或 "2026-07-01 08:35:57"，只取日期部分
-    const created = String(item.enrolled_at || item.created_at || '').slice(0, 10) || '-';
+    const created = formatDate(item.enrolled_at || item.created_at);
     return `
         <tr>
             <td class="is-mono">#${escapeHtml(item.id)}</td>
@@ -1250,7 +1250,7 @@ function renderLogsRows() {
         const decisionClass = item.decision === 'pass' ? 'status-normal' : (item.decision === 'deny' ? 'status-disabled' : '');
         return `
             <tr>
-                <td>${escapeHtml((item.created_at || '').replace('T', ' ').slice(0, 19))}</td>
+                <td>${escapeHtml(formatDateTime(item.created_at))}</td>
                 <td>${escapeHtml(callerText)}</td>
                 <td>${escapeHtml(opLabel(item.operation))}</td>
                 <td>${escapeHtml(matchedName)}</td>
