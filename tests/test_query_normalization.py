@@ -118,6 +118,104 @@ class TestSpokenSpecNormalization:
         assert normalize_query(once) == once
 
 
+class TestEnglishSpokenSpecNormalization:
+    """英文口语数字/工业规格 ITN 与严格词边界防误伤。"""
+
+    @pytest.mark.parametrize("src,want", [
+        # 字母型号前缀 + 英文数词
+        ("M Four", "M4"),
+        ("M-four", "M4"),
+        ("m four", "m4"),
+        ("CM Four", "CM4"),
+        ("M Four by Twelve", "M4x12"),
+        ("M Four x Twelve", "M4x12"),
+        ("M4 by 12", "M4x12"),
+        ("four by twelve", "4x12"),
+        ("E Three Z", "E3Z"),
+        ("E Three A", "E3A"),
+        ("SHT Thirty", "SHT30"),
+        ("Cat Six", "Cat6"),
+        ("Sixteen G", "16G"),
+        ("Sixteen GB", "16GB"),
+        ("16 GB", "16GB"),
+        ("F One dash Zero Two", "F1-02"),
+        ("F One Oh Two", "F102"),
+        ("F1-Zero Two", "F1-02"),
+        ("R three oh five", "R305"),
+        ("R three zero five", "R305"),
+        ("M twenty four", "M24"),
+        ("M four hundred", "M400"),
+        ("螺母 M Four", "螺母 M4"),
+        ("螺母M Four", "螺母M4"),
+        ("M four o ring", "M4 o ring"),
+        # 英文数词/阿拉伯数字 + 工业单位
+        ("four hundred watts", "400W"),
+        ("400 watts", "400W"),
+        ("four hundred watt", "400W"),
+        ("twenty four volts", "24V"),
+        ("twenty-four volts", "24V"),
+        ("24 volts", "24V"),
+        ("24 volt", "24V"),
+        ("five amps", "5A"),
+        ("5 amps", "5A"),
+        ("5 amp", "5A"),
+        ("twenty four volts five amps", "24V 5A"),
+        ("three hundred five meters", "305m"),
+        ("three hundred and five meters", "305m"),
+        ("three oh five meters", "305m"),
+        ("three zero five meters", "305m"),
+        ("305 meters", "305m"),
+        ("twelve millimeters", "12mm"),
+        ("12 mm", "12mm"),
+        ("servo motor four hundred watts", "servo motor 400W"),
+        ("three point three volts", "3.3V"),
+        ("two thousand four hundred watts", "2400W"),
+        ("10 M four", "10 M4"),
+        ("24 V 5 A", "24V 5A"),
+        ("Check stock on M Four.", "Check stock on M4."),
+    ])
+    def test_converts_english_spoken_specs(self, src, want):
+        assert cn_digits_to_arabic(src) == want
+        assert normalize_query(src) == want
+
+    @pytest.mark.parametrize("src", [
+        "motor",
+        "sensor",
+        "format",
+        "someone",
+        "stone",
+        "motion",
+        "raspberry pi",
+        "for",
+        "to",
+        "too",
+        "for one",
+        "to two",
+        "too four",
+        "this one",
+        "no one",
+        "need four",
+        "a dash of salt",
+        "5 a day",
+        "give me five a day",
+        "16 g",
+    ])
+    def test_does_not_corrupt_ordinary_english(self, src):
+        assert cn_digits_to_arabic(src) == src
+        assert normalize_query(src) == src
+
+    @pytest.mark.parametrize("src", [
+        "M Four", "M-four", "CM Four", "M Four by Twelve", "M Four x Twelve",
+        "E Three Z", "SHT Thirty", "Cat Six", "Sixteen G", "Sixteen GB",
+        "F One dash Zero Two", "F One Oh Two", "four hundred watts",
+        "twenty four volts five amps", "three hundred five meters",
+        "twelve millimeters", "M four o ring",
+    ])
+    def test_english_spoken_spec_idempotent(self, src):
+        once = normalize_query(src)
+        assert normalize_query(once) == once
+
+
 class TestQueryPrefix:
     """LLM 把用户话里的引导词一起塞进参数。"""
 
@@ -249,6 +347,20 @@ class TestConsistencyWithFuzzyMatch:
             "四x零七十五", "四x零点七五", "四x零零五", "三x一点五", "四x十二",
             "螺母 M四", "罗姆M四", "伺服电机 四百瓦", "拖链电缆 四x零七十五",
             "开关电源 二十四伏五安", "10-8四通", "X二十个",
+            "M Four", "M-four", "CM Four", "M Four by Twelve", "M Four x Twelve",
+            "E Three Z", "E Three A", "SHT Thirty", "Cat Six",
+            "Sixteen G", "Sixteen GB", "F One dash Zero Two", "F One Oh Two",
+            "R three oh five", "R three zero five", "M twenty four", "M four hundred",
+            "four hundred watts", "400 watts", "four hundred watt",
+            "twenty four volts", "twenty-four volts", "24 volts", "24 volt",
+            "five amps", "5 amps", "5 amp", "twenty four volts five amps",
+            "three hundred five meters", "305 meters", "twelve millimeters", "12 mm",
+            "three oh five meters", "three zero five meters",
+            "three point three volts", "two thousand four hundred watts",
+            "motor", "sensor", "format", "someone", "stone", "motion",
+            "raspberry pi", "for one", "to two", "too four", "this one",
+            "no one", "need four", "M four o ring", "10 M four", "24 V 5 A",
+            "Check stock on M Four.",
         ]
         mismatched = [
             (s, cn_digits_to_arabic(s), backend_itn(s))

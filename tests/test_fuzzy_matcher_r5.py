@@ -434,7 +434,7 @@ class TestSpokenSpecFuzzyResolution:
             matcher = _fresh_matcher()
             matcher.invalidate_cache(entity_type="material")
 
-            for q in ("M4", "M四"):
+            for q in ("M4", "M四", "M Four", "M-four"):
                 res = matcher.resolve(q, entity_type="material", warehouse_id=isolated_wh)
                 assert res["confident"] is False, f"{q!r} 存在多候选竞争，不应判 confident: {res}"
                 assert len(res["candidates"]) >= 3
@@ -445,11 +445,17 @@ class TestSpokenSpecFuzzyResolution:
                 assert "树莓派 CM4 模组" in cnames
 
             # 精确匹配（100.0 且无平分）仍应直接 confident=True
-            for q in ("螺母 M4", "螺母 M四"):
+            for q in ("螺母 M4", "螺母 M四", "螺母 M Four"):
                 res = matcher.resolve(q, entity_type="material", warehouse_id=isolated_wh)
                 assert res["confident"] is True, f"精确查询 {q!r} 应为 confident: {res}"
                 assert res["best_match"]["name"] == "螺母 M4"
                 assert res["best_match"]["score"] == 100.0
+
+            # 英文复合规格命中螺栓 M4x12 / CM4
+            res_bolt = matcher.resolve("M Four by Twelve", entity_type="material", warehouse_id=isolated_wh)
+            assert res_bolt["best_match"]["extra"]["canonical_name"] == "螺栓 M4x12"
+            res_cm4 = matcher.resolve("CM Four", entity_type="material", warehouse_id=isolated_wh)
+            assert res_cm4["best_match"]["extra"]["canonical_name"] == "树莓派 CM4 模组"
 
             # 边界单测：单候选 >= 75.0 仍 confident；95.0 分差 > 5.0 仍 confident
             assert matcher._judge_confident([{"score": 75.0}]) is True

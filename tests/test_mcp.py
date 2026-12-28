@@ -1672,6 +1672,96 @@ class TestMCPStockOutDefaultReason:
                     conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
             get_fuzzy_matcher().invalidate_cache(entity_type="material")
 
+    def test_query_stock_and_stock_out_english_m_four_ambiguity_e2e(
+            self, monkeypatch, admin_client, default_warehouse_id):
+        """端到端复现 J4012 英文语音现场（21:56:32）：ASR 输出 'M Four'。
+        query_stock 与 stock_out 均应命中 3 候选且绝不盲扣减库存。"""
+        from db import get_engine
+        from metadata import batches as _t_batches, materials as _t_materials
+
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        inserted_mids = []
+        nut_mid = None
+        with eng.begin() as conn:
+            nut_mid = conn.execute(_t_materials.insert().values(
+                name="螺母 M4", sku=f"MCH-EN-NUT-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(nut_mid)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BENNUT-{tag}", material_id=nut_mid,
+                quantity=10, initial_quantity=10, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="A-01", tenant_id=1,
+            ))
+            bolt_mid = conn.execute(_t_materials.insert().values(
+                name="螺栓 M4x12", sku=f"MCH-EN-BOLT-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(bolt_mid)
+            cm4_mid = conn.execute(_t_materials.insert().values(
+                name="树莓派 CM4 模组", sku="ELC-CM4", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(cm4_mid)
+
+        from app import get_fuzzy_matcher
+        get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+        warehouse_mcp = _import_warehouse_mcp()
+        from providers.default import DefaultProvider
+
+        class _TestClientProvider(DefaultProvider):
+            def __init__(self):
+                self.max_results = 10
+
+            def http_get(self, path, params=None):
+                r = admin_client.get(f"/api{path}", params=params or {})
+                if r.status_code != 200:
+                    return {"error": r.text}
+                return r.json()
+
+            def http_post(self, path, payload=None):
+                r = admin_client.post(f"/api{path}", json=payload or {})
+                return r.json()
+
+        monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _TestClientProvider())
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", lambda *a, **k: (None, None))
+        try:
+            q_fn = getattr(warehouse_mcp.query_stock, "fn", warehouse_mcp.query_stock)
+            q_resp = asyncio.run(q_fn(product_name="M Four"))
+            assert q_resp["ok"] is False
+            assert q_resp["executed"] is False
+            assert q_resp["say_kind"] == "ask"
+            assert "螺母 M4" in q_resp["say"]
+            assert "树莓派 CM4 模组（ELC-CM4）" in q_resp["say"]
+            assert "螺栓 M4x12" in q_resp["say"]
+            assert len(q_resp["data"]["candidates"]) >= 3
+
+            o_fn = getattr(warehouse_mcp.stock_out, "fn", warehouse_mcp.stock_out)
+            o_resp = asyncio.run(o_fn(product_name="M Four", quantity=1))
+            assert o_resp["ok"] is False
+            assert o_resp["executed"] is False
+            assert o_resp["say_kind"] == "ask"
+            assert len(o_resp["data"]["candidates"]) >= 3
+
+            from sqlalchemy import select as _select
+            with eng.connect() as conn:
+                qty = conn.execute(
+                    _select(_t_batches.c.quantity).where(_t_batches.c.material_id == nut_mid)
+                ).scalar_one()
+            assert qty == 10
+        finally:
+            with eng.begin() as conn:
+                if nut_mid is not None:
+                    conn.execute(_t_batches.delete().where(_t_batches.c.material_id == nut_mid))
+                if inserted_mids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
+            get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
 
 class TestMCPDomainVocabulary:
     """只读领域词表暴露：tool + resource，去重/排序/limit/租户隔离，严禁外联 OVS。"""
