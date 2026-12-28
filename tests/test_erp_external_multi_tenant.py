@@ -38,14 +38,20 @@ def _restore_admin_tenant():
 
 
 def _set_system_mode(mode: str):
-    from database import get_db_connection
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('system_mode', ?)",
-        (mode,))
-    conn.commit()
-    conn.close()
+    from sqlalchemy import insert, update
+    from db import get_engine
+    from metadata import system_settings
+
+    with get_engine().begin() as conn:
+        upd = conn.execute(
+            update(system_settings)
+            .where(system_settings.c.key == "system_mode")
+            .values(value=mode)
+        )
+        if upd.rowcount == 0:
+            conn.execute(
+                insert(system_settings).values(key="system_mode", value=mode)
+            )
 
 
 def _make_tenant(admin_client, suffix=None):

@@ -21,15 +21,20 @@ import pytest
 # ---------------------------------------------------------------------------
 
 def _set_system_mode(mode: str):
-    from database import get_db_connection
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('system_mode', ?)",
-        (mode,),
-    )
-    conn.commit()
-    conn.close()
+    from sqlalchemy import insert, update
+    from db import get_engine
+    from metadata import system_settings
+
+    with get_engine().begin() as conn:
+        upd = conn.execute(
+            update(system_settings)
+            .where(system_settings.c.key == "system_mode")
+            .values(value=mode)
+        )
+        if upd.rowcount == 0:
+            conn.execute(
+                insert(system_settings).values(key="system_mode", value=mode)
+            )
 
 
 def _insert_provider(tenant_id=1, filename=None, config=None, is_active=1):
@@ -791,15 +796,22 @@ class TestSavepointSemantics:
     """
 
     def test_nested_rollback_keeps_outer_writes(self):
+        import sqlalchemy as sa
         from sqlalchemy import text
         from sqlalchemy.exc import IntegrityError
         from db import get_engine
 
         eng = get_engine()
+        probe_md = sa.MetaData()
+        sa.Table(
+            "_sp_probe",
+            probe_md,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("u", sa.String(64), unique=True),
+        )
         with eng.begin() as c:
             c.execute(text("DROP TABLE IF EXISTS _sp_probe"))
-            c.execute(text(
-                "CREATE TABLE _sp_probe (id INTEGER PRIMARY KEY, u TEXT UNIQUE)"))
+            probe_md.create_all(c)
         try:
             with eng.begin() as c:
                 c.execute(text("INSERT INTO _sp_probe (u) VALUES ('a')"))

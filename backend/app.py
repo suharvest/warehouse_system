@@ -5163,19 +5163,17 @@ async def stock_out(
                     if remaining_to_consume <= 0:
                         break
                     take = min(fb.quantity, remaining_to_consume)
+                    new_fb_qty = fb.quantity - take
                     upd = sa_conn.execute(
                         update(_t_batches)
                         .where(and_(
                             _t_batches.c.id == fb.id,
-                            _t_batches.c.quantity >= take,
+                            _t_batches.c.quantity == fb.quantity,
                             _t_batches.c.is_exhausted == 0,
                         ))
                         .values(
-                            quantity=_t_batches.c.quantity - take,
-                            is_exhausted=case(
-                                (_t_batches.c.quantity - take <= 0, 1),
-                                else_=0,
-                            ),
+                            quantity=new_fb_qty,
+                            is_exhausted=1 if new_fb_qty <= 0 else 0,
                         )
                     )
                     if upd.rowcount != 1:
@@ -5249,19 +5247,17 @@ async def stock_out(
             record_id = ins_rec.inserted_primary_key[0]
 
             consume_qty = quantity
+            new_batch_qty = batch.quantity - consume_qty
             batch_upd = sa_conn.execute(
                 update(_t_batches)
                     .where(and_(
                         _t_batches.c.id == batch.id,
-                        _t_batches.c.quantity >= consume_qty,
+                        _t_batches.c.quantity == batch.quantity,
                         _t_batches.c.is_exhausted == 0,
                     ))
                     .values(
-                        quantity=_t_batches.c.quantity - consume_qty,
-                        is_exhausted=case(
-                            (_t_batches.c.quantity - consume_qty <= 0, 1),
-                            else_=0,
-                        ),
+                        quantity=new_batch_qty,
+                        is_exhausted=1 if new_batch_qty <= 0 else 0,
                     )
             )
             if batch_upd.rowcount != 1:
@@ -5389,20 +5385,18 @@ async def stock_out(
             if remaining_to_consume <= 0:
                 break
             consume_qty = min(b.quantity, remaining_to_consume)
+            new_batch_qty = b.quantity - consume_qty
             remaining_to_consume -= consume_qty
             batch_upd = sa_conn.execute(
                 update(_t_batches)
                     .where(and_(
                         _t_batches.c.id == b.id,
-                        _t_batches.c.quantity >= consume_qty,
+                        _t_batches.c.quantity == b.quantity,
                         _t_batches.c.is_exhausted == 0,
                     ))
                     .values(
-                        quantity=_t_batches.c.quantity - consume_qty,
-                        is_exhausted=case(
-                            (_t_batches.c.quantity - consume_qty <= 0, 1),
-                            else_=0,
-                        ),
+                        quantity=new_batch_qty,
+                        is_exhausted=1 if new_batch_qty <= 0 else 0,
                     )
             )
             if batch_upd.rowcount != 1:
