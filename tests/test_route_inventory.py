@@ -64,6 +64,12 @@ def _collect_routes() -> list[dict]:
             if not methods:
                 continue
             name = getattr(r, "name", "") or ""
+            # serve_spa (GET /{path:path}) is conditionally mounted in backend/app.py
+            # only when frontend/dist/index.html or /app/static/index.html exists.
+            # Exclude it so the snapshot stays deterministic across clean checkouts,
+            # backend-only CI jobs, and dev machines with a local frontend build.
+            if name == "serve_spa" and prefix + r.path == "/{path:path}":
+                continue
             rm = getattr(r, "response_model", None)
             rm_name = rm.__name__ if rm is not None else None
             status_code = getattr(r, "status_code", None)

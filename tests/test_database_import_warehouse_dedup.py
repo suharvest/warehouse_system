@@ -59,7 +59,8 @@ def _materials_table(conn, sku):
 def _warehouses_table(conn, rows):
     conn.execute(
         "CREATE TABLE warehouses (id INTEGER PRIMARY KEY, slug TEXT, name TEXT, "
-        "is_default INTEGER, is_disabled INTEGER, tenant_id INTEGER, created_at TEXT)"
+        "is_default INTEGER, is_disabled INTEGER, tenant_id INTEGER, "
+        "created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
     )
     conn.executemany(
         "INSERT INTO warehouses (id, slug, name, is_default, is_disabled) "

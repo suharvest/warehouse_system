@@ -19,7 +19,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
+
+# WE2 simulator dependencies live in the optional `we2-sim` extra (excluded from
+# default deps and prod Alpine images). Install with: uv sync --extra we2-sim
+pytest.importorskip("PIL", reason="we2-sim optional extra (Pillow) not installed")
+pytest.importorskip(
+    "ai_edge_litert",
+    reason="we2-sim optional extra (ai-edge-litert) not installed",
+)
+from PIL import Image  # noqa: E402
 
 # Ensure backend is importable (mirrors conftest)
 BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
