@@ -3939,6 +3939,14 @@ class TestMCPDomainVocabulary:
                 {"success": True, "items": [{"name": "停用料", "is_disabled": 1, "tenant_id": "T1", "warehouse_id": "W1"}], "total": 1}
             ).get_domain_vocabulary()
             assert all_inactive["success"] is True and all_inactive["terms"] == []
+            # m-R25-01: 含孤立代理项 \ud800 的单条脏记录不得崩溃整批有效词条构建
+            with_surrogate = _ExtVocabDriftProvider(
+                {"success": True, "items": [
+                    {"name": "bad\ud800term", "tenant_id": "T1", "warehouse_id": "W1"},
+                    {"name": "正常词条", "quantity": 3, "tenant_id": "T1", "warehouse_id": "W1"},
+                ], "total": 2}
+            ).get_domain_vocabulary()
+            assert with_surrogate["success"] is True and with_surrogate["terms"] == ["正常词条"]
 
             # m-R15-01: DefaultProvider /materials/all 瞬态返回畸形 [{}] 绝不写入 30s 缓存，恢复后立刻成功
             transient_calls = {"n": 0}
@@ -4044,6 +4052,17 @@ class TestMCPDomainVocabulary:
                 {"success": False, "status_code": 404, "error": "批次不存在"}
             ).query_stock("20250101-1")
             assert r_domain_nf["success"] is False and "没有与" in r_domain_nf["message"]
+
+            # M-R25-01: 合法 FastAPI BatchDetailResponse 成功响应（带默认 "error": None）
+            # 在直接 query_batch 与路由 query_stock 两条路径均须正常返回成功
+            valid_batch_with_null_err = {
+                "success": True,
+                "batch": {"batch_no": "20250101-1", "material_name": "螺母", "quantity": 5},
+                "error": None,
+            }
+            p_vb = _RoutedBatchMalformed200Provider(valid_batch_with_null_err)
+            assert p_vb.query_batch("20250101-1")["success"] is True
+            assert p_vb.query_stock("20250101-1")["success"] is True
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):

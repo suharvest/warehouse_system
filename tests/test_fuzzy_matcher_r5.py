@@ -1045,6 +1045,37 @@ class TestSpokenSpecFuzzyResolution:
                         assert r_dup4.status_code == 200
                         body_d4 = r_dup4.json()
                         assert body_d4["success"] is False and body_d4["error"] == "ambiguous_name"
+
+                        # B-R25-01: 同名两料 A/B 均含精确规格 q，且 B 额外含 5 条舍入 100.0 的近似规格 1+q..5+q；
+                        # 完整作用域精确集合校验不受 [:5] 截断影响，必须报 ambiguous_name 且零写入。
+                        q_exact = f"{long_prefix}M4"
+                        with eng.begin() as conn:
+                            conn.execute(_t_batches.delete().where(_t_batches.c.material_id.in_([m_dup_a, m_dup_b])))
+                            conn.execute(_t_batches.insert().values(
+                                batch_no=f"BDA-Q-{tag}", material_id=m_dup_a, variant=q_exact,
+                                quantity=3, initial_quantity=3, is_exhausted=0,
+                                warehouse_id=default_warehouse_id, location="DAQ", tenant_id=1,
+                            ))
+                            conn.execute(_t_batches.insert().values(
+                                batch_no=f"BDB-Q-{tag}", material_id=m_dup_b, variant=q_exact,
+                                quantity=3, initial_quantity=3, is_exhausted=0,
+                                warehouse_id=default_warehouse_id, location="DBQ", tenant_id=1,
+                            ))
+                            for k in range(1, 6):
+                                conn.execute(_t_batches.insert().values(
+                                    batch_no=f"BDB-P{k}-{tag}", material_id=m_dup_b, variant=f"{k}{q_exact}",
+                                    quantity=1, initial_quantity=1, is_exhausted=0,
+                                    warehouse_id=default_warehouse_id, location=f"DP{k}", tenant_id=1,
+                                ))
+                        r_dup5 = admin_client.post("/api/materials/stock-in", json={
+                            "product_name": f"同名螺钉{tag}", "variant": q_exact, "quantity": 2,
+                            "allow_new_variant": True,
+                            "reason_category": "purchase", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_dup5.status_code == 200
+                        body_d5 = r_dup5.json()
+                        assert body_d5["success"] is False and body_d5["error"] == "ambiguous_name"
                         with eng.connect() as conn:
                             assert conn.execute(
                                 sa.select(_t_records.c.id).where(_t_records.c.material_id.in_([m_dup_a, m_dup_b]))

@@ -1282,10 +1282,10 @@ class DefaultProvider(BaseProvider):
                 "error": "invalid_batch_response",
                 "message": "批次查询响应 success 字段格式异常",
             }
-        # M-R24-01: 凡声明 success=True 的响应必须先满足合法 batch 载荷且不得夹带 error，
-        # 绝不因携带 error="not_found"/"批次不存在" 而跳过校验。
+        # M-R24-01 / M-R25-01: 凡声明 success=True 的响应必须满足合法 batch 载荷且不得夹带非空 error
+        # （FastAPI BatchDetailResponse 成功响应默认序列化 "error": None，须放行 None）。
         if resp.get("success") is True:
-            if "error" in resp or not cls._is_valid_batch_hit(resp):
+            if resp.get("error") is not None or not cls._is_valid_batch_hit(resp):
                 return {
                     "success": False,
                     "error": "invalid_batch_response",

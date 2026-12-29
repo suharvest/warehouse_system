@@ -825,7 +825,13 @@ class BaseProvider(ABC):
             term = raw_name.strip()
             if not term:
                 continue
-            if len(term.encode("utf-8")) > cls.MAX_VOCABULARY_TERM_BYTES:
+            try:
+                term_bytes = len(term.encode("utf-8"))
+            except UnicodeEncodeError:
+                # m-R25-01: 含孤立代理项（如 \ud800）的记录记作畸形跳过，绝不中断整批有效词条构建
+                malformed_count += 1
+                continue
+            if term_bytes > cls.MAX_VOCABULARY_TERM_BYTES:
                 continue
             raw_qty = item.get("quantity")
             if raw_qty is None:

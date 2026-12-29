@@ -4899,20 +4899,37 @@ def _disambiguate_rows_by_variant(
     """
     matcher = get_fuzzy_matcher()
     var_norm = normalize_for_match(variant)
+    # B-R25-01: 对完整作用域变体集做规范化精确等价查询（绝不受模糊匹配 [:5] 截断影响）
+    hist_by_mid: dict[int, list[str]] = {}
+    if (include_exhausted or not allow_fuzzy) and var_norm and rows:
+        h_preds = [
+            _t_batches.c.material_id.in_([r.id for r in rows]),
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if not include_exhausted:
+            h_preds.append(_t_batches.c.is_exhausted == 0)
+            h_preds.append(_t_batches.c.quantity > 0)
+        if tenant_id is not None:
+            h_preds.append(_t_batches.c.tenant_id == tenant_id)
+        if wh_id is not None:
+            h_preds.append(_t_batches.c.warehouse_id == wh_id)
+        with get_engine().connect() as sa_conn:
+            for vr in sa_conn.execute(
+                select(_t_batches.c.material_id, _t_batches.c.variant)
+                .where(and_(*h_preds))
+                .distinct()
+            ).fetchall():
+                if vr.variant and normalize_for_match(vr.variant) == var_norm:
+                    hist_by_mid.setdefault(vr.material_id, []).append(vr.variant)
+
     confident_matches = []
     competing_scores = []
     for r in rows:
         if include_exhausted or not allow_fuzzy:
-            vres_hist = matcher.resolve_variant_in_scope(
-                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=include_exhausted
-            )
-            # B-R24-01: 直接比对非空规范化字符串，避免长串相似度 round(..., 1) 舍入成 100.0 误判等价
-            exact_hist = [
-                c for c in (vres_hist.get("candidates") or [])
-                if var_norm and normalize_for_match(c.get("name") or "") == var_norm
-            ]
+            exact_hist = sorted(set(hist_by_mid.get(r.id, ())))
             if len(exact_hist) == 1:
-                confident_matches.append((r, exact_hist[0]["name"], 100.0))
+                confident_matches.append((r, exact_hist[0], 100.0))
                 continue
             if len(exact_hist) > 1:
                 competing_scores.append((r.id, 100.0))
