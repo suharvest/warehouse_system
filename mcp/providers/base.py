@@ -234,6 +234,8 @@ class BaseProvider(ABC):
         short = self._short_circuit(endpoint)
         if short is not None:
             return short
+        got_response = False
+        status_code = None
         try:
             headers = self.get_auth_headers()
             response = requests.post(
@@ -243,6 +245,7 @@ class BaseProvider(ABC):
                 timeout=self.timeout,
             )
             status_code = response.status_code
+            got_response = True
             try:
                 resp_data = response.json()
             except ValueError as e:
@@ -285,15 +288,62 @@ class BaseProvider(ABC):
                     "message": f"API 返回 {status_code} 但响应体格式异常，执行结果未知，请到系统核对后再决定是否重试",
                 }
             return resp_data
+        except (requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ContentDecodingError) as e:
+            # M-R14-01: 响应流读取阶段断连/解码中断，写请求已送达后端，执行结果未知
+            return {
+                "success": False,
+                "status_code": status_code,
+                "executed": "unknown",
+                "error": f"response_stream_interrupted:{e}",
+                "message": "响应流读取中断，写操作执行结果未知，请先到系统核对库存后再决定是否重试",
+            }
         except (requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout) as e:
-            return self._trip_backend_down(endpoint, e)
+            err_resp = self._trip_backend_down(endpoint, e)
+            # M-R14-01: 响应头已到达后在读体阶段断连/超时，或在 requests.post(stream=False)
+            # 读取响应阶段触发 ProtocolError / RemoteDisconnected / IncompleteRead 时，
+            # 写请求可能已在后端提交，绝不得按 unreachable 误宣称"未执行"。
+            import http.client
+            from urllib3.exceptions import ProtocolError as _Urllib3ProtocolError
+            def _is_post_send_abort(exc) -> bool:
+                seen = set()
+                stack = [exc]
+                while stack:
+                    cur = stack.pop()
+                    if cur is None or id(cur) in seen:
+                        continue
+                    seen.add(id(cur))
+                    if isinstance(cur, (_Urllib3ProtocolError, http.client.HTTPException)):
+                        return True
+                    for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
+                        if nxt is not None:
+                            stack.append(nxt)
+                    for arg in getattr(cur, "args", ()):
+                        if isinstance(arg, BaseException):
+                            stack.append(arg)
+                return False
+
+            if (
+                got_response
+                and (status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504))
+            ) or _is_post_send_abort(e):
+                err_resp = dict(err_resp)
+                err_resp["executed"] = "unknown"
+                err_resp["message"] = "响应体读取中断或超时，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+            return err_resp
         except Exception as e:
-            return {
+            err_resp = {
                 "success": False,
                 "error": str(e),
                 "message": f"API 请求失败: {e}",
             }
+            if got_response and (
+                status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504)
+            ):
+                err_resp["executed"] = "unknown"
+                err_resp["message"] = f"读取响应体异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+            return err_resp
 
     # ── 6 个业务方法（子类必须实现） ──
 
@@ -636,8 +686,11 @@ class BaseProvider(ABC):
                 "message": "物料列表格式异常，无法构建领域词表",
             }
         stats: dict[str, list[int]] = {}  # term -> [occurrences, total_qty]
+        malformed_count = 0
+        usable_record_count = 0
         for item in items:
             if not isinstance(item, dict):
+                malformed_count += 1
                 continue
             if cls._is_inactive_vocab_item(item):
                 continue
@@ -657,7 +710,10 @@ class BaseProvider(ABC):
                     continue
             raw_name = item.get("name") or item.get("material_name")
             if not isinstance(raw_name, str):
+                # M-R14-03: 处于作用域内且活跃的记录缺失有效字符串名称字段，记录为 schema 漂移/畸形
+                malformed_count += 1
                 continue
+            usable_record_count += 1
             term = raw_name.strip()
             if not term:
                 continue
@@ -676,6 +732,15 @@ class BaseProvider(ABC):
             else:
                 entry[0] += 1
                 entry[1] += qty
+
+        # M-R14-03: 非空输入中若全部活跃域内记录均缺有效名称字段（如 ERP 字段改名为 productName），
+        # 绝不得静默返回 success=True 空词表；合法空列表、全停用或全异仓过滤仍正常返回空词表。
+        if not stats and malformed_count > 0 and usable_record_count == 0:
+            return {
+                "success": False,
+                "error": "invalid_vocabulary_items",
+                "message": "物料记录缺少有效的名称字段（name/material_name），无法构建领域词表",
+            }
 
         ranked = sorted(
             stats.items(),
@@ -771,7 +836,8 @@ class BaseProvider(ABC):
             include_batches=False,
             max_results=fetch_limit,
         )
-        if not isinstance(resp, dict) or not resp.get("success"):
+        # M-R14-02: 严格要求 success 为布尔 True，防止 "false" 等真值字符串被误判成成功
+        if not isinstance(resp, dict) or resp.get("success") is not True:
             err = (resp.get("error") if isinstance(resp, dict) else None) or "vocabulary_fetch_failed"
             msg = (resp.get("message") if isinstance(resp, dict) else None) or "获取领域词表失败"
             return {"success": False, "error": str(err)[:120], "message": str(msg)[:200]}

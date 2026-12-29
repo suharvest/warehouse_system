@@ -3743,8 +3743,48 @@ class TestMCPDomainVocabulary:
                         assert "没有移动批次" not in wrapped_u["say"]
                         assert "执行结果未知" in wrapped_u["say"]
 
-            # M-R13-02: 外部 ERP 词表 items 字段 schema 漂移（非 list 如 dict {"records": [...]}）
-            # 必须返回结构化失败，而合法空列表 [] 照常成功返回空词表。
+            # M-R14-01: Requests 传输层在读取响应体阶段发生 ChunkedEncodingError / ConnectionError / ReadTimeout
+            # 时，stock_out / stock_in / move_batch_location 均须保留 executed="unknown" 而非宣称"未执行"。
+            import http.client as _http_client
+            import requests as _req_exc
+            from urllib3.exceptions import ProtocolError as _Urllib3ProtocolError
+
+            class _InterruptedBodyResp:
+                def __init__(self, exc):
+                    self.status_code = 200
+                    self._exc = exc
+
+                def json(self):
+                    raise self._exc
+
+            for transport_effect in (
+                {"side_effect": _req_exc.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead")},
+                {"side_effect": _req_exc.exceptions.ConnectionError(
+                    _Urllib3ProtocolError("Connection aborted.", _http_client.RemoteDisconnected("closed"))
+                )},
+                {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ConnectionError("body drop"))},
+                {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ReadTimeout("body timeout"))},
+            ):
+                bp_stream = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
+                with patch("providers.base.requests.post", **transport_effect):
+                    for op_name, call_fn in (
+                        ("stock_out", lambda: bp_stream.stock_out("螺母", 1, "consume", "", "op", False)),
+                        ("stock_in", lambda: bp_stream.stock_in("螺母", 1, "purchase", "", "op", False)),
+                        ("move_batch_location", lambda: bp_stream.move_batch_location("B1", "A1")),
+                    ):
+                        bp_stream._backend_down_until = 0.0
+                        raw_ack = call_fn()
+                        assert raw_ack["success"] is False and raw_ack.get("executed") == "unknown"
+                        wrapped_u = warehouse_mcp._wrap_response(op_name, raw_ack)
+                        assert wrapped_u["ok"] is False and wrapped_u["executed"] == "unknown"
+                        assert "没有扣任何库存" not in wrapped_u["say"]
+                        assert "没有入库" not in wrapped_u["say"]
+                        assert "没有移动批次" not in wrapped_u["say"]
+                        assert "执行结果未知" in wrapped_u["say"]
+
+            # M-R13-02 / M-R14-02 / M-R14-03: 外部 ERP 词表 schema 漂移（非 list items、
+            # 非布尔 success="false"、记录级改名 productName）必须返回结构化失败；
+            # 合法空列表 [] 与全停用/异仓过滤仍正常返回成功空词表。
             from providers.base import BaseProvider
 
             class _ExtVocabDriftProvider(BaseProvider):
@@ -3767,10 +3807,22 @@ class TestMCPDomainVocabulary:
                 {"success": True, "items": {"records": [{"name": "轴承"}]}, "total": 1}
             ).get_domain_vocabulary()
             assert drifted["success"] is False and drifted["error"] == "invalid_vocabulary_items"
+            str_false = _ExtVocabDriftProvider(
+                {"success": "false", "items": [], "error": "ERP offline"}
+            ).get_domain_vocabulary()
+            assert str_false["success"] is False
+            renamed_field = _ExtVocabDriftProvider(
+                {"success": True, "items": [{"productName": "轴承", "tenant_id": "T1", "warehouse_id": "W1"}], "total": 1}
+            ).get_domain_vocabulary()
+            assert renamed_field["success"] is False and renamed_field["error"] == "invalid_vocabulary_items"
             legit_empty = _ExtVocabDriftProvider(
                 {"success": True, "items": [], "total": 0}
             ).get_domain_vocabulary()
             assert legit_empty["success"] is True and legit_empty["terms"] == [] and legit_empty["total"] == 0
+            all_inactive = _ExtVocabDriftProvider(
+                {"success": True, "items": [{"name": "停用料", "is_disabled": 1, "tenant_id": "T1", "warehouse_id": "W1"}], "total": 1}
+            ).get_domain_vocabulary()
+            assert all_inactive["success"] is True and all_inactive["terms"] == []
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):
