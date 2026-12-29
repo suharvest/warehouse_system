@@ -56,6 +56,23 @@ def _dump_compact(obj: dict) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
 
 
+def _utf8_safe_str(raw_v) -> str:
+    """Replace lone surrogates (e.g. \\ud800) so display text never raises UnicodeEncodeError (M-04)."""
+    s = str('' if raw_v is None else raw_v)
+    try:
+        s.encode('utf-8')
+        return s
+    except UnicodeEncodeError:
+        return s.encode('utf-8', 'replace').decode('utf-8')
+
+
+def _utf8_len(text: str) -> int | None:
+    try:
+        return len(text.encode('utf-8'))
+    except UnicodeEncodeError:
+        return None
+
+
 def _measure_jsonrpc_id_bytes(request_id) -> int | None:
     """M-R19-04: 校验 JSON-RPC id 类型与 UTF-8 可编码性（拒收孤立代理项如 \\ud800），返回字节数或 None。"""
     if request_id is None:
@@ -81,7 +98,7 @@ def _bounded_error_frame(request_id, code: int, message: str, max_bytes: int = M
     the caller sent an invalid, non-encodable, or pathologically huge request ID.
     """
     safe_id = _safe_jsonrpc_id(request_id)
-    msg = str(message or '请求或响应超出大小上限')[:200]
+    msg = _utf8_safe_str(message or '请求或响应超出大小上限')[:200]
     try:
         frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': code, 'message': msg}})
         if len(frame.encode('utf-8')) <= max_bytes:
@@ -91,10 +108,94 @@ def _bounded_error_frame(request_id, code: int, message: str, max_bytes: int = M
     return _dump_compact({'jsonrpc': '2.0', 'id': None, 'error': {'code': code, 'message': 'Frame size limit exceeded'}})
 
 
+def _is_selection_binding_forbidden(payload) -> bool:
+    """Return True when a tools/call payload must NEVER carry auto-executable selection bindings."""
+    if not isinstance(payload, dict):
+        return False
+    return (
+        payload.get('awaiting_confirm') is not None
+        or payload.get('executed') is not False
+        or payload.get('say_kind') != 'ask'
+    )
+
+
+def _strip_selection_bindings(payload) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get('data')
+    if not isinstance(data, dict):
+        return False
+    changed = False
+    if 'select_param' in data:
+        data.pop('select_param', None)
+        changed = True
+    cands = data.get('candidates')
+    if isinstance(cands, list):
+        for c in cands:
+            if isinstance(c, dict):
+                if 'value' in c:
+                    c.pop('value', None)
+                    changed = True
+                if 'args' in c:
+                    c.pop('args', None)
+                    changed = True
+    return changed
+
+
+def _sanitize_result_selection_bindings(res: dict) -> bool:
+    """R4 M-05: Enforce selection-binding suppression across BOTH structuredContent and
+    content[0].text on any frame (normal-sized or oversized) carrying non-None
+    awaiting_confirm, executed!=False, or say_kind!='ask'."""
+    if not isinstance(res, dict):
+        return False
+    sc = res.get('structuredContent') if isinstance(res.get('structuredContent'), dict) else None
+    text_obj = None
+    content = res.get('content')
+    if (
+        isinstance(content, list)
+        and content
+        and isinstance(content[0], dict)
+        and isinstance(content[0].get('text'), str)
+    ):
+        try:
+            parsed_text = json.loads(content[0]['text'])
+            if isinstance(parsed_text, dict):
+                text_obj = parsed_text
+        except Exception:
+            text_obj = None
+    if not (_is_selection_binding_forbidden(sc) or _is_selection_binding_forbidden(text_obj)):
+        return False
+    changed = False
+    if sc is not None and _strip_selection_bindings(sc):
+        changed = True
+    if text_obj is not None and _strip_selection_bindings(text_obj):
+        content[0]['text'] = _dump_compact(text_obj)
+        changed = True
+    return changed
+
+
 def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYTES) -> str:
-    """Enforce a hard wire-boundary byte budget (<= max_bytes) on every outgoing frame."""
-    if len(raw_message.encode('utf-8')) <= max_bytes:
-        return raw_message
+    """Enforce wire-boundary selection-binding invariants and byte budget (<= max_bytes)
+    on every outgoing frame."""
+    raw_bytes = _utf8_len(raw_message)
+    if raw_bytes is not None and raw_bytes <= max_bytes:
+        # R5-M-03: Decode JSON directly without raw substring pre-checks so JSON-escaped keys
+        # (e.g. \u0073elect_param / \u0063andidates) cannot bypass selection-binding suppression.
+        try:
+            normal_parsed = json.loads(raw_message)
+        except Exception:
+            return raw_message
+        if isinstance(normal_parsed, dict) and isinstance(normal_parsed.get('result'), dict):
+            if _sanitize_result_selection_bindings(normal_parsed['result']):
+                sanitized = _dump_compact(normal_parsed)
+                sanitized_bytes = _utf8_len(sanitized)
+                if sanitized_bytes is not None and sanitized_bytes <= max_bytes:
+                    return sanitized
+                raw_message = sanitized
+            else:
+                return raw_message
+        else:
+            return raw_message
     try:
         parsed = json.loads(raw_message)
     except Exception:
@@ -114,10 +215,14 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             max_bytes,
         )
 
+    # R4 M-05: Strip forbidden executable bindings across BOTH structuredContent and content[0].text
+    # before any compaction path runs (prevents split-brain across oversized frames too).
+    _sanitize_result_selection_bindings(res)
+
     # Case 1: tools/call get_domain_vocabulary (structuredContent + content[0].text)
     sc = res.get('structuredContent')
     if isinstance(sc, dict) and isinstance(sc.get('data'), dict) and isinstance(sc['data'].get('terms'), list):
-        terms = list(sc['data']['terms'])
+        terms = [_utf8_safe_str(t) for t in sc['data']['terms']]
         total = int(sc['data'].get('total') or len(terms))
         upstream_truncated = bool(sc['data'].get('truncated', False))
         while True:
@@ -129,15 +234,17 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             if isinstance(content, list) and content and isinstance(content[0], dict):
                 content[0]['text'] = _dump_compact(sc)
             candidate = _dump_compact(parsed)
-            if len(candidate.encode('utf-8')) <= max_bytes:
+            cand_bytes = _utf8_len(candidate)
+            if cand_bytes is not None and cand_bytes <= max_bytes:
                 return candidate
             if not terms:
                 res.pop('structuredContent', None)
                 candidate = _dump_compact(parsed)
-                if len(candidate.encode('utf-8')) <= max_bytes:
+                cand_bytes = _utf8_len(candidate)
+                if cand_bytes is not None and cand_bytes <= max_bytes:
                     return candidate
                 return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
-            over = len(candidate.encode('utf-8')) - max_bytes
+            over = (cand_bytes - max_bytes) if cand_bytes is not None else max_bytes
             max_drop = len(terms) - 1 if len(terms) > 1 else 1
             drop = max(1, min(max_drop, over // 40))
             del terms[-drop:]
@@ -150,7 +257,7 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
         except Exception:
             body = None
         if isinstance(body, dict) and isinstance(body.get('terms'), list):
-            terms = list(body['terms'])
+            terms = [_utf8_safe_str(t) for t in body['terms']]
             total = int(body.get('total') or len(terms))
             upstream_truncated = bool(body.get('truncated', False))
             while True:
@@ -159,11 +266,12 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 body['truncated'] = upstream_truncated or (len(terms) < total)
                 contents[0]['text'] = _dump_compact(body)
                 candidate = _dump_compact(parsed)
-                if len(candidate.encode('utf-8')) <= max_bytes:
+                cand_bytes = _utf8_len(candidate)
+                if cand_bytes is not None and cand_bytes <= max_bytes:
                     return candidate
                 if not terms:
                     return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
-                over = len(candidate.encode('utf-8')) - max_bytes
+                over = (cand_bytes - max_bytes) if cand_bytes is not None else max_bytes
                 max_drop = len(terms) - 1 if len(terms) > 1 else 1
                 drop = max(1, min(max_drop, over // 40))
                 del terms[-drop:]
@@ -193,20 +301,22 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             if k not in raw_data:
                 continue
             val = raw_data[k]
-            if isinstance(val, str) and k in _field_caps and len(val) > _field_caps[k]:
-                val = val[: _field_caps[k] - 1] + '…'
-            elif isinstance(val, (str, int, float, bool)) or val is None:
+            if isinstance(val, str):
+                val = _utf8_safe_str(val)
+                if k in _field_caps and len(val) > _field_caps[k]:
+                    val = val[: _field_caps[k] - 1] + '…'
+            elif isinstance(val, (int, float, bool)) or val is None:
                 pass
             else:
                 continue
             compact_data[k] = val
-        raw_say = str(payload_obj.get('say') or '操作已执行完成。')
+        raw_say = _utf8_safe_str(payload_obj.get('say') or '操作已执行完成。')
         compact_say = raw_say if len(raw_say) <= 180 else (raw_say[:170] + '…（详情已精简）')
         minimal_ack = {
-            'ok': bool(payload_obj.get('ok', True)),
+            'ok': payload_obj.get('ok') is True,
             'executed': True,
             'say': compact_say,
-            'say_kind': str(payload_obj.get('say_kind') or 'tell'),
+            'say_kind': _utf8_safe_str(payload_obj.get('say_kind') or 'tell')[:16],
             'data': compact_data,
             'awaiting_confirm': None,
         }
@@ -219,7 +329,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             if include_sc:
                 ack_result['structuredContent'] = minimal_ack
             ack_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': ack_result})
-            if len(ack_frame.encode('utf-8')) <= max_bytes:
+            ack_bytes = _utf8_len(ack_frame)
+            if ack_bytes is not None and ack_bytes <= max_bytes:
                 return ack_frame
         # M-R5-04: 最终保底定长已执行确认帧（剥离全部可变字段，绝不降级成 -32002 错误）
         bare_ack = {
@@ -238,7 +349,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 'isError': False,
             },
         })
-        if len(bare_frame.encode('utf-8')) <= max_bytes:
+        bare_bytes = _utf8_len(bare_frame)
+        if bare_bytes is not None and bare_bytes <= max_bytes:
             return bare_frame
         return _dump_compact({
             'jsonrpc': '2.0',
@@ -253,7 +365,7 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
     # NEVER downgrade to -32002 (which would mislead the caller into retrying an uncertain write).
     if isinstance(payload_obj, dict) and payload_obj.get('executed') == 'unknown':
         safe_id = _safe_jsonrpc_id(req_id)
-        raw_notice = str(payload_obj.get('notice') or '')
+        raw_notice = _utf8_safe_str(payload_obj.get('notice') or '')
         compact_notice = (
             raw_notice[:160] + ('…' if len(raw_notice) > 160 else '')
             if raw_notice
@@ -276,7 +388,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             if include_sc:
                 unk_res['structuredContent'] = unk_ack
             unk_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': unk_res})
-            if len(unk_frame.encode('utf-8')) <= max_bytes:
+            unk_bytes = _utf8_len(unk_frame)
+            if unk_bytes is not None and unk_bytes <= max_bytes:
                 return unk_frame
         bare_unk = {
             'ok': False,
@@ -291,7 +404,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             'id': safe_id,
             'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_unk)}], 'isError': False},
         })
-        if len(bare_unk_frame.encode('utf-8')) <= max_bytes:
+        bare_unk_bytes = _utf8_len(bare_unk_frame)
+        if bare_unk_bytes is not None and bare_unk_bytes <= max_bytes:
             return bare_unk_frame
         return _dump_compact({
             'jsonrpc': '2.0',
@@ -346,17 +460,82 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                     out[i] = f"{prefix_ell}{seg}{suffix_ell}"[:max_len]
             return out
 
-        compacted_specs = _compact_distinct_specs([str(c.get('spec') or '') for c in valid_raw_cands])
+        compacted_specs = _compact_distinct_specs([_utf8_safe_str(c.get('spec')) for c in valid_raw_cands], max_len=48)
+        compacted_labels = _compact_distinct_specs(
+            [_utf8_safe_str(c.get('label') or c.get('name')).strip() for c in valid_raw_cands],
+            max_len=96,
+        )
+        raw_select_param = raw_data.get('select_param')
+        # M-02: 任何非 None awaiting_confirm（含 [] / True / dict）一律禁用可执行绑定
+        has_awaiting_confirm = payload_obj.get('awaiting_confirm') is not None
+        can_keep_bindings = (
+            not has_awaiting_confirm
+            and isinstance(raw_select_param, str)
+            and bool(raw_select_param.strip())
+            and len(raw_select_param.strip()) <= 64
+        )
+        if can_keep_bindings:
+            try:
+                raw_select_param.strip().encode('utf-8')
+            except UnicodeEncodeError:
+                can_keep_bindings = False
+        select_param_val = raw_select_param.strip() if can_keep_bindings else None
+
         compact_cands = []
-        for c, c_spec in zip(valid_raw_cands, compacted_specs):
+        all_bindings_intact = can_keep_bindings and bool(valid_raw_cands)
+        for c, c_spec, c_label in zip(valid_raw_cands, compacted_specs, compacted_labels):
             item = {
-                'name': str(c.get('name') or '')[:80],
-                'sku': str(c.get('sku') or '')[:48],
+                'name': _utf8_safe_str(c.get('name'))[:80],
+                'sku': _utf8_safe_str(c.get('sku'))[:48],
                 'spec': c_spec,
             }
+            if c_label:
+                item['label'] = c_label
             if c.get('entity_id') is not None:
-                item['entity_id'] = c.get('entity_id')
+                eid_val = c.get('entity_id')
+                item['entity_id'] = _utf8_safe_str(eid_val) if isinstance(eid_val, str) else eid_val
+            if isinstance(c.get('batch_no'), str) and c['batch_no'].strip():
+                item['batch_no'] = _utf8_safe_str(c['batch_no']).strip()[:64]
+            if isinstance(c.get('location'), str) and c['location'].strip():
+                item['location'] = _utf8_safe_str(c['location']).strip()[:64]
+            # 绝不截断权威绑定字段（value / args），超预算、不可 UTF-8 编码或 value!=args[select_param] 时整组原子降级
+            if all_bindings_intact:
+                c_args = c.get('args')
+                has_val = 'value' in c and c['value'] is not None
+                bound_val = c_args.get(select_param_val) if isinstance(c_args, dict) else None
+                val_matches = (
+                    has_val
+                    and not isinstance(c['value'], bool)
+                    and not isinstance(bound_val, bool)
+                    and type(c['value']) is type(bound_val)
+                    and c['value'] == bound_val
+                )
+                binding_bytes = None
+                if isinstance(c_args, dict) and c_args and select_param_val in c_args and val_matches:
+                    try:
+                        binding_bytes = len(
+                            _dump_compact({'value': c['value'], 'args': c_args}).encode('utf-8')
+                        )
+                    except (TypeError, ValueError, UnicodeEncodeError):
+                        binding_bytes = None
+                if binding_bytes is not None and binding_bytes <= 384:
+                    item['value'] = c['value']
+                    item['args'] = dict(c_args)
+                else:
+                    all_bindings_intact = False
             compact_cands.append(item)
+
+        # M-07: 若压缩后存在视觉完全相同的候选标签，绝不保留可执行绑定，整组原子降级回澄清
+        if all_bindings_intact and len(compact_cands) > 1:
+            display_labels = [str(it.get('label') or it.get('name') or '') for it in compact_cands]
+            if len(set(display_labels)) < len(display_labels):
+                all_bindings_intact = False
+
+        if not all_bindings_intact:
+            select_param_val = None
+            for item in compact_cands:
+                item.pop('value', None)
+                item.pop('args', None)
 
         def _build_ask_payload(cands_slice: list[dict], say_limit: int) -> dict:
             if cands_slice:
@@ -372,22 +551,29 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 summary = '、'.join(parts)
                 say_txt = f"存在多个候选：{summary}，请明确具体名称、规格或 SKU。"
             else:
-                say_txt = str(payload_obj.get('say') or '存在多个候选，请明确具体名称、规格或 SKU。')
+                say_txt = _utf8_safe_str(payload_obj.get('say') or '存在多个候选，请明确具体名称、规格或 SKU。')
             if len(say_txt) > say_limit:
                 say_txt = say_txt[: max(16, say_limit - 1)] + '…'
             ask_data = {}
             if cands_slice:
                 ask_data['candidates'] = cands_slice
+                if select_param_val:
+                    ask_data['select_param'] = select_param_val
+            raw_ac = payload_obj.get('awaiting_confirm')
+            safe_ac = None
+            if isinstance(raw_ac, dict):
+                try:
+                    if len(_dump_compact(raw_ac).encode('utf-8')) <= 512:
+                        safe_ac = raw_ac
+                except (TypeError, ValueError, UnicodeEncodeError):
+                    safe_ac = None
             return {
                 'ok': False,
                 'executed': False,
                 'say': say_txt,
                 'say_kind': 'ask',
                 'data': ask_data,
-                'awaiting_confirm': payload_obj.get('awaiting_confirm')
-                if isinstance(payload_obj.get('awaiting_confirm'), dict)
-                and len(_dump_compact(payload_obj.get('awaiting_confirm')).encode('utf-8')) <= 512
-                else None,
+                'awaiting_confirm': safe_ac,
             }
 
         for n_cands in (len(compact_cands), min(len(compact_cands), 2), min(len(compact_cands), 1), 0):
@@ -400,7 +586,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 if include_sc:
                     ask_res['structuredContent'] = ask_payload
                 ask_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': ask_res})
-                if len(ask_frame.encode('utf-8')) <= max_bytes:
+                ask_bytes = _utf8_len(ask_frame)
+                if ask_bytes is not None and ask_bytes <= max_bytes:
                     return ask_frame
         bare_ask = {
             'ok': False,
@@ -410,9 +597,17 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             'data': {},
             'awaiting_confirm': None,
         }
+        bare_ask_frame = _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id,
+            'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False},
+        })
+        bare_ask_bytes = _utf8_len(bare_ask_frame)
+        if bare_ask_bytes is not None and bare_ask_bytes <= max_bytes:
+            return bare_ask_frame
         return _dump_compact({
             'jsonrpc': '2.0',
-            'id': safe_id if len(_dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False}}).encode('utf-8')) <= max_bytes else None,
+            'id': None,
             'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False},
         })
 
@@ -426,7 +621,7 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
     ):
         safe_id = _safe_jsonrpc_id(req_id)
         raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
-        raw_say = str(payload_obj.get('say') or '')
+        raw_say = _utf8_safe_str(payload_obj.get('say') or '')
         compact_say = (raw_say[:240] + '…') if len(raw_say) > 240 else raw_say
 
         if isinstance(raw_data.get('items'), list):
@@ -443,10 +638,12 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 for k, lim in (('name', 80), ('sku', 48), ('unit', 16), ('location', 48), ('type', 24)):
                     v = it.get(k)
                     if isinstance(v, str) and v:
-                        c_it[k] = (v[:lim] + '…') if len(v) > lim else v
+                        sv = _utf8_safe_str(v)
+                        c_it[k] = (sv[:lim] + '…') if len(sv) > lim else sv
                 for k in ('stock', 'qty', 'quantity', 'entity_id', 'id'):
-                    if it.get(k) is not None and not isinstance(it.get(k), (dict, list)):
-                        c_it[k] = it.get(k)
+                    v = it.get(k)
+                    if v is not None and not isinstance(v, (dict, list)):
+                        c_it[k] = _utf8_safe_str(v) if isinstance(v, str) else v
                 if c_it:
                     compact_items.append(c_it)
             for keep_n in range(len(compact_items), 0, -1):
@@ -467,7 +664,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                     if include_sc:
                         s_res['structuredContent'] = search_payload
                     s_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': s_res})
-                    if len(s_frame.encode('utf-8')) <= max_bytes:
+                    s_bytes = _utf8_len(s_frame)
+                    if s_bytes is not None and s_bytes <= max_bytes:
                         return s_frame
         elif isinstance(raw_data.get('name'), str) and raw_data.get('name'):
             # 单物料解析 / 单物料库存查询：保留物料身份、SKU、数量/单位及截断标记
@@ -475,10 +673,12 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             for k, limit in (('name', 120), ('sku', 64), ('spec', 120), ('unit', 16), ('location', 64)):
                 val = raw_data.get(k)
                 if isinstance(val, str) and val:
-                    compact_data[k] = val[:limit] + ('…' if len(val) > limit else '')
+                    sv = _utf8_safe_str(val)
+                    compact_data[k] = sv[:limit] + ('…' if len(sv) > limit else '')
             for k in ('entity_id', 'qty', 'stock', 'current_stock', 'batch_count', 'low_stock'):
-                if raw_data.get(k) is not None and not isinstance(raw_data.get(k), (dict, list)):
-                    compact_data[k] = raw_data.get(k)
+                val = raw_data.get(k)
+                if val is not None and not isinstance(val, (dict, list)):
+                    compact_data[k] = _utf8_safe_str(val) if isinstance(val, str) else val
             compact_data['truncated'] = True
             if isinstance(raw_data.get('variants'), list):
                 compact_data['variants_truncated'] = True
@@ -499,14 +699,16 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 if include_sc:
                     tell_res['structuredContent'] = compact_tell
                 tell_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': tell_res})
-                if len(tell_frame.encode('utf-8')) <= max_bytes:
+                tell_bytes = _utf8_len(tell_frame)
+                if tell_bytes is not None and tell_bytes <= max_bytes:
                     return tell_frame
 
     # Case 4: Any other oversized result frame (e.g. non-vocab read failure or huge id)
     if 'structuredContent' in res:
         res.pop('structuredContent', None)
         candidate = _dump_compact(parsed)
-        if len(candidate.encode('utf-8')) <= max_bytes:
+        cand_bytes = _utf8_len(candidate)
+        if cand_bytes is not None and cand_bytes <= max_bytes:
             return candidate
     return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
 
