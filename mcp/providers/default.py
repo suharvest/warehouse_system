@@ -792,16 +792,17 @@ class DefaultProvider(BaseProvider):
         if resp.get("executed") == "unknown":
             return resp
         sc = resp.get("status_code")
-        if isinstance(sc, int) and (sc == 408 or sc >= 500):
-            out = dict(resp)
-            out["success"] = False
-            out["executed"] = "unknown"
-            out["message"] = (
-                f"服务端或网关返回 {sc}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
-            )
-            return out
-        if isinstance(sc, int) and sc >= 400:
-            return resp
+        if isinstance(sc, int):
+            if BaseProvider._is_definitive_rejection_status(sc):
+                return resp
+            if sc < 200 or sc >= 300:
+                out = dict(resp)
+                out["success"] = False
+                out["executed"] = "unknown"
+                out["message"] = (
+                    f"服务端或网关返回 {sc}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+                )
+                return out
         if not isinstance(resp.get("success"), bool):
             return {
                 "success": False,

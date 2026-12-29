@@ -3917,6 +3917,55 @@ class TestMCPDomainVocabulary:
                 assert wrapped_302["ok"] is False and wrapped_302["executed"] == "unknown"
                 assert "执行结果未知" in wrapped_302["say"]
 
+            # B-R28-01: 反向代理先发 102 Processing / 103 Early Hints 再发 200 {"success":true}
+            # 经过真实 http.client + urllib3 + requests 解析流时，写操作必须标记 executed="unknown"。
+            import io as _io
+
+            class _RawHttpSock:
+                def __init__(self, wire_bytes: bytes):
+                    self._buf = wire_bytes
+
+                def makefile(self, mode="rb", buffering=None):
+                    return _io.BytesIO(self._buf)
+
+            class _WireStreamAdapter(_req_exc.adapters.BaseAdapter):
+                def __init__(self, wire_bytes: bytes):
+                    super().__init__()
+                    self._wire = wire_bytes
+
+                def send(self, request, **kwargs):
+                    raw_http = _http_client.HTTPResponse(_RawHttpSock(self._wire))
+                    raw_http.begin()
+                    r = _req_exc.Response()
+                    r.status_code = raw_http.status
+                    r.url = request.url
+                    r.raw = raw_http
+                    return r
+
+                def close(self):
+                    pass
+
+            for info_wire in (
+                b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"success\":true}",
+                b"HTTP/1.1 102 Processing\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"success\":true}",
+            ):
+                sess_info = _req_exc.Session()
+                sess_info.mount("http://", _WireStreamAdapter(info_wire))
+                for op_name, call_fn_factory in (
+                    ("stock_out", lambda p: p.stock_out("螺母", 1, "consume", "", "op", False)),
+                    ("stock_in", lambda p: p.stock_in("螺母", 1, "purchase", "", "op", False)),
+                    ("move_batch_location", lambda p: p.move_batch_location("B1", "A1")),
+                ):
+                    bp_info = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
+                    with patch("providers.base.requests.post", side_effect=sess_info.post):
+                        raw_info = call_fn_factory(bp_info)
+                    assert raw_info["success"] is False and raw_info.get("executed") == "unknown"
+                    wrapped_info = warehouse_mcp._wrap_response(op_name, raw_info)
+                    assert wrapped_info["ok"] is False and wrapped_info["executed"] == "unknown"
+                    assert "执行结果未知" in wrapped_info["say"]
+
             # M-R13-02 / M-R14-02 / M-R14-03: 外部 ERP 词表 schema 漂移（非 list items、
             # 非布尔 success="false"、记录级改名 productName）必须返回结构化失败；
             # 合法空列表 [] 与全停用/异仓过滤仍正常返回成功空词表。

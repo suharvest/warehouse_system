@@ -227,6 +227,12 @@ class BaseProvider(ABC):
             }
 
     @staticmethod
+    def _is_definitive_rejection_status(status_code) -> bool:
+        """B-R28-01 / M-R19-02: 仅 4xx（不含 408 Request Timeout）可确认为服务端拒收（未执行）；
+        1xx（如 102/103）、2xx 畸形体、3xx 重定向、408 与 5xx 均无法证实未执行。"""
+        return isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 408
+
+    @staticmethod
     def _is_confirmed_tls_handshake_error(exc: BaseException) -> bool:
         """M-R19-01: 仅当异常明确表明 TLS 握手/证书校验失败（发包前）时返回 True；
         发包后响应头/响应体阶段的 TLS 记录异常（如 DECRYPTION_FAILED_OR_BAD_RECORD_MAC /
@@ -378,14 +384,15 @@ class BaseProvider(ABC):
             )
             status_code = response.status_code
             got_response = True
-            # B-R26-01: 写请求收到 3xx 重定向时无法证实原站是否已处理，保守标记 executed="unknown"
-            if 300 <= status_code < 400:
+            # B-R26-01 / B-R28-01: 写请求收到 1xx 信息响应（如 102 Processing / 103 Early Hints）
+            # 或 3xx 重定向时均无法证实后端是否已完成写操作，保守标记 executed="unknown"。
+            if status_code < 200 or 300 <= status_code < 400:
                 return {
                     "success": False,
                     "status_code": status_code,
                     "executed": "unknown",
-                    "error": f"unexpected_redirect:{status_code}",
-                    "message": f"服务端或网关返回重定向 ({status_code})，写操作执行结果未知，请先到系统核对库存后再决定是否重试",
+                    "error": f"unexpected_status:{status_code}",
+                    "message": f"服务端或网关返回非终态响应 ({status_code})，写操作执行结果未知，请先到系统核对库存后再决定是否重试",
                 }
             try:
                 resp_data = response.json()
@@ -396,9 +403,9 @@ class BaseProvider(ABC):
                     "error": f"invalid_json_response:{e}",
                     "message": f"API 返回非 JSON 响应 ({status_code})",
                 }
-                # M-R11-02 / M-R13-01 / M-R19-02: 写请求收到 2xx 非 JSON、408 或任意 5xx（含 500/502/503/504/524 等）
-                # 均无法证实未执行，必须标记 executed="unknown" 防止调用方误播报"未扣库"并重复重试。
-                if 200 <= status_code < 300 or status_code == 408 or status_code >= 500:
+                # M-R11-02 / M-R13-01 / M-R19-02 / B-R28-01: 除明确 4xx（非 408）拒收外，
+                # 一律无法证实未执行，必须标记 executed="unknown"。
+                if not self._is_definitive_rejection_status(status_code):
                     err_resp["executed"] = "unknown"
                     err_resp["message"] = (
                         f"API 返回 {status_code} 且无法确认执行结果，请先到系统核对库存后再决定是否重试"
@@ -413,7 +420,7 @@ class BaseProvider(ABC):
                     "detail": resp_data.get("detail") if isinstance(resp_data, dict) else None,
                     "message": f"API 返回错误 ({status_code})",
                 }
-                if status_code == 408 or status_code >= 500:
+                if not self._is_definitive_rejection_status(status_code):
                     err_resp["executed"] = "unknown"
                     err_resp["message"] = (
                         f"服务端或网关返回 {status_code}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
@@ -446,8 +453,7 @@ class BaseProvider(ABC):
             # 响应头已到达后在读体期发生的任意断连/TLS/超时（got_response=True）或确认属发包后异常，
             # 一律标记 executed="unknown"；建连超时与 TLS 握手失败保持 backend_unreachable。
             if (
-                got_response
-                and (status_code is None or 200 <= status_code < 400 or status_code == 408 or status_code >= 500)
+                got_response and not self._is_definitive_rejection_status(status_code)
             ) or self._is_post_send_response_error(e):
                 err_resp = dict(err_resp)
                 err_resp["executed"] = "unknown"
@@ -459,11 +465,9 @@ class BaseProvider(ABC):
                 "error": str(e),
                 "message": f"API 请求失败: {e}",
             }
-            # M-R16-01 / M-R18-01 / M-R19-01 / B-R27-01: 发包后响应头解析、重定向 URL 解析
-            # 或读体期异常均须标 executed="unknown"
+            # M-R16-01 / M-R18-01 / M-R19-01 / B-R27-01 / B-R28-01: 发包后除明确 4xx（非 408）外均须标 executed="unknown"
             if (
-                got_response
-                and (status_code is None or 200 <= status_code < 400 or status_code == 408 or status_code >= 500)
+                got_response and not self._is_definitive_rejection_status(status_code)
             ) or self._is_post_send_response_error(e):
                 err_resp["executed"] = "unknown"
                 err_resp["message"] = f"响应解析或读取异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
