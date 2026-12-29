@@ -226,6 +226,80 @@ class BaseProvider(ABC):
                 "message": f"API 请求失败: {e}",
             }
 
+    @staticmethod
+    def _is_post_send_response_error(exc: BaseException) -> bool:
+        """M-R14-01 / M-R15-01 / M-R16-01 / m-R16-01: 区分建连前失败与发包后响应/解析失败。
+
+        - 先判定建连前错误（ConnectTimeout / ConnectTimeoutError / NewConnectionError /
+          NameResolutionError / SSLError / 客户端 InvalidURL 等）：请求未发出，返回 False；
+        - 再判定发包后的响应读取与响应头解析失败（ReadTimeoutError / ProtocolError /
+          DecodeError / ResponseError / urllib3 InvalidHeader / HeaderParsingError /
+          http.client.HTTPException / ChunkedEncodingError / ContentDecodingError）：返回 True。
+        """
+        import http.client
+        from urllib3.exceptions import (
+            ConnectTimeoutError as _U3ConnectTimeout,
+            DecodeError as _U3DecodeError,
+            HeaderParsingError as _U3HeaderParsingError,
+            InvalidHeader as _U3InvalidHeader,
+            NameResolutionError as _U3NameResolutionError,
+            NewConnectionError as _U3NewConnectionError,
+            ProtocolError as _U3ProtocolError,
+            ReadTimeoutError as _U3ReadTimeoutError,
+            ResponseError as _U3ResponseError,
+            SSLError as _U3SSLError,
+        )
+
+        nodes: list[BaseException] = []
+        seen: set[int] = set()
+        stack: list[BaseException] = [exc]
+        while stack:
+            cur = stack.pop()
+            if cur is None or id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            nodes.append(cur)
+            for nxt in (
+                getattr(cur, "__cause__", None),
+                getattr(cur, "__context__", None),
+                getattr(cur, "reason", None),
+            ):
+                if isinstance(nxt, BaseException):
+                    stack.append(nxt)
+            for arg in getattr(cur, "args", ()):
+                if isinstance(arg, BaseException):
+                    stack.append(arg)
+
+        pre_send_types = (
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.SSLError,
+            requests.exceptions.InvalidURL,
+            requests.exceptions.MissingSchema,
+            requests.exceptions.InvalidSchema,
+            requests.exceptions.InvalidHeader,
+            _U3ConnectTimeout,
+            _U3NewConnectionError,
+            _U3NameResolutionError,
+            _U3SSLError,
+            ConnectionRefusedError,
+        )
+        if any(isinstance(n, pre_send_types) for n in nodes):
+            return False
+
+        post_send_types = (
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError,
+            _U3ProtocolError,
+            _U3ReadTimeoutError,
+            _U3DecodeError,
+            _U3ResponseError,
+            _U3InvalidHeader,
+            _U3HeaderParsingError,
+            http.client.HTTPException,
+        )
+        return any(isinstance(n, post_send_types) for n in nodes)
+
     def http_post(self, endpoint: str, data: dict = None) -> dict:
         """POST 请求，自动拼接 base_url、注入 auth headers、处理错误。
 
@@ -301,48 +375,12 @@ class BaseProvider(ABC):
         except (requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout) as e:
             err_resp = self._trip_backend_down(endpoint, e)
-            # M-R14-01: 响应头已到达后在读体阶段断连/超时，或在 requests.post(stream=False)
-            # 读取响应阶段触发 ProtocolError / RemoteDisconnected / IncompleteRead 时，
-            # 写请求可能已在后端提交，绝不得按 unreachable 误宣称"未执行"。
-            import http.client
-            from urllib3.exceptions import (
-                DecodeError as _Urllib3DecodeError,
-                ProtocolError as _Urllib3ProtocolError,
-                ReadTimeoutError as _Urllib3ReadTimeoutError,
-                ResponseError as _Urllib3ResponseError,
-            )
-            def _is_post_send_abort(exc) -> bool:
-                seen = set()
-                stack = [exc]
-                while stack:
-                    cur = stack.pop()
-                    if cur is None or id(cur) in seen:
-                        continue
-                    seen.add(id(cur))
-                    if isinstance(
-                        cur,
-                        (
-                            _Urllib3ProtocolError,
-                            _Urllib3ReadTimeoutError,
-                            _Urllib3DecodeError,
-                            _Urllib3ResponseError,
-                            http.client.HTTPException,
-                            TimeoutError,
-                        ),
-                    ):
-                        return True
-                    for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
-                        if nxt is not None:
-                            stack.append(nxt)
-                    for arg in getattr(cur, "args", ()):
-                        if isinstance(arg, BaseException):
-                            stack.append(arg)
-                return False
-
+            # M-R14-01 / M-R15-01 / m-R16-01: 仅在响应头已到达后失败或确认属发包后响应/读体异常时
+            # 标记 executed="unknown"；TCP 建连超时（ConnectTimeout）严格保持 backend_unreachable。
             if (
                 got_response
                 and (status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504))
-            ) or _is_post_send_abort(e):
+            ) or self._is_post_send_response_error(e):
                 err_resp = dict(err_resp)
                 err_resp["executed"] = "unknown"
                 err_resp["message"] = "响应体读取中断或超时，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
@@ -353,11 +391,14 @@ class BaseProvider(ABC):
                 "error": str(e),
                 "message": f"API 请求失败: {e}",
             }
-            if got_response and (
-                status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504)
-            ):
+            # M-R16-01: 发包后响应头解析失败（如 urllib3 InvalidHeader: 重复 Content-Length）
+            # 同样无法证实未执行，必须标记 executed="unknown"
+            if (
+                got_response
+                and (status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504))
+            ) or self._is_post_send_response_error(e):
                 err_resp["executed"] = "unknown"
-                err_resp["message"] = f"读取响应体异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+                err_resp["message"] = f"响应解析异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
             return err_resp
 
     # ── 6 个业务方法（子类必须实现） ──

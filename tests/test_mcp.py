@@ -3748,6 +3748,9 @@ class TestMCPDomainVocabulary:
             import http.client as _http_client
             import requests as _req_exc
             from urllib3.exceptions import (
+                ConnectTimeoutError as _Urllib3ConnectTimeoutError,
+                InvalidHeader as _Urllib3InvalidHeader,
+                MaxRetryError as _Urllib3MaxRetryError,
                 ProtocolError as _Urllib3ProtocolError,
                 ReadTimeoutError as _Urllib3ReadTimeoutError,
             )
@@ -3769,6 +3772,8 @@ class TestMCPDomainVocabulary:
                 {"side_effect": _req_exc.exceptions.ConnectionError(
                     _Urllib3ReadTimeoutError(None, "/api/materials/stock-out", "Read timed out.")
                 )},
+                # M-R16-01: 响应头畸形（如重复 Content-Length）在 requests.post() 内抛 urllib3 InvalidHeader
+                {"side_effect": _Urllib3InvalidHeader("Content-Length contained multiple unmatching values (16, 17)")},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ConnectionError("body drop"))},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ReadTimeout("body timeout"))},
             ):
@@ -3788,6 +3793,21 @@ class TestMCPDomainVocabulary:
                         assert "没有入库" not in wrapped_u["say"]
                         assert "没有移动批次" not in wrapped_u["say"]
                         assert "执行结果未知" in wrapped_u["say"]
+
+            # m-R16-01: TCP 建连超时（ConnectTimeout 内嵌底层 TimeoutError）请求未发出，
+            # 必须保持 backend_unreachable 且绝不误标 executed="unknown"。
+            ct_inner = _Urllib3ConnectTimeoutError(None, "127.0.0.1", "Connection timed out")
+            ct_inner.__cause__ = TimeoutError("timed out")
+            ct_exc = _req_exc.exceptions.ConnectTimeout(
+                _Urllib3MaxRetryError(None, "/api/materials/stock-out", reason=ct_inner)
+            )
+            bp_ct = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
+            with patch("providers.base.requests.post", side_effect=ct_exc):
+                raw_ct = bp_ct.stock_out("螺母", 1, "consume", "", "op", False)
+            assert raw_ct["success"] is False and raw_ct.get("error") == "backend_unreachable"
+            assert raw_ct.get("executed") is not True and raw_ct.get("executed") != "unknown"
+            wrapped_ct = warehouse_mcp._wrap_response("stock_out", raw_ct)
+            assert wrapped_ct["ok"] is False and wrapped_ct["executed"] is False
 
             # M-R13-02 / M-R14-02 / M-R14-03: 外部 ERP 词表 schema 漂移（非 list items、
             # 非布尔 success="false"、记录级改名 productName）必须返回结构化失败；
