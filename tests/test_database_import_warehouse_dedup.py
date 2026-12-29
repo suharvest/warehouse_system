@@ -60,7 +60,7 @@ def _warehouses_table(conn, rows):
     conn.execute(
         "CREATE TABLE warehouses (id INTEGER PRIMARY KEY, slug TEXT, name TEXT, "
         "is_default INTEGER, is_disabled INTEGER, tenant_id INTEGER, "
-        "created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+        "created_at TEXT)"
     )
     conn.executemany(
         "INSERT INTO warehouses (id, slug, name, is_default, is_disabled) "
@@ -127,6 +127,12 @@ def test_import_does_not_add_a_duplicate_warehouse(app_instance, admin_client, m
     resp = _import_tenant_db(client, payload)
     assert resp.status_code == 200, resp.text
 
+    # 回归：老备份 warehouses.created_at 为 NULL 时，导入必须补齐时间戳，
+    # 紧接着查 /api/warehouses 不能触发 Pydantic 响应校验失败。
+    wh_list = client.get("/api/warehouses")
+    assert wh_list.status_code == 200, wh_list.text
+    assert all(isinstance(w.get("created_at"), str) and w["created_at"] for w in wh_list.json())
+
     after = _tenant_warehouses(tenant_id)
     assert len(after) == 1, (
         "整库导入后多出了仓库（占位仓库 + 导入仓库）："
@@ -158,6 +164,12 @@ def test_import_normalizes_is_default_to_exactly_one(app_instance, admin_client,
     resp = _import_tenant_db(client, payload)
     assert resp.status_code == 200, resp.text
 
+    # 回归：老备份 warehouses.created_at 为 NULL 时，导入必须补齐时间戳，
+    # 紧接着查 /api/warehouses 不能触发 Pydantic 响应校验失败。
+    wh_list = client.get("/api/warehouses")
+    assert wh_list.status_code == 200, wh_list.text
+    assert all(isinstance(w.get("created_at"), str) and w["created_at"] for w in wh_list.json())
+
     after = _tenant_warehouses(tenant_id)
     assert len(after) == 2, f"备份里的两个仓库都该保留：{[(r.id, r.slug) for r in after]}"
     assert sum(1 for r in after if r.is_default) == 1, (
@@ -178,6 +190,12 @@ def test_import_without_warehouses_table_still_creates_a_default(
 
     resp = _import_tenant_db(client, payload)
     assert resp.status_code == 200, resp.text
+
+    # 回归：老备份 warehouses.created_at 为 NULL 时，导入必须补齐时间戳，
+    # 紧接着查 /api/warehouses 不能触发 Pydantic 响应校验失败。
+    wh_list = client.get("/api/warehouses")
+    assert wh_list.status_code == 200, wh_list.text
+    assert all(isinstance(w.get("created_at"), str) and w["created_at"] for w in wh_list.json())
 
     after = _tenant_warehouses(tenant_id)
     assert len(after) == 1, f"应只兜底建一个默认仓库：{[(r.id, r.slug) for r in after]}"

@@ -35,7 +35,7 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 
-def _collect_routes() -> list[dict]:
+def _collect_routes(target_app=None) -> list[dict]:
     """枚举当前 FastAPI app 的所有 HTTP 路由，按 (path, method) 排序返回。
 
     跳过 ASGI Mount / WebSocket 等非 HTTP 路由（它们没有 methods）。
@@ -44,7 +44,8 @@ def _collect_routes() -> list[dict]:
     """
     from starlette.routing import Mount as _Mount
 
-    from app import app  # type: ignore[import-not-found]
+    if target_app is None:
+        from app import app as target_app  # type: ignore[import-not-found]
 
     routes: list[dict] = []
 
@@ -66,10 +67,11 @@ def _collect_routes() -> list[dict]:
             name = getattr(r, "name", "") or ""
             # serve_spa (GET /{path:path}) is conditionally mounted in backend/app.py
             # only when frontend/dist/index.html or /app/static/index.html exists.
-            # Exclude it so the snapshot stays deterministic across clean checkouts,
-            # backend-only CI jobs, and dev machines with a local frontend build.
+            # Exclude GET only so any unexpected non-GET catch-all is still caught.
             if name == "serve_spa" and prefix + r.path == "/{path:path}":
-                continue
+                methods = [m for m in methods if m != "GET"]
+                if not methods:
+                    continue
             rm = getattr(r, "response_model", None)
             rm_name = rm.__name__ if rm is not None else None
             status_code = getattr(r, "status_code", None)
@@ -84,7 +86,7 @@ def _collect_routes() -> list[dict]:
                     "tags": tags,
                 })
 
-    _walk(app.routes)
+    _walk(target_app.routes)
     routes.sort(key=lambda x: (x["path"], x["method"]))
     return routes
 

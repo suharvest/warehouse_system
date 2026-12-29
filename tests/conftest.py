@@ -91,43 +91,53 @@ def test_db():
             insp = inspect(eng)
             tables = [t for t in insp.get_table_names() if t != 'alembic_version']
             conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
-            for t in tables:
-                conn.execute(text(f"TRUNCATE TABLE `{t}`"))
-            # Seed minimal data the sqlite init_database() would have inserted.
-            conn.execute(text(
-                "INSERT INTO tenants (id, slug, name) VALUES (1, 'default', '默认租户')"
-            ))
-            conn.execute(text(
-                "INSERT INTO warehouses (id, slug, name, is_default) "
-                "VALUES (1, 'default', '默认仓库', 1)"
-            ))
-            conn.execute(text(
-                "INSERT INTO system_settings (`key`, `value`) "
-                "VALUES ('system_mode', 'self_owned')"
-            ))
-            conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+            try:
+                for t in tables:
+                    conn.execute(text(f"TRUNCATE TABLE `{t}`"))
+                # Seed minimal data the sqlite init_database() would have inserted.
+                conn.execute(text(
+                    "INSERT INTO tenants (id, slug, name) VALUES (1, 'default', '默认租户')"
+                ))
+                conn.execute(text(
+                    "INSERT INTO warehouses (id, slug, name, is_default) "
+                    "VALUES (1, 'default', '默认仓库', 1)"
+                ))
+                conn.execute(text(
+                    "INSERT INTO system_settings (`key`, `value`) "
+                    "VALUES ('system_mode', 'self_owned')"
+                ))
+            finally:
+                conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
         yield database_url
         return
 
     fd, db_path = tempfile.mkstemp(suffix='.db')
     os.close(fd)
 
+    # Ensure any pre-existing non-MySQL DATABASE_URL (e.g. sqlite:///warehouse.db)
+    # cannot override the isolated temporary test database.
+    old_database_url = os.environ.pop('DATABASE_URL', None)
     # Configure environment before importing any app modules
     os.environ['DATABASE_PATH'] = db_path
     os.environ['INIT_MOCK_DATA'] = '0'
     os.environ['ENABLE_AUDIT_LOG'] = '0'
 
     import database
+    from db import reset_engine
+    reset_engine()
     importlib.reload(database)
     database.init_database()
 
-    yield db_path
-
-    # Cleanup
     try:
-        os.unlink(db_path)
-    except OSError:
-        pass
+        yield db_path
+    finally:
+        reset_engine()
+        if old_database_url is not None:
+            os.environ['DATABASE_URL'] = old_database_url
+        try:
+            os.unlink(db_path)
+        except OSError:
+            pass
 
 
 @pytest.fixture(scope="session")
@@ -233,34 +243,36 @@ def _mysql_truncate(request):
     eng = get_engine()
     with eng.begin() as conn:
         conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
-        rows = conn.execute(text(
-            "SELECT table_name FROM information_schema.tables "
-            "WHERE table_schema = DATABASE() AND table_name <> 'alembic_version'"
-        )).fetchall()
-        for (tbl,) in rows:
-            conn.execute(text(f"TRUNCATE TABLE `{tbl}`"))
+        try:
+            rows = conn.execute(text(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = DATABASE() AND table_name <> 'alembic_version'"
+            )).fetchall()
+            for (tbl,) in rows:
+                conn.execute(text(f"TRUNCATE TABLE `{tbl}`"))
 
-        # Re-seed the rows the session-scoped fixtures expect to exist.
-        conn.execute(text(
-            "INSERT INTO tenants (id, slug, name) VALUES (1, 'default', '默认租户')"
-        ))
-        conn.execute(text(
-            "INSERT INTO warehouses (id, slug, name, is_default) "
-            "VALUES (1, 'default', '默认仓库', 1)"
-        ))
-        conn.execute(text(
-            "INSERT INTO system_settings (`key`, `value`) "
-            "VALUES ('system_mode', 'self_owned')"
-        ))
-        if admin_row is not None:
+            # Re-seed the rows the session-scoped fixtures expect to exist.
             conn.execute(text(
-                "INSERT INTO users "
-                "(id, username, password_hash, role, display_name, "
-                " is_disabled, created_at, created_by, tenant_id) "
-                "VALUES (:id, :username, :password_hash, :role, :display_name, "
-                ":is_disabled, :created_at, :created_by, :tenant_id)"
-            ), admin_row)
-        conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+                "INSERT INTO tenants (id, slug, name) VALUES (1, 'default', '默认租户')"
+            ))
+            conn.execute(text(
+                "INSERT INTO warehouses (id, slug, name, is_default) "
+                "VALUES (1, 'default', '默认仓库', 1)"
+            ))
+            conn.execute(text(
+                "INSERT INTO system_settings (`key`, `value`) "
+                "VALUES ('system_mode', 'self_owned')"
+            ))
+            if admin_row is not None:
+                conn.execute(text(
+                    "INSERT INTO users "
+                    "(id, username, password_hash, role, display_name, "
+                    " is_disabled, created_at, created_by, tenant_id) "
+                    "VALUES (:id, :username, :password_hash, :role, :display_name, "
+                    ":is_disabled, :created_at, :created_by, :tenant_id)"
+                ), admin_row)
+        finally:
+            conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
 
 
 @pytest.fixture()

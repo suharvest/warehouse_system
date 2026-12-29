@@ -187,7 +187,11 @@ def mt_env(admin_client, monkeypatch):
                 reverse=True,
             )
             for _uid in new_uids:
-                cur.execute("UPDATE users SET created_by = NULL WHERE created_by = ?", (_uid,))
+                cur.execute(
+                    "UPDATE users SET created_by = NULL WHERE id = ? AND created_by IS NOT NULL",
+                    (_uid,),
+                )
+            for _uid in new_uids:
                 cur.execute("DELETE FROM sessions WHERE user_id = ?", (_uid,))
                 cur.execute("DELETE FROM api_keys WHERE user_id = ?", (_uid,))
                 cur.execute("DELETE FROM user_warehouses WHERE user_id = ?", (_uid,))

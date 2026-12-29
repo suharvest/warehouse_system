@@ -166,14 +166,16 @@ def test_other_tenant_connections_are_not_touched(admin_client, fake_manager):
     mine = _seed_connection(tid, name="本租户手表")
     # 另造一个真实租户，满足 MySQL 外键约束并确保不等于当前租户
     conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO tenants (slug, name) VALUES (?, ?)",
-        (f"other-{uuid.uuid4().hex[:8]}", "Other Tenant"),
-    )
-    other_tid = cur.lastrowid
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO tenants (slug, name) VALUES (?, ?)",
+            (f"other-{uuid.uuid4().hex[:8]}", "Other Tenant"),
+        )
+        other_tid = cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
     theirs = _seed_connection(other_tid, name="他人手表")
     pid = _seed_provider(tid)
     mgr = fake_manager(_FakeManager(running_ids=[mine, theirs]))
@@ -184,11 +186,13 @@ def test_other_tenant_connections_are_not_touched(admin_client, fake_manager):
         assert mgr.restarted == [mine], "只应重启本租户的连接"
     finally:
         conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("DELETE FROM mcp_connections WHERE id = ?", (theirs,))
-        cur.execute("DELETE FROM tenants WHERE id = ?", (other_tid,))
-        conn.commit()
-        conn.close()
+        try:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM mcp_connections WHERE id = ?", (theirs,))
+            cur.execute("DELETE FROM tenants WHERE id = ?", (other_tid,))
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def test_partial_failure_continues_with_remaining_connections(admin_client,

@@ -130,7 +130,10 @@ def _cleanup_imported_rows(snapshot=None):
         cur.execute("SELECT id FROM users WHERE external_user_id IS NOT NULL")
         uids = [r[0] for r in cur.fetchall() if r[0] not in old_users]
         for uid in uids:
-            cur.execute("UPDATE users SET created_by = NULL WHERE created_by = ?", (uid,))
+            cur.execute(
+                "UPDATE users SET created_by = NULL WHERE id = ? AND created_by IS NOT NULL",
+                (uid,),
+            )
             cur.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
             cur.execute("DELETE FROM api_keys WHERE user_id = ?", (uid,))
             cur.execute("DELETE FROM user_warehouses WHERE user_id = ?", (uid,))

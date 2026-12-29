@@ -211,7 +211,13 @@ class _CursorShim:
         return out
 
     def __iter__(self):
-        return iter(self.fetchall())
+        return self
+
+    def __next__(self):
+        row = self.fetchone()
+        if row is None:
+            raise StopIteration
+        return row
 
     def close(self):
         self._result = None
@@ -260,6 +266,13 @@ class _SAConnectionShim:
                 self._sa_tx.rollback()
             finally:
                 self._sa_tx = None
+
+    def release_connection(self):
+        """End any open transaction and return the underlying SA connection to
+        the pool so long external waits (e.g. HTTP inference) do not hold
+        QueuePool slots or MySQL metadata locks. Next execute() lazily re-opens.
+        """
+        self.close()
 
     def close(self):
         try:
