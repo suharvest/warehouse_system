@@ -519,6 +519,135 @@ class TestSpokenSpecFuzzyResolution:
             kw = matcher.resolve("伺服电机 十千瓦", entity_type="material", warehouse_id=isolated_wh)
             assert kw["confident"] is True
             assert kw["best_match"]["name"] == "伺服电机 10kW"
+
+            # M-R2-09: "四百瓦 风扇" 与 "400W风扇" 在 _normalize 下一致
+            assert matcher._normalize("四百瓦 风扇") == "400w风扇"
+            assert matcher._normalize("400W 风扇") == "400w风扇"
+        finally:
+            with eng.begin() as conn:
+                if seeded_ids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
+                if isolated_wh is not None:
+                    conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))
+
+    def test_judge_confident_threshold_across_entity_types(self):
+        """m-R2-03: 验证 _judge_confident（精确 100 分直通，95 分相近次优需满足 gap > 5）对各实体一致安全。"""
+        matcher = _fresh_matcher()
+        for et in ("material", "contact", "operator", "location", "variant"):
+            # 唯一精确 100 分即使次优 96 分仍直通
+            assert matcher._judge_confident([
+                {"name": "张三", "score": 100.0, "entity_type": et},
+                {"name": "张三丰", "score": 96.0, "entity_type": et},
+            ]) is True
+            # 两个 100 分平分绝不直通
+            assert matcher._judge_confident([
+                {"name": "A", "score": 100.0, "entity_type": et},
+                {"name": "B", "score": 100.0, "entity_type": et},
+            ]) is False
+            # 95 分但次优 93 分（gap <= 5）不盲选
+            assert matcher._judge_confident([
+                {"name": "张三公司", "score": 95.0, "entity_type": et},
+                {"name": "张三有限公司", "score": 93.0, "entity_type": et},
+            ]) is False
+            # 95 分且次优 88 分（gap > 5）放行
+            assert matcher._judge_confident([
+                {"name": "张三公司", "score": 95.0, "entity_type": et},
+                {"name": "李四公司", "score": 88.0, "entity_type": et},
+            ]) is True
+
+    def test_competing_variants_on_same_material_not_collapsed_by_order(self, admin_client):
+        """B-R3-04: 同一物料下存在 M4 与 M四 两个规格时，无论索引顺序如何，
+        查 '材料 M四' 均返回 confident=False 并保留两个竞争规格。"""
+        from db import get_engine
+        from metadata import (
+            batches as _t_batches,
+            materials as _t_materials,
+            warehouses as _t_warehouses,
+        )
+
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        isolated_wh = None
+        mid = None
+        try:
+            with eng.begin() as conn:
+                isolated_wh = conn.execute(_t_warehouses.insert().values(
+                    slug=f"var-ord-{tag}", name=f"变体冲突仓-{tag}",
+                    is_default=0, is_disabled=0, tenant_id=1,
+                )).inserted_primary_key[0]
+                mid = conn.execute(_t_materials.insert().values(
+                    name=f"材料-{tag}", sku=f"VARORD-{tag}", category="T", quantity=0,
+                    unit="pcs", safe_stock=0, location="",
+                    warehouse_id=isolated_wh, tenant_id=1, is_disabled=0,
+                )).inserted_primary_key[0]
+                for idx, v in enumerate(("M4", "M四")):
+                    conn.execute(_t_batches.insert().values(
+                        batch_no=f"BVO-{tag}-{idx}", material_id=mid,
+                        quantity=5, initial_quantity=5, is_exhausted=0,
+                        warehouse_id=isolated_wh, location="A1", variant=v, tenant_id=1,
+                    ))
+
+            matcher = _fresh_matcher()
+            matcher.invalidate_cache(entity_type="material")
+
+            # 正序与倒序分区均必须返回 confident=False 且包含 M4、M四
+            for reverse_order in (False, True):
+                matcher._ensure_index()
+                if reverse_order:
+                    matcher._partitions["material"] = list(reversed(matcher._partitions["material"]))
+                res = matcher.resolve(f"材料-{tag} M四", entity_type="material", warehouse_id=isolated_wh)
+                assert res["confident"] is False
+                variants = {(c.get("extra") or {}).get("variant") for c in res["candidates"]}
+                assert {"M4", "M四"}.issubset(variants)
+        finally:
+            with eng.begin() as conn:
+                if mid is not None:
+                    conn.execute(_t_batches.delete().where(_t_batches.c.material_id == mid))
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id == mid))
+                if isolated_wh is not None:
+                    conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))
+
+    def test_o1_norm_key_index_and_incremental_invalidation(self, admin_client):
+        """M-R4-05: 验证规范化键倒排索引 O(1) 定位冲突物料并随单行失效同步清理。"""
+        from db import get_engine
+        from metadata import materials as _t_materials, warehouses as _t_warehouses
+
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        isolated_wh = None
+        seeded_ids = []
+        try:
+            with eng.begin() as conn:
+                isolated_wh = conn.execute(_t_warehouses.insert().values(
+                    slug=f"norm-idx-{tag}", name=f"倒排索引仓-{tag}",
+                    is_default=0, is_disabled=0, tenant_id=1,
+                )).inserted_primary_key[0]
+                m1 = conn.execute(_t_materials.insert().values(
+                    name="四百瓦 风扇", sku=f"NI1-{tag}", category="T", quantity=0,
+                    unit="pcs", safe_stock=0, location="",
+                    warehouse_id=isolated_wh, tenant_id=1, is_disabled=0,
+                )).inserted_primary_key[0]
+                m2 = conn.execute(_t_materials.insert().values(
+                    name="400W风扇", sku=f"NI2-{tag}", category="T", quantity=0,
+                    unit="pcs", safe_stock=0, location="",
+                    warehouse_id=isolated_wh, tenant_id=1, is_disabled=0,
+                )).inserted_primary_key[0]
+                seeded_ids.extend([m1, m2])
+
+            matcher = _fresh_matcher()
+            matcher.invalidate_cache(entity_type="material")
+
+            found = matcher.find_material_ids_by_norm_keys(
+                {"400w风扇"}, tenant_id=1, warehouse_id=isolated_wh
+            )
+            assert found == {m1, m2}
+
+            # 精准单行失效后倒排表同步剔除 m2
+            matcher.invalidate_cache(entity_type="material", entity_id=m2)
+            found_after = matcher.find_material_ids_by_norm_keys(
+                {"400w风扇"}, tenant_id=1, warehouse_id=isolated_wh
+            )
+            assert found_after == {m1}
         finally:
             with eng.begin() as conn:
                 if seeded_ids:

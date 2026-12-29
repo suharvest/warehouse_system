@@ -16,6 +16,7 @@
 """
 
 from fastmcp import FastMCP
+from pydantic import StrictInt
 import asyncio
 import sys
 import os
@@ -123,6 +124,7 @@ _config = load_config()
 # 确保能找到 providers 包（直接运行 warehouse_mcp.py 时需要）
 sys.path.insert(0, os.path.dirname(__file__))
 from providers import load_provider  # noqa: E402
+from providers.base import BaseProvider  # noqa: E402
 from providers.normalize import configure_synonyms, normalize_query_literal  # noqa: E402
 
 # ASR 同音/误听词表走配置（config.yml 的 asr_synonyms），缺省空表 ——
@@ -646,13 +648,19 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             raw_stock = c.get("stock")
             if raw_stock is None:
                 raw_stock = extra.get("stock")
-            out.append({
+            entry = {
                 "name": name,
                 "sku": extra.get("sku", "") or c.get("sku", ""),
                 "spec": spec or "",
                 "score": c.get("score"),
                 "stock": raw_stock,
-            })
+            }
+            if c.get("entity_id") is not None:
+                entry["entity_id"] = c.get("entity_id")
+            variants_list = extra.get("variants")
+            if isinstance(variants_list, list) and variants_list:
+                entry["variants"] = list(variants_list)
+            out.append(entry)
         return out
 
     def _copy(keys):
@@ -667,9 +675,13 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             p = resp.get("product") or {}
             bcs = resp.get("batch_consumptions") or []
             unit = p.get("unit") or "个"
+            # M-R4-04: 播报文案最多展开前 3 个批次（与 data.batches[:3] 对齐），
+            # 防止消耗数百个批次时响应膨胀超 WS 12KB 上限。
             details = "、".join(
-                f"批次{b.get('batch_no')}出{b.get('quantity')}{unit}" for b in bcs
+                f"批次{b.get('batch_no')}出{b.get('quantity')}{unit}" for b in bcs[:3]
             )
+            if len(bcs) > 3:
+                details += f"等共{len(bcs)}个批次"
             tail = f"（{details}）" if details else ""
             say = (
                 f"已出库{p.get('name', '')}共{p.get('out_quantity', '?')}{unit}{tail}，"
@@ -897,6 +909,8 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     elif operation == "resolve_name":
         if resp.get("confident") and resp.get("best_match"):
+            success = True
+            say_kind = "tell"
             best = resp["best_match"]
             extra = best.get("extra") or {}
             best_name = extra.get("canonical_name") or best.get("name", "")
@@ -904,10 +918,15 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             best_spec = extra.get("variant") or "/".join(extra.get("variants") or [])
             say = f"我识别为{best_name}。"
             data = {"name": best_name}
+            if best.get("entity_id") is not None:
+                data["entity_id"] = best.get("entity_id")
             if best_sku:
                 data["sku"] = best_sku
             if best_spec:
                 data["spec"] = best_spec
+            variants_list = extra.get("variants")
+            if isinstance(variants_list, list) and variants_list:
+                data["variants"] = list(variants_list)
         elif resp.get("candidates"):
             candidates = _candidates()
             data["candidates"] = candidates
@@ -1021,7 +1040,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 "scope_id": scope_id,
             }
         else:
-            say = _fail_text("领域词表获取失败。")
+            say = _fail_text("领域词表获取失败。")[:200]
 
     if say is None:
         say = _fail_text("操作失败。")
@@ -1223,7 +1242,6 @@ def query_stock(product_name: str) -> dict:
 
 @mcp.tool()
 @log_mcp_call
-@_normalize_query_args("batch_no")
 @_antihallucination("query_batch")
 def query_batch(batch_no: str) -> dict:
     """按批次号查批次。"""
@@ -1337,7 +1355,6 @@ def search(query: str = None, entity_type: str = "material",
     # 后端直连设备拉图/拉身份），不再靠 xiaozhi 运行时看静态 meta 预抓拍。
 )
 @log_mcp_call
-@_normalize_query_args("batch_no", "new_location")
 @_antihallucination("move_batch_location")
 def move_batch_location(batch_no: str, new_location: str,
                          quantity: int = None,
@@ -1382,10 +1399,52 @@ def get_today_statistics() -> dict:
         return _tool_error("统计查询", e)
 
 
-def _fetch_domain_vocabulary(limit: int = 80) -> dict:
-    """只读提取当前租户/仓库的物料词表（供 MCP tool 与 resource 共用）。"""
+def _resolve_vocab_gate_scope(provider) -> tuple[int | None, dict | None]:
+    """解析词表导出将访问的本地仓库 ID，供人脸门禁在同一仓库作用域下验权。
+
+    M-R3-02：仅当作用域明确标记 ``is_local_warehouse=True``（自有后端 DefaultProvider）
+    时才把本地整数 warehouse_id 透传给 ``_enforce_face``；外部 ERP 编码（如 ``"W2"`` 或
+    ``"42"``）属于对方系统命名空间，绝不冒充本地仓库 ID，留 ``None`` 由服务端按
+    ``X-API-Key`` 绑定的权威本地仓库完成人脸规则匹配。
+    """
+    resolver = getattr(provider, "resolve_vocabulary_scope", None)
+    if not callable(resolver):
+        return None, None
     try:
-        return _get_provider().get_domain_vocabulary(limit=limit)
+        scope = resolver()
+    except Exception as e:
+        return None, _tool_error("领域词表作用域解析", e)
+    if isinstance(scope, dict) and not scope.get("success", True):
+        return None, scope
+    if not (isinstance(scope, dict) and scope.get("is_local_warehouse") is True):
+        return None, None
+    wh_id = scope.get("warehouse_id")
+    if isinstance(wh_id, int) and not isinstance(wh_id, bool):
+        return wh_id, None
+    if isinstance(wh_id, str) and wh_id.strip().isdigit():
+        return int(wh_id.strip()), None
+    return None, None
+
+
+def _fetch_domain_vocabulary(limit: int = 80) -> dict:
+    """只读提取当前租户/仓库的物料词表（统一先解析仓库作用域并过人脸门禁）。"""
+    eff_limit = BaseProvider._normalize_vocab_limit(limit)
+    try:
+        provider = _get_provider()
+    except Exception as e:
+        return _tool_error("领域词表获取", e)
+    wh_id, scope_err = _resolve_vocab_gate_scope(provider)
+    blocked, _ = _enforce_face("query", warehouse_id=wh_id)
+    if blocked is not None:
+        return blocked
+    if scope_err is not None:
+        return scope_err
+    try:
+        if wh_id is not None:
+            sig = inspect.signature(provider.get_domain_vocabulary)
+            if "warehouse_id" in sig.parameters:
+                return provider.get_domain_vocabulary(limit=eff_limit, warehouse_id=wh_id)
+        return provider.get_domain_vocabulary(limit=eff_limit)
     except Exception as e:
         return _tool_error("领域词表获取", e)
 
@@ -1399,50 +1458,39 @@ def _fetch_domain_vocabulary(limit: int = 80) -> dict:
 )
 @log_mcp_call
 @_antihallucination("get_domain_vocabulary")
-def get_domain_vocabulary(limit: int = 80) -> dict:
+def get_domain_vocabulary(limit: StrictInt = 80) -> dict:
     """只读：返回当前仓库去重物料词表（供客户端 ASR 热词偏置，非库存查询工具）。"""
-    blocked, _ = _enforce_face("query")
-    if blocked is not None:
-        return blocked
     return _fetch_domain_vocabulary(limit=limit)
 
 
 def _domain_vocabulary_resource_payload(limit: int = 80) -> dict:
-    blocked, _ = _enforce_face("query")
-    if blocked is not None:
-        return {
-            "ok": False,
-            "terms": [],
-            "count": 0,
-            "total": 0,
-            "limit": limit,
-            "truncated": False,
-            "scope_id": "default",
-            "error": blocked.get("error", "face_auth_denied"),
-            "message": blocked.get("message", "人脸验证未通过，拒绝导出领域词表"),
-        }
-    raw = _fetch_domain_vocabulary(limit=limit)
+    eff_limit = BaseProvider._normalize_vocab_limit(limit)
+    raw = _fetch_domain_vocabulary(limit=eff_limit)
     if not isinstance(raw, dict) or not raw.get("success"):
         return {
             "ok": False,
             "terms": [],
             "count": 0,
             "total": 0,
-            "limit": limit,
+            "limit": eff_limit,
             "truncated": False,
             "scope_id": "default",
-            "error": (raw.get("error") if isinstance(raw, dict) else "vocabulary_fetch_failed"),
-            "message": (raw.get("message") if isinstance(raw, dict) else "领域词表获取失败"),
+            "error": str(
+                raw.get("error") if isinstance(raw, dict) else "vocabulary_fetch_failed"
+            )[:120],
+            "message": str(
+                raw.get("message") if isinstance(raw, dict) else "领域词表获取失败"
+            )[:200],
         }
     terms = list(raw.get("terms") or [])
     total = int(raw.get("total") if raw.get("total") is not None else len(terms))
-    eff_limit = int(raw.get("limit") or limit)
+    out_limit = BaseProvider._normalize_vocab_limit(raw.get("limit") if raw.get("limit") is not None else eff_limit)
     return {
         "ok": True,
         "terms": terms,
         "count": len(terms),
         "total": total,
-        "limit": eff_limit,
+        "limit": out_limit,
         "truncated": bool(raw.get("truncated", len(terms) < total)),
         "scope_id": str(raw.get("scope_id") or "default"),
     }

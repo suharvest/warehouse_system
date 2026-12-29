@@ -607,6 +607,7 @@ async def verify_mcp_face(
     speaker_name: Optional[str] = None,
     pull_device: "Optional[object]" = None,
     request_id: Optional[str] = None,
+    session_scope_id: Optional[str] = None,
 ) -> Decision:
     """Short-circuit verification ladder for an MCP tool call.
 
@@ -651,10 +652,17 @@ async def verify_mcp_face(
     # verify_frequency 只控制会话缓存（'session' 首验后免验 / 'always' 每次都验），
     # 对两种 mode 都生效。旧 verify_mode 列 deprecated，代码不再读。
     verify_once = cfg.verify_frequency == "session"
-    cache_key = (
-        f"{pull_device.ip}:{pull_device.port}" if pull_device is not None
-        else f"tenant:{tenant_id}"
-    )
+    if pull_device is not None:
+        cache_key = f"t:{tenant_id}:dev:{pull_device.ip}:{pull_device.port}"
+    elif session_scope_id is not None:
+        if session_scope_id == "":
+            # 无可信连接/会话身份时禁用无设备复用，防止跨独立连接串态
+            verify_once = False
+            cache_key = ""
+        else:
+            cache_key = f"t:{tenant_id}:{session_scope_id}:wh:{warehouse_id}"
+    else:
+        cache_key = f"t:{tenant_id}:u:{user_id}:wh:{warehouse_id}"
 
     def _finish_pass(matched, confidence, reason):
         decision = Decision(

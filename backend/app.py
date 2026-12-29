@@ -73,7 +73,7 @@ from models import (
     RoleName, RecordType,
 )
 from fuzzy_match import FuzzyMatcher
-from spoken_itn import apply_spoken_itn
+from spoken_itn import apply_spoken_itn, normalize_for_match, normalize_spoken_query
 from sqlalchemy import select, and_, or_, insert, update, delete, case, text, false
 from sqlalchemy.exc import IntegrityError, OperationalError
 from db import get_engine
@@ -1575,7 +1575,8 @@ async def get_current_user_info(current_user: CurrentUser = Depends(require_perm
         username=current_user.username,
         display_name=current_user.display_name,
         role=current_user.role,
-        tenant_id=current_user.tenant_id
+        tenant_id=current_user.tenant_id,
+        warehouse_id=current_user.warehouse_id,
     )
 
 
@@ -3549,7 +3550,7 @@ def get_low_stock_alert(
 
 @app.get("/api/fuzzy-match", response_model=FuzzyMatchResponse)
 def fuzzy_match_endpoint(
-    q: str = Query(..., description="搜索文本"),
+    q: str = Query(..., max_length=512, description="搜索文本"),
     entity_type: str = Query("all", description="实体类型: material/contact/operator/all"),
     top_k: int = Query(5, ge=1, le=50, description="返回前k个结果"),
     threshold: float = Query(50.0, ge=0, le=100, description="最低分数阈值"),
@@ -3897,12 +3898,14 @@ def get_all_materials(
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
     preds = [_t_materials.c.is_disabled == 0]
     preds.extend(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
+    b_preds = [_t_batches.c.is_exhausted == 0]
+    b_preds.extend(build_authorized_scope_predicates(_t_batches, current_user, wh_id))
     batch_sum = (
         select(
             _t_batches.c.material_id.label('material_id'),
             _sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0).label('qty'),
         )
-        .where(_t_batches.c.is_exhausted == 0)
+        .where(and_(*b_preds))
         .group_by(_t_batches.c.material_id)
         .subquery()
     )
@@ -4290,6 +4293,7 @@ def get_product_stats(
         return ProductStats(
             name=product.name,
             sku=product.sku or "",
+            material_id=material_id,
             current_stock=current_stock,
             unit=unit,
             safe_stock=safe_stock,
@@ -4875,28 +4879,51 @@ def _list_active_variants(material_id: int, warehouse_id: Optional[int]) -> list
 
 
 def _disambiguate_rows_by_variant(rows, wh_id, variant):
-    """同名多行 + 用户给了 variant：逐行做规格归一，恰好一行 confident 命中则选定。
+    """同名多行 + 用户给了 variant：逐行做规格归一。
 
-    返回 (row, normalized_variant)；无法唯一确定时返回 (None, None)。
+    B-R4-01：仅当恰好一行 confident 命中、且没有任何其他行存在同等或近分
+    竞争候选（含内部变体平分导致的 confident=False 竞争）时才选定；否则返回
+    (None, None) 强制人工澄清，绝不丢弃内部有竞争变体的行而误选另一物料。
     """
     matcher = get_fuzzy_matcher()
-    matches = []
+    confident_matches = []
+    competing_scores = []
     for r in rows:
         vres = matcher.resolve_variant_in_scope(r.id, wh_id, variant)
-        if vres['confident'] and vres['best_match']:
-            matches.append((r, vres['best_match']['name']))
-    if len(matches) == 1:
-        return matches[0]
-    return None, None
+        cands = vres.get("candidates") or []
+        top_score = float(cands[0]["score"]) if cands else 0.0
+        if vres.get("confident") and vres.get("best_match"):
+            confident_matches.append((r, vres["best_match"]["name"], top_score))
+        elif cands:
+            competing_scores.append((r.id, top_score))
+    if len(confident_matches) != 1:
+        return None, None
+    win_row, win_variant, win_score = confident_matches[0]
+    if any(score >= win_score - 5.0 for _, score in competing_scores):
+        return None, None
+    return win_row, win_variant
 
 
-def _lookup_material_exact_with_itn_conflict(sa_conn, product_name: str, m_scope, cols):
-    """字面精确优先 + ITN 冲突检测。
+def _lookup_material_exact_with_itn_conflict(
+    sa_conn,
+    product_name: str,
+    m_scope,
+    cols,
+    *,
+    check_normalized_conflict: bool = True,
+    tenant_id: int | None = None,
+    warehouse_id: int | None = None,
+):
+    """字面精确优先 + O(1) 规范化等价冲突检测（M-R4-05）。
 
-    1. 先用原始字面输入查精确 SQL 命中（A）。
-    2. 若字面命中非空且 ITN 改写后字符串不同，再查 ITN 精确命中（B）。
-    3. 若 B 存在与 A 不同的物料 ID，返回合并去重后的 [A, B]，由调用方强制返回
-       ``ambiguous_name``，绝不静默挑其中一个扣库存。
+    1. 先用原始字面输入查索引精确 SQL 命中（A）。
+    2. 当 ``check_normalized_conflict=True`` 且字面命中非空时，通过
+       ``FuzzyMatcher.find_material_ids_by_norm_keys`` 做 O(1) 倒排查询，
+       定位当前作用域内与输入（或其 ITN/去引导前缀形式）具有相同
+       ``normalize_for_match`` 等价键的其他物料 ID，再按主键 ``id IN (...)``
+       回查数据库权威核验作用域与启用状态（零全仓 SQL 扫描）。
+    3. 若存在不同物料 ID 碰撞，返回合并去重后的候选集与 ``has_conflict=True``，
+       由调用方强制返回 ``ambiguous_name``，绝不静默挑其中一个扣库存。
     """
     literal_rows = sa_conn.execute(
         select(*cols).where(
@@ -4907,25 +4934,44 @@ def _lookup_material_exact_with_itn_conflict(sa_conn, product_name: str, m_scope
             )
         )
     ).fetchall()
-    if not literal_rows:
-        return [], False
-    itn_name = apply_spoken_itn(product_name)
-    if not itn_name or itn_name == product_name:
+    if not literal_rows or not check_normalized_conflict:
         return list(literal_rows), False
-    itn_rows = sa_conn.execute(
+
+    target_norms = set()
+    for cand in (product_name, apply_spoken_itn(product_name), normalize_spoken_query(product_name)):
+        n = normalize_for_match(cand)
+        if n:
+            target_norms.add(n)
+    if not target_norms:
+        return list(literal_rows), False
+
+    seen_ids = {r.id for r in literal_rows}
+    matcher = get_fuzzy_matcher()
+    candidate_ids = matcher.find_material_ids_by_norm_keys(
+        target_norms, tenant_id=tenant_id, warehouse_id=warehouse_id
+    ) - seen_ids
+    if not candidate_ids:
+        return list(literal_rows), False
+
+    conflict_rows = sa_conn.execute(
         select(*cols).where(
             and_(
-                or_(_t_materials.c.name == itn_name, _t_materials.c.sku == itn_name),
+                _t_materials.c.id.in_(candidate_ids),
                 _t_materials.c.is_disabled == 0,
                 *m_scope,
             )
         )
     ).fetchall()
-    seen_ids = {r.id for r in literal_rows}
     merged = list(literal_rows)
     has_conflict = False
-    for r in itn_rows:
-        if r.id not in seen_ids:
+    for r in conflict_rows:
+        if r.id in seen_ids:
+            continue
+        r_name_norm = normalize_for_match(getattr(r, "name", "") or "")
+        r_sku_norm = normalize_for_match(getattr(r, "sku", "") or "")
+        if (r_name_norm and r_name_norm in target_norms) or (
+            r_sku_norm and r_sku_norm in target_norms
+        ):
             seen_ids.add(r.id)
             merged.append(r)
             has_conflict = True
@@ -4972,6 +5018,7 @@ async def stock_in(
     operator = request.operator if request.operator and request.operator != "MCP系统" else current_user.get_operator_name()
     operator_user_id = current_user.id
     resolved_from = None
+    resolved_variant = None
     resolved_material_id = None
     wh_id = require_warehouse_id(current_user, request.warehouse_id)
 
@@ -4998,13 +5045,19 @@ async def stock_in(
 
     # 查询产品（字面精确优先 + ITN 冲突检测，按仓库过滤；排除已禁用物料）
     normalized_variant = None
-    with get_engine().connect() as sa_conn:
-        exact_rows, itn_conflict = _lookup_material_exact_with_itn_conflict(
-            sa_conn,
-            product_name,
-            m_scope,
-            (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku, _t_materials.c.unit),
-        )
+    def _exact_lookup_in():
+        with get_engine().connect() as sa_conn:
+            return _lookup_material_exact_with_itn_conflict(
+                sa_conn,
+                product_name,
+                m_scope,
+                (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku, _t_materials.c.unit),
+                check_normalized_conflict=bool(request.fuzzy),
+                tenant_id=current_user.tenant_id,
+                warehouse_id=wh_id,
+            )
+
+    exact_rows, itn_conflict = await asyncio.to_thread(_exact_lookup_in)
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
         # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清
@@ -5040,7 +5093,11 @@ async def stock_in(
             best = result['best_match']
             extra = best.get('extra') or {}
             resolved_material_id = best.get('entity_id')
-            product_name = extra.get('canonical_name') or best['name']
+            resolved_variant = extra.get('variant')
+            resolved_name = extra.get('canonical_name') or best['name']
+            if resolved_variant and not extra.get('canonical_name'):
+                resolved_name = resolved_name.replace(f" {resolved_variant}", "").strip()
+            product_name = resolved_name
             with get_engine().connect() as sa_conn:
                 row_preds = [_t_materials.c.is_disabled == 0, *m_scope]
                 if resolved_material_id is not None:
@@ -5076,13 +5133,13 @@ async def stock_in(
     material_id = row.id
     unit = row.unit
 
-    # variant 归一：material 已存在且带 variant 时，把语音表述归一到库内实际值。
-    # confident → 替换；不 confident 且库内有相近规格 → 先追问（variant_ambiguous），
-    # 用户确认新建（allow_new_variant=True）或库内无相近规格 → 保留原值创建新规格。
-    effective_variant = normalized_variant or request.variant
-    if request.variant and not normalized_variant:
+    # variant 归一：material 已存在且带 variant（含组合索引推导出的 resolved_variant）时，
+    # 统一在当前物料/仓库作用域内做规格校验，防止 M4/M四 同分碰撞或误选错误变体。
+    candidate_variant = request.variant or resolved_variant
+    effective_variant = normalized_variant or candidate_variant
+    if candidate_variant and not normalized_variant:
         vres = get_fuzzy_matcher().resolve_variant_in_scope(
-            material_id, wh_id, request.variant)
+            material_id, wh_id, candidate_variant)
         if vres['confident'] and vres['best_match']:
             effective_variant = vres['best_match']['name']
         elif vres['candidates'] and not request.allow_new_variant:
@@ -5090,7 +5147,7 @@ async def stock_in(
             return StockInResponse(
                 success=False, error="variant_ambiguous",
                 message=f"库里已有相近规格：{'、'.join(v_names)}。"
-                        f"你要的是其中一个，还是新建规格 '{request.variant}'？",
+                        f"你要的是其中一个，还是新建规格 '{candidate_variant}'？",
                 candidates=vres['candidates'],
             )
 
@@ -5223,16 +5280,22 @@ async def stock_out(
     b_scope = build_authorized_scope_predicates(_t_batches, current_user, wh_id)
 
     normalized_variant = None
-    with get_engine().connect() as sa_conn:
-        exact_rows, itn_conflict = _lookup_material_exact_with_itn_conflict(
-            sa_conn,
-            product_name,
-            m_scope,
-            (
-                _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
-                _t_materials.c.unit, _t_materials.c.safe_stock,
-            ),
-        )
+    def _exact_lookup_out():
+        with get_engine().connect() as sa_conn:
+            return _lookup_material_exact_with_itn_conflict(
+                sa_conn,
+                product_name,
+                m_scope,
+                (
+                    _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
+                    _t_materials.c.unit, _t_materials.c.safe_stock,
+                ),
+                check_normalized_conflict=bool(stock_data.fuzzy),
+                tenant_id=current_user.tenant_id,
+                warehouse_id=wh_id,
+            )
+
+    exact_rows, itn_conflict = await asyncio.to_thread(_exact_lookup_out)
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
         # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定

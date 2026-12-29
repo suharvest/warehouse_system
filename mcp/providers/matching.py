@@ -36,7 +36,7 @@ from collections import OrderedDict
 from pypinyin import Style, lazy_pinyin
 from rapidfuzz import fuzz
 
-from .normalize import cn_digits_to_arabic
+from .normalize import cn_digits_to_arabic, normalize_for_match, normalize_query
 
 logger = logging.getLogger("WarehouseMCP")
 
@@ -57,17 +57,12 @@ _pinyin_lock = threading.Lock()
 
 
 def norm_for_match(text) -> str:
-    """匹配用归一化：去干扰字符 → 中文数字还原 → 小写。
+    """匹配用归一化：与 ``FuzzyMatcher._normalize`` 共用唯一实现。
 
-    与 ``FuzzyMatcher._normalize`` 逐字对齐。注意这里**会**去掉横杠括号等
-    标点，和 ``normalize.normalize_query``（工具入口那层）的边界不同 ——
-    那层的结果要原样发给外部 ERP 做精确查询，不能破坏字面值；这层只用于
-    本地打分，去标点能让 "4IO-2.0" 和 "4IO2.0" 对上。
+    在去空格/标点前先执行中/英文规格 ITN，确保 "M Four" → "m4"、
+    "四百瓦 风扇" → "400w风扇" 与后端完全一致，零漂移。
     """
-    if not text:
-        return ""
-    t = re.sub(r'[\s\-－/／\(\)（）\[\]【】,，、]+', '', str(text))
-    return re.sub(r'\s+', '', cn_digits_to_arabic(t)).lower()
+    return normalize_for_match(text)
 
 
 def tokenize_for_match(text) -> str:
@@ -417,28 +412,40 @@ class LocalMatchMixin:
 
         ``items`` 既可以是原始 dict 列表，也可以是 ``_Indexed`` 列表；后者
         走预计算快路径。子类覆盖了 ``_score`` 时一律走 dict 慢路径。
+        同时以非破坏性方式评估 ``normalize_query(query)``（处理引导前缀与
+        配置的同音词），若原始字面与归一化结果各自命中不同条目，两者均保留
+        满分触发歧义澄清，绝不静默丢弃字面条目。
         """
         q = _Query(query)
+        alt_raw = normalize_query(query)
+        q_alt = _Query(alt_raw) if (isinstance(alt_raw, str) and alt_raw != query) else None
         if items and isinstance(items[0], _Indexed) and not self._uses_custom_score():
-            scored = [(self._score_indexed(q, e), e.raw) for e in items]
+            if q_alt is not None:
+                scored = [
+                    (max(self._score_indexed(q, e), self._score_indexed(q_alt, e)), e.raw)
+                    for e in items
+                ]
+            else:
+                scored = [(self._score_indexed(q, e), e.raw) for e in items]
         else:
             plain = [e.raw if isinstance(e, _Indexed) else e for e in items]
-            scored = [(self._score(q, it), it) for it in plain]
+            if q_alt is not None:
+                scored = [
+                    (max(self._score(q, it), self._score(q_alt, it)), it)
+                    for it in plain
+                ]
+            else:
+                scored = [(self._score(q, it), it) for it in plain]
         scored = [x for x in scored if x[0] >= self.MATCH.candidate_floor]
         scored.sort(key=lambda x: x[0], reverse=True)
         return scored
 
     def _dedupe(self, ranked: list) -> list:
-        """按编码去重，保留每个编码的最高分。
+        """按不可变原始字面编码去重，保留每个编码的最高分。
 
-        取全量的接口未必保证每个物料只有一行 —— parts_wms 的 _fetch_products
-        是拿不带过滤的查询碰运气，多仓 / 多批次会返回同一 partNo 的多行。
-        不去重的话两条同编码记录都是 1.0 分，撞进并列分支返回
-        「上钳口（X）、上钳口（X）」这种完全一样的候选，用户报编号也澄清
-        不掉，对话卡死。
-
-        编码为空的记录按对象身份保留，不与他人合并 —— 没有编码就没有判定
-        重复的依据，宁可多留也不能误并。
+        **严禁**按 ``norm_for_match(code)`` 去重：库内若并存 ``M4`` 与 ``M四``
+        （或 ``B123`` 与 ``B一二三``），归一化去重会直接丢弃后者并导致错选。
+        编码为空的记录按对象身份保留，不与他人合并。
         """
         code_key = self.MATCH.fields.get("code")
         if not code_key:
@@ -447,13 +454,35 @@ class LocalMatchMixin:
         out = []
         for score, item in ranked:           # ranked 已按分降序，先到的即最高分
             code = item.get(code_key)
-            k = norm_for_match(code) if code else None
+            k = str(code).strip() if code is not None and str(code).strip() else None
             if k:
                 if k in seen:
                     continue
                 seen.add(k)
             out.append((score, item))
         return out
+
+    def _literal_matches(self, query: str, items: list) -> list:
+        """严格字面匹配（供 ``fuzzy=False`` 使用，绝不套用 ITN 或去标点）。
+
+        先检查精确相等（仅去首尾空白）；若无精确命中，再允许纯大小写差异
+        （casefold，不做任何中文数字/单位/标点改写，确保 ``M四`` 绝不命中 ``M4``）。
+        """
+        q_lit = str(query or "").strip()
+        if not q_lit:
+            return []
+        plain = [e.raw if isinstance(e, _Indexed) else e for e in (items or [])]
+        fields = [self.MATCH.fields.get(r) for r in ("code", "name", "spec")]
+        exact = []
+        ci = []
+        q_cf = q_lit.casefold()
+        for it in plain:
+            vals = [str(it.get(k)).strip() for k in fields if k and it.get(k) is not None]
+            if any(v == q_lit for v in vals if v):
+                exact.append((1.0, it))
+            elif any(v.casefold() == q_cf for v in vals if v):
+                ci.append((1.0, it))
+        return self._dedupe(exact if exact else ci)
 
     # ── 候选与响应 ──
 
@@ -604,23 +633,45 @@ class LocalMatchMixin:
             # 拉全量失败不等于查不到 —— 有的 WMS 没有列表接口，只能靠不带过滤
             # 的查询碰运气，失败时退化成按名称/编码单点查询仍可能命中。
             # 默认不退化（直接返回错误），需要的 Provider 覆盖这个钩子。
-            return self._locate_fallback(query, err)
+            fb_item, fb_err = self._locate_fallback(query, err)
+            if not fuzzy and fb_item is not None and not self._literal_matches(query, [fb_item]):
+                nf = self._not_found(query)
+                nf["message"] = nf.get("message", "").replace("未找到", "未精确匹配到")
+                return None, nf
+            return fb_item, fb_err
+
+        if not fuzzy:
+            lit = self._literal_matches(query, indexed)
+            if not lit and from_cache and self._may_force_refresh():
+                logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
+                fresh, err2, _ = self._load_items(force=True)
+                if err2 is None:
+                    lit = self._literal_matches(query, fresh)
+            if not lit:
+                err = self._not_found(query)
+                err["message"] = err.get("message", "").replace("未找到", "未精确匹配到")
+                return None, err
+            if len(lit) > 1:
+                return None, self._ambiguous(
+                    query, [self._as_candidate(s, it) for s, it in lit[:6]]
+                )
+            return self._refresh_item(lit[0][1]), None
 
         ranked = self._dedupe(self._rank(query, indexed) if indexed else [])
 
-        # 缓存里没有**精确**命中 → 强制刷新一次再判。
-        #
-        # 判据是「有没有精确命中」而不是「有没有结果」：缓存里存着一个 0.9 分
-        # 的旧近似项时 ranked 非空，但它可能不是用户要的那个 —— 用户刚在 ERP
-        # 新增「上钳口B」，缓存里只有「上钳口A」，查 B 会以 0.9 分命中 A，
-        # 出库直接出错货，而且全程 success 没有任何异常。
-        # 非精确命中本就不确定，多花一次拉取换最新数据再判是划算的；
-        # 精确命中（1.0）才跳过刷新，那是绝大多数正常查询的路径。
-        if from_cache and (not ranked or ranked[0][0] < 0.999) and self._may_force_refresh():
-            logger.info("缓存中无精确命中 %r，强制刷新后重试", query)
+        # 缓存里没有**字面精确**命中 → 强制刷新一次再判（M-R3-05 / M-R4-01）。
+        # 无论是否覆写 _score()，仅靠 ITN/归一化得到 1.0 分不算字面命中；
+        # 刷新返回空目录时也必须替换旧排序。
+        has_literal_top = (
+            bool(ranked)
+            and ranked[0][0] >= 0.999
+            and bool(self._literal_matches(query, [ranked[0][1]]))
+        )
+        if from_cache and not has_literal_top and self._may_force_refresh():
+            logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
             fresh, err2, _ = self._load_items(force=True)
-            if err2 is None and fresh:
-                ranked = self._dedupe(self._rank(query, fresh))
+            if err2 is None:
+                ranked = self._dedupe(self._rank(query, fresh) if fresh else [])
 
         if not ranked:
             return None, self._not_found(query)

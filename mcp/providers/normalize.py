@@ -41,7 +41,12 @@ __all__ = [
 
 
 def _load_spoken_itn():
-    """加载唯一共享模块 backend/spoken_itn.py（零复制、零 sys.path 污染）。"""
+    """加载唯一共享模块 backend/spoken_itn.py（零复制、零 sys.path 污染）。
+
+    打包前提：独立分发 ``mcp/`` 时须同时提供 ``spoken_itn.py``（放在
+    ``PYTHONPATH`` 或同级 ``backend/spoken_itn.py``）；仓库内两个 Dockerfile
+    均已同时复制 ``backend/`` 与 ``mcp/``。
+    """
     try:
         import spoken_itn as _mod  # type: ignore
         return _mod
@@ -66,6 +71,11 @@ _CN_DIGIT_MAP = _spoken_itn.CN_DIGIT_MAP
 _CN_DIGIT_RUN = _spoken_itn.CN_DIGIT_RUN
 _normalize_spoken_specs = _spoken_itn.apply_spoken_itn
 cn_serial_digits_to_arabic = _spoken_itn.cn_serial_digits_to_arabic
+cn_digits_in_code_context = _spoken_itn.cn_digits_in_code_context
+dash_words_to_hyphen = _spoken_itn.dash_words_to_hyphen
+strip_query_prefix = _spoken_itn.strip_query_prefix
+fullwidth_to_halfwidth = _spoken_itn.fullwidth_to_halfwidth
+normalize_for_match = _spoken_itn.normalize_for_match
 
 
 def cn_digits_to_arabic(text: str) -> str:
@@ -81,107 +91,6 @@ def cn_digits_to_arabic(text: str) -> str:
     '三十五'
     """
     return _spoken_itn.apply_spoken_itn(text)
-
-
-# ── 编号上下文里的短中文数字串 ──
-#
-# ``cn_digits_to_arabic`` 的 >=3 门槛在编号被连字符切断时不够用：
-# "一零杠八" 口播出来是 "10-8"，但两段各只有 2 个和 1 个数字字。
-# 这里补一条「上下文触发」规则：短数字串只有紧挨编号上下文才转。
-#
-# 触发条件（任一）：
-#   - 串前一个字符是 '-' 或 ASCII 字母（"BCL零二"、"-八"）；
-#   - 串后一个字符是 '-' 或 ASCII 字母或 ASCII 数字（"一零-"）。
-#
-# 前一个字符是 ASCII **数字**不触发 —— "10-8四通" 的「四」前面是 "8"，
-# 它属于后面的物料名（四通），转成 "84通" 就查不到了。
-#
-# 收尾保护：被转的串若紧跟一个汉字（且该汉字不是数字字），串的最后一个字
-# 留着不转 —— "一零杠八四通" 里的「四」属于「四通」，只转到「八」为止。
-_CN_DIGIT_RUN_ANY = re.compile(r'[零〇一幺二三四五六七八九]+')
-_POSITION_WORDS = '十百千万亿'
-
-
-def _is_cjk(ch: str) -> bool:
-    return bool(ch) and '\u4e00' <= ch <= '\u9fff'
-
-
-def cn_digits_in_code_context(text: str) -> str:
-    """把紧挨编号上下文（连字符/ASCII 字母数字）的短中文数字串转成阿拉伯数字。
-
-    >>> cn_digits_in_code_context('一零-八四通')
-    '10-8四通'
-    >>> cn_digits_in_code_context('BCL零二')
-    'BCL02'
-    >>> cn_digits_in_code_context('10-8四通')
-    '10-8四通'
-    >>> cn_digits_in_code_context('三通')
-    '三通'
-    """
-    if not text:
-        return text
-
-    def _sub(m):
-        run = m.group()
-        prev = text[m.start() - 1] if m.start() > 0 else ''
-        nxt = text[m.end()] if m.end() < len(text) else ''
-        # 位词相邻的是计量表达（"A-三十五个"），不是编号
-        if (prev and prev in _POSITION_WORDS) or (nxt and nxt in _POSITION_WORDS):
-            return run
-        seeded = bool(re.match(r'[A-Za-z\-]', prev)) or bool(
-            re.match(r'[A-Za-z0-9\-]', nxt)
-        )
-        if not seeded:
-            return run
-        # 后面紧跟汉字词：最后一个数字字大概率属于那个词（"八四通" → "8四通"）
-        if _is_cjk(nxt):
-            head, tail = run[:-1], run[-1]
-            if not head:
-                return run
-            return head.translate(_CN_DIGIT_MAP) + tail
-        return run.translate(_CN_DIGIT_MAP)
-
-    return _CN_DIGIT_RUN_ANY.sub(_sub, text)
-
-
-# ── 口播符号词 → 连字符 ──
-#
-# 用户念编号里的 '-' 有好几种读法，ASR 如实转写成汉字。长词优先，
-# 否则 "斜杠" 会被 "杠" 抢先吃掉半个词。
-#
-# 只在**两侧都是编号字符**（ASCII 字母数字或中文数字字）时才替换：
-# "杠"、"减号" 在普通句子里都是常用词（"杠上开花"、"三减号通"、"减号键"），
-# 只看一侧会把这些词里的字也换成 '-'，毁掉正常的物料名。
-_DASH_WORDS = ('横杠', '斜杠', '破折号', '减号', '杠')
-_DASH_WORD_RE = re.compile('|'.join(sorted(_DASH_WORDS, key=len, reverse=True)))
-_CODE_CHAR_RE = re.compile(r'[A-Za-z0-9零〇一幺二两三四五六七八九]')
-
-
-def dash_words_to_hyphen(text: str) -> str:
-    """把口播的「横杠/斜杠/破折号/减号/杠」还原成 ``-``。
-
-    >>> dash_words_to_hyphen('一零杠八')
-    '一零-八'
-    >>> dash_words_to_hyphen('BCL杠02')
-    'BCL-02'
-    >>> dash_words_to_hyphen('杠上开花')
-    '杠上开花'
-    >>> dash_words_to_hyphen('三减号通')
-    '三减号通'
-    """
-    if not text:
-        return text
-
-    def _sub(m):
-        prev = text[m.start() - 1] if m.start() > 0 else ''
-        nxt = text[m.end()] if m.end() < len(text) else ''
-        if not (_CODE_CHAR_RE.match(prev or '') and _CODE_CHAR_RE.match(nxt or '')):
-            return m.group()
-        return '-'
-
-    # 只替换符号词本身，不做任何 '-' 的去重/合并 —— 字面值里本来就有的
-    # "--"（如 "A--B"）必须原样留着，它是编号的一部分。
-    return _DASH_WORD_RE.sub(_sub, text)
 
 
 # ── 同音/误听词表 ──
@@ -238,101 +147,18 @@ def apply_synonyms(text: str, table: dict = None) -> str:
     return re.sub(pattern, lambda m: tbl[m.group(0)], text)
 
 
-# ── 剥离提示性前缀 ──
-
-# LLM 常把用户话里的引导词当成名称的一部分传进来。按长词优先排列，
-# 避免 "物料编码" 被 "编码" 抢先匹配掉一半。
-#
-# 只剥开头：句中的 "查询型号100201的库存" 不动 —— 那种整句进来的情况
-# 说明 LLM 没有正确提参，剥掉一个词也救不回来，而误剥会伤到真实物料名。
-_QUERY_PREFIX_RE = re.compile(
-    r'^(?:'
-    r'物料编码|产品编码|备件编号|物料编号|产品编号|零件编号|备件号|物料号|零件号|'
-    r'型号|规格|编码|编号|货号|料号|'
-    r'part\s*no\.?|part\s*number|sku|item\s*no\.?'
-    r')'
-    r'[\s:：,，、是为的]*',
-    re.IGNORECASE,
-)
-
-
-def strip_query_prefix(text: str) -> str:
-    """剥离查询词开头的提示性前缀。
-
-    剥完为空则返回原文 —— 万一真有个物料就叫「型号」，剥成空串会让整个
-    查询失去意义，保留原文至少还能走模糊匹配。
-
-    >>> strip_query_prefix('型号100201')
-    '100201'
-    >>> strip_query_prefix('物料编码：ABC-123')
-    'ABC-123'
-    >>> strip_query_prefix('型号')
-    '型号'
-    >>> strip_query_prefix('上钳口')
-    '上钳口'
-    """
-    if not text:
-        return text
-    stripped = _QUERY_PREFIX_RE.sub('', text).strip()
-    return stripped or text
-
-
-# ── 全角 → 半角 ──
-
-# 白名单：只转编号里真正会出现的字符类。
-#
-# 不能无脑转整个 0xFF01-0xFF5E 全角区 —— 全角括号（U+FF08/09）和全角逗号
-# （U+FF0C）也在里面，而物料名里的 "电极帽（银色）" 括号是内容的一部分，
-# 转成半角后若 ERP 存的是全角，精确匹配直接断掉。
-#
-# 连接符 －．／＿ 收进来是因为编号里常见（"ＡＢＣ－１２３"），且它们在
-# 名称中作为内容出现的概率远低于括号逗号。
-_FULLWIDTH_MAP = {}
-for _lo, _hi in ((0xFF10, 0xFF19),   # ０-９
-                 (0xFF21, 0xFF3A),   # Ａ-Ｚ
-                 (0xFF41, 0xFF5A)):  # ａ-ｚ
-    _FULLWIDTH_MAP.update({c: c - 0xFEE0 for c in range(_lo, _hi + 1)})
-_FULLWIDTH_MAP.update({
-    0xFF0D: 0x2D,  # － → -
-    0xFF0E: 0x2E,  # ． → .
-    0xFF0F: 0x2F,  # ／ → /
-    0xFF3F: 0x5F,  # ＿ → _
-    0x3000: 0x20,  # 全角空格 → 半角空格
-})
-
-
-def fullwidth_to_halfwidth(text: str) -> str:
-    """全角 ASCII 字符转半角。
-
-    ASR 输出的编号里混全角字符很常见，而 WMS 存的是半角。
-
-    >>> fullwidth_to_halfwidth('ＡＢＣ－１２３')
-    'ABC-123'
-    """
-    if not text:
-        return text
-    return text.translate(_FULLWIDTH_MAP)
-
-
 # ── 组合入口 ──
 
 def normalize_query_literal(text, synonyms: dict = None):
-    """非破坏性查询词预处理（供精确 SQL 查询优先路径使用）。
+    """非破坏性字面透传（供 MCP 精确 SQL 查询优先路径使用）。
 
-    仅做安全字面规整：全角转半角、口播符号词转连字符、连续 >=3 位纯中文数字串
-    （如 "一零零二零一" → "100201"）、剥离引导前缀、配置同音词表。
-    **绝不**执行中文单字单位、短数字上下文（如 "M四" → "M4"）或英文型号前缀 ITN，
-    避免在精确 SQL 查询前误改真实物料名（如 "三安光电" / "M四" / "nut four"）
-    或绕过字面-vs-ITN 冲突检测。
+    仅去除首尾空白（若去空后为空则保留原值），**绝不**在精确 SQL 前改写
+    中文数字（如 ``B一二三`` → ``B123``）、全角字符、口播连字符、引导前缀
+    或同音词，保证字面精确匹配优先与字面-vs-ITN 冲突检测不被绕过。
     """
     if not isinstance(text, str) or not text:
         return text
-    out = fullwidth_to_halfwidth(text)
-    out = dash_words_to_hyphen(out)
-    out = cn_serial_digits_to_arabic(out)
-    out = strip_query_prefix(out)
-    out = apply_synonyms(out, synonyms)
-    return out.strip() or text
+    return text.strip() or text
 
 
 def normalize_query(text, synonyms: dict = None):

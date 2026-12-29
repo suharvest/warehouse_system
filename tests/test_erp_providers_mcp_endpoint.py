@@ -254,3 +254,18 @@ def test_active_for_mcp_does_not_leak_other_tenant_provider(
     assert data["provider"]["provider_name"] != pname_t2, (
         f"cross-tenant leak: tenant 1 saw tenant 2's provider {pname_t2}"
     )
+
+
+def test_active_for_mcp_rejects_global_admin_without_tenant(
+    admin_client, monkeypatch
+):
+    """M-R2-02: 全局管理员（tenant_id=None）在 external_erp 模式下不得任意命中他人租户 Provider。"""
+    monkeypatch.setenv("DEPLOY_MODE", "multi_tenant")
+    _as_global_admin()
+
+    t1, _, _, _ = _make_tenant_with_user(admin_client, role='admin')
+    _seed_provider(t1, is_active=1)
+    _set_system_mode('external_erp')
+
+    resp = admin_client.get("/api/erp/providers/active-for-mcp")
+    assert resp.status_code == 400, resp.text

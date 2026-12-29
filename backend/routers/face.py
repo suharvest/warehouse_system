@@ -733,6 +733,16 @@ async def face_verify_mcp(
         current_user.tenant_id,
         device_id=payload.device_id,
     )
+    # 无设备绑定时的会话级免验必须绑定到可信连接/会话身份（每条 MCP 连接拥有唯一 api_key_id），
+    # 防止同创建人同仓库的不同独立连接交叉复用人脸通过态；无稳定身份则禁用无设备缓存。
+    if current_user.api_key_id is not None:
+        session_scope_id = f"apikey:{current_user.api_key_id}"
+    elif request.cookies.get("session_token"):
+        import hashlib as _hashlib
+        tok_fp = _hashlib.sha256(request.cookies["session_token"].encode("utf-8")).hexdigest()[:16]
+        session_scope_id = f"sess:{tok_fp}"
+    else:
+        session_scope_id = ""
     with get_db() as conn:
         decision = await _verify(
             conn,
@@ -747,6 +757,7 @@ async def face_verify_mcp(
             speaker_name=payload.speaker_name,
             pull_device=pull_device,
             request_id=payload.request_id,
+            session_scope_id=session_scope_id,
         )
     return {
         "status": decision.status,

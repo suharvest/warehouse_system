@@ -751,3 +751,155 @@ class TestReviewFindings:
         a, b = P("secret-a")._cache_key(), P("secret-b")._cache_key()
         assert a != b
         assert not any("secret" in str(x) for x in a), "凭据明文进了缓存 key"
+
+    def test_norm_for_match_aligns_english_and_cn_spaces(self):
+        """m-R2-02 & M-R2-09: 去空格前先跑中/英文规格 ITN，与 FuzzyMatcher._normalize 完全对齐。"""
+        assert norm_for_match("M Four") == "m4"
+        assert norm_for_match("CM Four") == "cm4"
+        assert norm_for_match("四百瓦 风扇") == "400w风扇"
+        assert norm_for_match("400W 风扇") == "400w风扇"
+
+    def test_dedupe_does_not_collapse_literal_m4_and_m_cn_four(self):
+        """B-R2-02: M4 与 M四 共存时不得被去重塌缩，fuzzy=True 须澄清，fuzzy=False 须严格字面匹配。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "partName", "code": "partNo", "spec": "partType"})
+
+            def __init__(self, items):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TM4"}
+                self._items = items
+
+            def _fetch_items(self):
+                return list(self._items), None
+
+        both = P([
+            {"partName": "螺母A", "partNo": "M4", "partType": "标准"},
+            {"partName": "螺母B", "partNo": "M四", "partType": "非标"},
+        ])
+        # fuzzy=True: 两者并存满分并列 -> ambiguous_name，绝不静默选 M4
+        item, err = both._locate("M四", fuzzy=True)
+        assert item is None and err["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err["candidates"]} == {"M4", "M四"}
+
+        # fuzzy=False: 严格字面命中 M四（而非 M4）
+        item_exact, err_exact = both._locate("M四", fuzzy=False)
+        assert err_exact is None and item_exact["partNo"] == "M四"
+
+        # 仅有 M4 时，fuzzy=False 查 M四 必须返回 not_found（绝不套用 ITN 错选）
+        self._fresh()
+        only_m4 = P([{"partName": "螺母A", "partNo": "M4", "partType": "标准"}])
+        item_nf, err_nf = only_m4._locate("M四", fuzzy=False)
+        assert item_nf is None and err_nf["error"] == "not_found"
+
+    def test_non_destructive_prefix_matching_without_losing_literal(self):
+        """B-R2-01: 外部 ERP 侧支持引导前缀非破坏性匹配，同时保留字面冲突检测。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "partName", "code": "partNo", "spec": "partType"})
+
+            def __init__(self, items):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TPFX"}
+                self._items = items
+
+            def _fetch_items(self):
+                return list(self._items), None
+
+        # 只有 100201 时，"型号幺零零二零一" 仍可非破坏性命中
+        p_single = P([{"partName": "上钳口", "partNo": "100201", "partType": "X"}])
+        item, err = p_single._locate("型号幺零零二零一", fuzzy=True)
+        assert err is None and item["partNo"] == "100201"
+
+        # B一二三 与 B123 共存时，fuzzy=True 查 B一二三 必须澄清
+        self._fresh()
+        p_conflict = P([
+            {"partName": "B一二三", "partNo": "B一二三", "partType": "X"},
+            {"partName": "B123", "partNo": "B123", "partType": "Y"},
+        ])
+        item_c, err_c = p_conflict._locate("B一二三", fuzzy=True)
+        assert item_c is None and err_c["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err_c["candidates"]} == {"B一二三", "B123"}
+
+    def test_custom_score_subclass_cannot_bypass_strict_literal_fuzzy_false(self):
+        """B-R3-05: 覆写 _score() 的子类在 fuzzy=False 下也必须遵守严格字面匹配；
+        _locate_fallback 返回的非字面项在 fuzzy=False 下同样拦截。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class CustomScoreP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+
+            def __init__(self, items, err=None, tenant="TCS"):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+                self._items = items
+                self._err = err
+                self.fallback_calls = 0
+
+            def _fetch_items(self):
+                return (None, self._err) if self._err else (list(self._items), None)
+
+            def _score(self, query, item):
+                return super()._score(query, item)
+
+            def _locate_fallback(self, query, err):
+                self.fallback_calls += 1
+                return {"name": "螺母", "code": "M4", "spec": ""}, None
+
+        p = CustomScoreP([{"name": "螺母", "code": "M4", "spec": ""}])
+        item, err = p._locate("M四", fuzzy=False)
+        assert item is None and err["error"] == "not_found"
+
+        # m-R4-02: 清理缓存并使用独立 scope，确保真正调用 _locate_fallback 且被严格字面校验拦截
+        self._fresh()
+        p_fb = CustomScoreP([], err={"error": "boom"}, tenant="TCS-FB")
+        item_fb, err_fb = p_fb._locate("M四", fuzzy=False)
+        assert p_fb.fallback_calls == 1
+        assert item_fb is None and err_fb["error"] == "not_found"
+
+        # M-R4-01: 覆写 _score() 的子类同样不得以归一化 1.0 分跳过缓存刷新，
+        # 且刷新返回空目录时必须清除旧缓存命中。
+        self._fresh()
+        live = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p_custom = CustomScoreP(live, tenant="TCS-REFRESH")
+        p_custom.CACHE_TTL = 3600
+        assert p_custom._locate("M4", fuzzy=True)[0]["code"] == "M4"
+        live.append({"name": "螺母B", "code": "M四", "spec": ""})
+        p_custom._items = live
+        item_c, err_c = p_custom._locate("M四", fuzzy=True)
+        assert item_c is None and err_c["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err_c["candidates"]} == {"M4", "M四"}
+
+        # 刷新返回空目录时不得残留旧排序
+        p_custom._items = []
+        from providers.matching import _item_cache
+        entry = _item_cache.get(p_custom._cache_key())
+        entry.last_refresh_attempt -= 60.0
+        item_empty, err_empty = p_custom._locate("M四", fuzzy=True)
+        assert item_empty is None and err_empty["error"] == "not_found"
+
+    def test_cached_normalized_hit_refreshes_to_discover_new_literal_conflict(self):
+        """M-R3-05: 缓存里已有 M4，ERP 新增 M四 后，fuzzy=True 查 M四 必须刷新缓存并返回歧义。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+        live_items = [{"partName": "螺母A", "partNo": "M4", "partType": "标准"}]
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "partName", "code": "partNo", "spec": "partType"})
+            CACHE_TTL = 3600
+
+            def __init__(self):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TCACHEM4"}
+
+            def _fetch_items(self):
+                return list(live_items), None
+
+        p = P()
+        assert p._locate("M4", fuzzy=True)[0]["partNo"] == "M4"
+        live_items.append({"partName": "螺母B", "partNo": "M四", "partType": "非标"})
+
+        item, err = p._locate("M四", fuzzy=True)
+        assert item is None and err["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err["candidates"]} == {"M4", "M四"}

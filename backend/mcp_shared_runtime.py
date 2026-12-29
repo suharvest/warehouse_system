@@ -45,6 +45,166 @@ MAX_BACKOFF = 60.0
 TOOL_CALL_TIMEOUT = 60.0
 WS_PING_INTERVAL = 10
 WS_PING_TIMEOUT = 10
+# Cloud WS gateway caps inbound frames around 13 KB (WS close 1009).
+# Enforce a hard wire-level budget so oversized string JSON-RPC IDs or large
+# responses can never kill the WebSocket connection.
+MAX_WS_FRAME_BYTES = 12_288
+MAX_JSONRPC_ID_BYTES = 256
+
+
+def _dump_compact(obj: dict) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+
+
+def _bounded_error_frame(request_id, code: int, message: str, max_bytes: int = MAX_WS_FRAME_BYTES) -> str:
+    """Emit a JSON-RPC error frame guaranteed <= max_bytes.
+
+    Preserves ``request_id`` whenever it fits within ``MAX_JSONRPC_ID_BYTES``;
+    falls back to ``id: null`` (RFC/JSON-RPC invalid-request correlation) when
+    the caller sent a pathologically huge request ID.
+    """
+    safe_id = request_id
+    if len(json.dumps(request_id, ensure_ascii=False).encode('utf-8')) > MAX_JSONRPC_ID_BYTES:
+        safe_id = None
+    msg = str(message or '请求或响应超出大小上限')[:200]
+    frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': code, 'message': msg}})
+    if len(frame.encode('utf-8')) <= max_bytes:
+        return frame
+    return _dump_compact({'jsonrpc': '2.0', 'id': None, 'error': {'code': code, 'message': 'Frame size limit exceeded'}})
+
+
+def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYTES) -> str:
+    """Enforce a hard wire-boundary byte budget (<= max_bytes) on every outgoing frame."""
+    if len(raw_message.encode('utf-8')) <= max_bytes:
+        return raw_message
+    try:
+        parsed = json.loads(raw_message)
+    except Exception:
+        return _bounded_error_frame(None, -32002, '响应帧超出传输大小上限', max_bytes)
+    if not isinstance(parsed, dict):
+        return _bounded_error_frame(None, -32002, '响应帧超出传输大小上限', max_bytes)
+
+    req_id = parsed.get('id')
+    res = parsed.get('result')
+    if not isinstance(res, dict):
+        # Error response or non-result payload exceeding max_bytes
+        err = parsed.get('error') if isinstance(parsed.get('error'), dict) else {}
+        return _bounded_error_frame(
+            req_id,
+            int(err.get('code', -32002)) if isinstance(err.get('code'), int) else -32002,
+            str(err.get('message') or '响应帧超出传输大小上限'),
+            max_bytes,
+        )
+
+    # Case 1: tools/call get_domain_vocabulary (structuredContent + content[0].text)
+    sc = res.get('structuredContent')
+    if isinstance(sc, dict) and isinstance(sc.get('data'), dict) and isinstance(sc['data'].get('terms'), list):
+        terms = list(sc['data']['terms'])
+        total = int(sc['data'].get('total') or len(terms))
+        while True:
+            sc['data']['terms'] = terms
+            sc['data']['count'] = len(terms)
+            sc['data']['truncated'] = len(terms) < total
+            sc['say'] = f"已获取领域词表，共{total}条，返回{len(terms)}条。"
+            content = res.get('content')
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                content[0]['text'] = _dump_compact(sc)
+            candidate = _dump_compact(parsed)
+            if len(candidate.encode('utf-8')) <= max_bytes:
+                return candidate
+            if not terms:
+                res.pop('structuredContent', None)
+                candidate = _dump_compact(parsed)
+                if len(candidate.encode('utf-8')) <= max_bytes:
+                    return candidate
+                return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
+            over = len(candidate.encode('utf-8')) - max_bytes
+            drop = max(1, min(len(terms), over // 40))
+            del terms[-drop:]
+
+    # Case 2: resources/read warehouse://vocabulary
+    contents = res.get('contents')
+    if isinstance(contents, list) and contents and isinstance(contents[0], dict) and isinstance(contents[0].get('text'), str):
+        try:
+            body = json.loads(contents[0]['text'])
+        except Exception:
+            body = None
+        if isinstance(body, dict) and isinstance(body.get('terms'), list):
+            terms = list(body['terms'])
+            total = int(body.get('total') or len(terms))
+            while True:
+                body['terms'] = terms
+                body['count'] = len(terms)
+                body['truncated'] = len(terms) < total
+                contents[0]['text'] = _dump_compact(body)
+                candidate = _dump_compact(parsed)
+                if len(candidate.encode('utf-8')) <= max_bytes:
+                    return candidate
+                if not terms:
+                    return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
+                over = len(candidate.encode('utf-8')) - max_bytes
+                drop = max(1, min(len(terms), over // 40))
+                del terms[-drop:]
+
+    # Case 3: Committed write acknowledgement (M-R4-04) — NEVER replace executed=True
+    # with a generic transport error (which could trigger duplicate stock deductions).
+    payload_obj = sc if isinstance(sc, dict) else None
+    if payload_obj is None:
+        content = res.get('content')
+        if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get('text'), str):
+            try:
+                decoded = json.loads(content[0]['text'])
+                if isinstance(decoded, dict):
+                    payload_obj = decoded
+            except Exception:
+                payload_obj = None
+    if isinstance(payload_obj, dict) and payload_obj.get('executed') is True:
+        raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
+        compact_data = {
+            k: raw_data[k]
+            for k in ('name', 'out_qty', 'in_qty', 'moved_qty', 'after', 'unit', 'batch_no', 'to_location', 'low_stock')
+            if k in raw_data
+        }
+        raw_say = str(payload_obj.get('say') or '操作已执行完成。')
+        compact_say = raw_say if len(raw_say) <= 180 else (raw_say[:170] + '…（详情已精简）')
+        minimal_ack = {
+            'ok': bool(payload_obj.get('ok', True)),
+            'executed': True,
+            'say': compact_say,
+            'say_kind': str(payload_obj.get('say_kind') or 'tell'),
+            'data': compact_data,
+            'awaiting_confirm': None,
+        }
+        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        ack_frame = _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id,
+            'result': {
+                'content': [{'type': 'text', 'text': _dump_compact(minimal_ack)}],
+                'structuredContent': minimal_ack,
+                'isError': False,
+            },
+        })
+        if len(ack_frame.encode('utf-8')) <= max_bytes:
+            return ack_frame
+        ack_frame_no_sc = _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id,
+            'result': {
+                'content': [{'type': 'text', 'text': _dump_compact(minimal_ack)}],
+                'isError': False,
+            },
+        })
+        if len(ack_frame_no_sc.encode('utf-8')) <= max_bytes:
+            return ack_frame_no_sc
+
+    # Case 4: Any other oversized result frame (e.g. non-vocab read failure or huge id)
+    if 'structuredContent' in res:
+        res.pop('structuredContent', None)
+        candidate = _dump_compact(parsed)
+        if len(candidate.encode('utf-8')) <= max_bytes:
+            return candidate
+    return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
 
 RuntimeEventCallback = Callable[[str, str], None]
 
@@ -231,6 +391,15 @@ class SharedMCPRuntime:
                         protocol_trace['last_cloud'] = summary
                         self._emit(log_target, event_callback, 'protocol', f"RPC cloud->server {summary}")
                         if kind == 'request':
+                            id_bytes = len(json.dumps(request_id, ensure_ascii=False).encode('utf-8'))
+                            if id_bytes > MAX_JSONRPC_ID_BYTES:
+                                err_frame = _bounded_error_frame(
+                                    request_id,
+                                    -32600,
+                                    f'Invalid Request: JSON-RPC id exceeds {MAX_JSONRPC_ID_BYTES} bytes',
+                                )
+                                await websocket.send(err_frame)
+                                continue
                             pending_requests[request_id] = time.monotonic()
                         message = types.JSONRPCMessage.model_validate_json(raw_message)
                         await incoming_send.send(SessionMessage(message))
@@ -242,6 +411,7 @@ class SharedMCPRuntime:
                             by_alias=True,
                             exclude_none=True,
                         )
+                        raw_message = _enforce_ws_frame_budget(raw_message)
                         parsed = json.loads(raw_message)
                         kind, request_id = _classify_json_rpc(parsed)
                         summary = _json_rpc_summary(
@@ -272,17 +442,14 @@ class SharedMCPRuntime:
                     age = time.monotonic() - pending_requests[request_id]
                     if age < TOOL_CALL_TIMEOUT:
                         continue
-                    error_response = json.dumps({
-                        'jsonrpc': '2.0',
-                        'id': request_id,
-                        'error': {
-                            'code': -32001,
-                            'message': (
-                                f"工具调用超时（>{int(TOOL_CALL_TIMEOUT)}s），"
-                                "后端服务可能暂时繁忙。请稍后重试。"
-                            ),
-                        },
-                    }, ensure_ascii=False)
+                    error_response = _bounded_error_frame(
+                        request_id,
+                        -32001,
+                        (
+                            f"工具调用超时（>{int(TOOL_CALL_TIMEOUT)}s），"
+                            "后端服务可能暂时繁忙。请稍后重试。"
+                        ),
+                    )
                     await websocket.send(error_response)
                     raise MCPToolTimeout(
                         f"No response for request id={request_id} after {age:.0f}s"

@@ -33,14 +33,18 @@ try:
         CN_DIGIT_MAP as _CN_DIGIT_MAP,
         CN_DIGIT_RUN as _CN_DIGIT_RUN,
         apply_spoken_itn as _cn_digits_to_arabic,
-        normalize_en_spoken_specs as _normalize_en_spoken_specs,
+        fullwidth_to_halfwidth as _fullwidth_to_halfwidth,
+        normalize_for_match as _normalize_for_match,
+        strip_query_prefix as _strip_query_prefix,
     )
 except ImportError:
     from backend.spoken_itn import (
         CN_DIGIT_MAP as _CN_DIGIT_MAP,
         CN_DIGIT_RUN as _CN_DIGIT_RUN,
         apply_spoken_itn as _cn_digits_to_arabic,
-        normalize_en_spoken_specs as _normalize_en_spoken_specs,
+        fullwidth_to_halfwidth as _fullwidth_to_halfwidth,
+        normalize_for_match as _normalize_for_match,
+        strip_query_prefix as _strip_query_prefix,
     )
 
 
@@ -60,6 +64,10 @@ class FuzzyMatcher:
         # 反向索引：(entity_type, entity_id) -> list[entry] 引用
         # 便于按 id 精准移除单行而不重建整个分区
         self._by_entity: dict[tuple[str, int], list[dict]] = {}
+        # M-R4-05: 物料规范化键 O(1) 倒排索引（norm_key -> set[material_id]），
+        # 与分区重建/单行失效同步维护，消除精确写路径的全仓 SQL 扫描与事件循环阻塞。
+        self._material_norm_index: dict[str, set[int]] = {}
+        self._material_norm_keys_by_id: dict[int, set[str]] = {}
 
         # 拼音缓存：raw_text -> pinyin_str（LRU）
         self._pinyin_cache: OrderedDict[str, str] = OrderedDict()
@@ -71,14 +79,13 @@ class FuzzyMatcher:
 
     @staticmethod
     def _normalize(text: str) -> str:
-        """去除空格、横杠、斜杠、括号、逗号等干扰字符，统一比较基准
+        """与 ERP LocalMatchMixin 共用 ``spoken_itn.normalize_for_match``。
 
-        先去干扰字符再做中文数字还原，这样被标点打断的编号（"一零零-二零一"）
-        也能合并成一段连续数字串再整体转换。
+        在去空格/标点之前先做中/英文规格 ITN、全角与口播连字符归整，
+        避免 "四百瓦 风扇" / "M Four" 在去空格后丢边界；去标点后再做
+        连续中文数字还原，保留 "一零零-二零一" → "100201"。
         """
-        t = _normalize_en_spoken_specs(text)
-        t = re.sub(r'[\s\-－/／\(\)（）\[\]【】,，、]+', '', t)
-        return re.sub(r'\s+', '', _cn_digits_to_arabic(t)).lower()
+        return _normalize_for_match(text)
 
     @staticmethod
     def _tokenize(text: str) -> str:
@@ -157,23 +164,33 @@ class FuzzyMatcher:
                     materials.c.id, materials.c.name, materials.c.sku,
                     materials.c.category, materials.c.tenant_id, materials.c.warehouse_id,
                 ).where(materials.c.is_disabled == 0)
+                norm_index: dict[str, set[int]] = {}
+                norm_keys_by_id: dict[int, set[str]] = {}
                 for row in conn.execute(stmt).fetchall():
                     mid, name, sku, category = row.id, row.name, row.sku, row.category
                     tid, whid = row.tenant_id, row.warehouse_id
+                    norm_name = self._normalize(name)
+                    if norm_name:
+                        norm_index.setdefault(norm_name, set()).add(mid)
+                        norm_keys_by_id.setdefault(mid, set()).add(norm_name)
+                    norm_sku = self._normalize(sku) if sku else ""
+                    if norm_sku:
+                        norm_index.setdefault(norm_sku, set()).add(mid)
+                        norm_keys_by_id.setdefault(mid, set()).add(norm_sku)
                     extra = {"sku": sku, "category": category, "canonical_name": name,
                              "variants": variants_by_mid.get(mid, [])}
                     self._add_entry("material", mid, {
                         "name": name, "entity_type": "material", "entity_id": mid,
                         "tenant_id": tid, "warehouse_id": whid, "extra": extra,
                         "tokens": self._tokenize(name),
-                        "pinyin": self._get_pinyin(self._normalize(name)),
+                        "pinyin": self._get_pinyin(norm_name),
                     }, bucket)
                     if sku and sku != name:
                         self._add_entry("material", mid, {
                             "name": sku, "entity_type": "material", "entity_id": mid,
                             "tenant_id": tid, "warehouse_id": whid, "extra": extra,
                             "tokens": self._tokenize(sku),
-                            "pinyin": self._get_pinyin(self._normalize(sku)),
+                            "pinyin": self._get_pinyin(norm_sku),
                         }, bucket)
                         combined = f"{sku} {name}"
                         self._add_entry("material", mid, {
@@ -191,6 +208,8 @@ class FuzzyMatcher:
                             "tokens": self._tokenize(combined_rev),
                             "pinyin": self._get_pinyin(self._normalize(combined_rev)),
                         }, bucket)
+                self._material_norm_index = norm_index
+                self._material_norm_keys_by_id = norm_keys_by_id
 
                 # 索引 "name + variant" 组合（复用上面查好的 variant_rows）
                 for row in variant_rows:
@@ -298,7 +317,7 @@ class FuzzyMatcher:
                 return
 
             if entity_id is not None:
-                # 精准单行移除：从分区和反向索引里同时清理
+                # 精准单行移除：从分区、反向索引与规范化键倒排表中同时清理
                 key = (entity_type, entity_id)
                 entries = self._by_entity.pop(key, None)
                 if entries:
@@ -308,6 +327,15 @@ class FuzzyMatcher:
                         self._partitions[entity_type] = [
                             e for e in bucket if id(e) not in ent_set
                         ]
+                if entity_type == "material":
+                    nkeys = self._material_norm_keys_by_id.pop(entity_id, None)
+                    if nkeys:
+                        for nk in nkeys:
+                            bucket_ids = self._material_norm_index.get(nk)
+                            if bucket_ids is not None:
+                                bucket_ids.discard(entity_id)
+                                if not bucket_ids:
+                                    self._material_norm_index.pop(nk, None)
                 # 不标 dirty：单行已剔除，无需重建
                 return
 
@@ -401,6 +429,40 @@ class FuzzyMatcher:
             return 90.0 + (best_token_score - 80.0) * 0.4
         return None
 
+    # ---- O(1) normalized conflict lookup -------------------------------
+
+    def find_material_ids_by_norm_keys(
+        self,
+        norm_keys: set[str],
+        *,
+        tenant_id: int | None = None,
+        warehouse_id: int | None = None,
+        warehouse_ids: set[int] | None = None,
+    ) -> set[int]:
+        """O(1) 查找当前作用域内与指定规范化键集合碰撞的启用物料 ID。"""
+        if not norm_keys:
+            return set()
+        self._ensure_index()
+        matched: set[int] = set()
+        with self._lock:
+            for nk in norm_keys:
+                mids = self._material_norm_index.get(nk)
+                if not mids:
+                    continue
+                for mid in mids:
+                    entries = self._by_entity.get(("material", mid))
+                    if not entries:
+                        continue
+                    e0 = entries[0]
+                    if tenant_id is not None and e0.get("tenant_id") is not None and e0.get("tenant_id") != tenant_id:
+                        continue
+                    if warehouse_id is not None and e0.get("warehouse_id") is not None and e0.get("warehouse_id") != warehouse_id:
+                        continue
+                    if warehouse_ids is not None and e0.get("warehouse_id") not in warehouse_ids:
+                        continue
+                    matched.add(mid)
+        return matched
+
     # ---- public search -------------------------------------------------
 
     def search(self, query: str, entity_type: str = "all",
@@ -421,6 +483,18 @@ class FuzzyMatcher:
         query_pinyin = self._get_pinyin(norm_query)
         # 用原始 query（保留中英文边界信息）做 tokenize，给 token_set_ratio 用
         query_tokens = self._tokenize(query)
+        # 非破坏性前缀候选：仅在查询侧支持剥离引导词（如 "型号幺零零二零一" → "100201"），
+        # 绝不改写索引侧真实物料名。
+        stripped_raw = _strip_query_prefix(_fullwidth_to_halfwidth(query))
+        alt_query = None
+        if stripped_raw and stripped_raw != query:
+            alt_norm = self._normalize(stripped_raw)
+            if alt_norm and alt_norm != norm_query:
+                alt_query = (
+                    alt_norm,
+                    self._get_pinyin(alt_norm),
+                    self._tokenize(stripped_raw),
+                )
         results = []
 
         # 在锁内拍快照，避免并发写入时迭代损坏
@@ -457,6 +531,14 @@ class FuzzyMatcher:
             sku_name_score = self._sku_name_score(norm_query, entry)
             if sku_name_score is not None:
                 score = max(score, sku_name_score)
+            if alt_query is not None:
+                alt_norm, alt_py, alt_tok = alt_query
+                alt_score = self._calc_score(alt_norm, alt_py, norm_name, name_pinyin,
+                                             query_tokens=alt_tok, name_tokens=name_tokens)
+                alt_sku_score = self._sku_name_score(alt_norm, entry)
+                if alt_sku_score is not None:
+                    alt_score = max(alt_score, alt_sku_score)
+                score = max(score, alt_score)
 
             if score >= threshold:
                 results.append({
@@ -469,13 +551,25 @@ class FuzzyMatcher:
 
         results.sort(key=lambda x: x["score"], reverse=True)
 
-        seen = set()
+        seen_base: dict[tuple[str, int], bool] = {}
+        seen_variants: set[tuple[str, int, str]] = set()
         deduped = []
         for r in results:
-            key = (r["entity_type"], r["entity_id"])
-            if key not in seen:
-                seen.add(key)
+            base_key = (r["entity_type"], r["entity_id"])
+            variant = (r.get("extra") or {}).get("variant")
+            if base_key not in seen_base:
+                # 若同一物料最高分来自 name+variant 组合项，则保留该物料下所有
+                # 竞争变体（如 M4 vs M四），避免按 entity_id 提前塌缩导致顺序依赖选错变体；
+                # 若最高分来自基础物料名/SKU（无 variant），保持每物料一条的既有语义。
+                seen_base[base_key] = bool(variant)
+                if variant:
+                    seen_variants.add((r["entity_type"], r["entity_id"], variant))
                 deduped.append(r)
+            elif seen_base[base_key] and variant:
+                vkey = (r["entity_type"], r["entity_id"], variant)
+                if vkey not in seen_variants:
+                    seen_variants.add(vkey)
+                    deduped.append(r)
 
         if deduped:
             top_score = deduped[0]["score"]

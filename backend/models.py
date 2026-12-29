@@ -167,6 +167,7 @@ class ProductStats(BaseModel):
     """
     name: str
     sku: str
+    material_id: Optional[int] = None
     current_stock: int
     unit: str
     safe_stock: Optional[int] = None
@@ -429,6 +430,7 @@ class UserInfo(BaseModel):
     display_name: Optional[str]
     role: str  # 'admin' | 'operate' | 'view'
     tenant_id: Optional[int] = None
+    warehouse_id: Optional[int] = None
 
 
 class SetupRequest(BaseModel):

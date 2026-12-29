@@ -18,13 +18,21 @@
 
 import re
 
+_MAX_ITN_INPUT_LEN = 256
+
 __all__ = [
     "CN_DIGIT_MAP",
     "CN_DIGIT_RUN",
     "cn_serial_digits_to_arabic",
+    "cn_digits_in_code_context",
+    "dash_words_to_hyphen",
+    "strip_query_prefix",
+    "fullwidth_to_halfwidth",
     "normalize_cn_spoken_specs",
     "normalize_en_spoken_specs",
     "apply_spoken_itn",
+    "normalize_spoken_query",
+    "normalize_for_match",
 ]
 
 # ── 中文逐字数字（非破坏性，仅 >=3 个纯数字单字且不邻位词）──
@@ -38,9 +46,13 @@ CN_DIGIT_RUN = re.compile(
 )
 
 
+def _is_cjk(ch: str) -> bool:
+    return bool(ch) and "\u4e00" <= ch <= "\u9fff"
+
+
 def cn_serial_digits_to_arabic(text: str) -> str:
     """只把连续 >=3 个的纯中文数字单字串转为阿拉伯数字（不触碰单位/英文前缀）。"""
-    if not text:
+    if not text or len(text) > _MAX_ITN_INPUT_LEN:
         return text
     return CN_DIGIT_RUN.sub(lambda m: m.group().translate(CN_DIGIT_MAP), text)
 
@@ -120,14 +132,24 @@ def _cn_num_to_str(s: str):
 
 
 _CN_NUM_CHAR = r"[零〇一幺二两三四五六七八九十百千]"
+_CN_DIM_LEFT = (
+    r"零点[零〇一幺二三四五六七八九]{1,4}"
+    r"|[零〇一幺二两三四五六七八九十百千]{1,10}点[零〇一幺二三四五六七八九]{1,4}"
+    r"|[零〇一幺二两三四五六七八九十百千]{1,10}"
+)
+_CN_DIM_RIGHT = (
+    r"零点?[零〇一幺二三四五六七八九十]{1,4}"
+    r"|[零〇一幺二两三四五六七八九十百千]{1,10}点[零〇一幺二三四五六七八九]{1,4}"
+    r"|[零〇一幺二两三四五六七八九十百千]{1,10}"
+)
+# 左右边界保护（禁止匹配大数中间片段，如 "一百二十乘三十" → "120x30"、"一万乘二" 原样保留）。
 _CN_X_CN_RE = re.compile(
-    r"([零〇一幺二两三四五六七八九十]{1,3})\s*[xX乘×]\s*"
-    r"(零点?[零〇一幺二三四五六七八九十]{1,4}"
-    r"|[零〇一幺二两三四五六七八九十]{1,3}点[零〇一幺二三四五六七八九十]{1,4}"
-    r"|[零〇一幺二两三四五六七八九十]{1,3})"
+    rf"(?<![零〇一幺二两三四五六七八九十百千万亿点.])({_CN_DIM_LEFT})"
+    rf"\s*[xX乘×]\s*"
+    rf"({_CN_DIM_RIGHT})(?![零〇一幺二两三四五六七八九十百千万亿点])"
 )
 _ALPHA_CN_DIGITS_RE = re.compile(
-    r"([A-Za-z]+)([零〇一幺二三四五六七八九]{1,4})(?![十百千万亿])"
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,4})([零〇一幺二三四五六七八九]{1,4})(?![十百千万亿])"
 )
 _MULTI_UNITS = ("千瓦", "瓦特", "伏特", "安培", "毫安", "毫伏", "毫米", "厘米", "千米")
 _SINGLE_UNITS = ("瓦", "伏", "安", "路", "米")
@@ -145,9 +167,10 @@ _CN_UNIT_MAP = {
     "毫米": "mm",
     "米": "m",
 }
-# 非贪婪 {1,6}? 确保 "十千瓦" 拆成 ("十", "千瓦") 而非 ("十千", "瓦")。
+# 非贪婪 {1,10}? 确保 "十千瓦" 拆成 ("十", "千瓦") 而非 ("十千", "瓦")，
+# 同时完整覆盖 "一千二百三十四瓦" 等长中文数字串。
 _CN_UNIT_RE = re.compile(
-    r"(?<![点.])([零〇一幺二两三四五六七八九十百千]{1,6}?(?:点[零〇一幺二三四五六七八九]{1,3})?)"
+    r"(?<![点.])([零〇一幺二两三四五六七八九十百千]{1,10}?(?:点[零〇一幺二三四五六七八九]{1,3})?)"
     r"\s*(" + _CN_UNIT_ALT + r")"
 )
 # 单字单位尾部边界：允许末尾、空白、标点、ASCII 字符；不允许紧跟普通汉字。
@@ -156,74 +179,112 @@ _SINGLE_UNIT_BOUNDARY_RE = re.compile(
 )
 # 紧邻规格链前瞻：如 "二十四伏五安" 中 "伏" 后紧跟另一段可合法落边界的规格。
 _CHAINED_SPEC_RE = re.compile(
-    rf"^(?:[零〇一幺二两三四五六七八九十百千]{{1,6}}(?:点[零〇一幺二三四五六七八九]{{1,3}})?)"
+    rf"^(?:[零〇一幺二两三四五六七八九十百千]{{1,10}}(?:点[零〇一幺二三四五六七八九]{{1,3}})?)"
     rf"\s*(?:{_CN_UNIT_ALT})"
 )
 
 
-def _has_valid_cn_unit_boundary(text: str, unit: str, pos: int) -> bool:
-    if unit in _MULTI_UNITS:
-        return True
-    tail = text[pos:]
-    if _SINGLE_UNIT_BOUNDARY_RE.match(tail):
-        return True
-    # 仅允许紧跟另一段本身也满足边界条件的规格（如 "二十四伏五安" → "24V 5A"），
-    # 拒绝 "一米白色胶带"、"三安光电"、"五瓦楞纸箱"、"一安装支架"、"三伏贴"。
-    cm = _CHAINED_SPEC_RE.match(tail)
-    if cm:
-        next_unit = None
+def _has_valid_cn_unit_boundary(
+    text: str, unit: str, pos: int, memo: dict[int, bool] | None = None
+) -> bool:
+    """迭代校验中文单字单位尾部边界（无递归、支持链式记忆化防 O(n^2)）。"""
+    cur_unit = unit
+    cur_pos = pos
+    visited: list[int] = []
+    result = False
+    while True:
+        if cur_unit in _MULTI_UNITS:
+            result = True
+            break
+        if memo is not None and cur_pos in memo:
+            result = memo[cur_pos]
+            break
+        tail = text[cur_pos:]
+        if _SINGLE_UNIT_BOUNDARY_RE.match(tail):
+            result = True
+            break
+        # 仅允许紧跟另一段本身也满足边界条件的规格（如 "二十四伏五安" → "24V 5A"），
+        # 拒绝 "一米白色胶带"、"三安光电"、"五瓦楞纸箱"、"一安装支架"、"三伏贴"。
+        cm = _CHAINED_SPEC_RE.match(tail)
+        if not cm:
+            result = False
+            break
         matched_str = cm.group(0)
+        next_unit = None
         for u in _MULTI_UNITS + _SINGLE_UNITS:
             if matched_str.endswith(u):
                 next_unit = u
                 break
-        if next_unit is not None:
-            num_part = matched_str[: -len(next_unit)].strip()
-            if _cn_num_to_str(num_part) is not None:
-                return _has_valid_cn_unit_boundary(text, next_unit, pos + cm.end())
-    return False
+        if next_unit is None:
+            result = False
+            break
+        num_part = matched_str[: -len(next_unit)].strip()
+        if _cn_num_to_str(num_part) is None:
+            result = False
+            break
+        visited.append(cur_pos)
+        cur_unit = next_unit
+        cur_pos += cm.end()
+    if memo is not None:
+        for p in visited:
+            memo[p] = result
+        if unit not in _MULTI_UNITS:
+            memo[pos] = result
+    return result
 
 
 def normalize_cn_spoken_specs(text: str) -> str:
     """规范化中文口语规格（NxM 乘积、字母+数字、数值+物理单位），严格防误伤汉语词素。"""
-    if not text:
+    if not text or len(text) > _MAX_ITN_INPUT_LEN:
         return text
 
-    # 1) 四x零七十五 -> 4x0.75, 四x零点七五 -> 4x0.75, 四x十二 -> 4x12
+    # 1) 四x零七十五 -> 4x0.75, 二点五乘三 -> 2.5x3, 四x零点七五 -> 4x0.75, 四x十二 -> 4x12
     def _x_sub(m):
-        a = _cn_num_to_int(m.group(1))
+        a_str = _cn_num_to_str(m.group(1))
         b_raw = m.group(2)
-        if a is None:
+        if a_str is None:
             return m.group(0)
         if "点" in b_raw:
             b_str = _cn_num_to_str(b_raw)
             if b_str is not None:
-                return f"{a}x{b_str}"
+                return f"{a_str}x{b_str}"
         elif b_raw.startswith("零") and len(b_raw) >= 2:
             dec_raw = b_raw[1:]
             if all(c in _SPOKEN_DIGIT_MAP for c in dec_raw):
                 dec_str = "".join(str(_SPOKEN_DIGIT_MAP[c]) for c in dec_raw)
-                return f"{a}x0.{dec_str}"
+                return f"{a_str}x0.{dec_str}"
             dec = _cn_num_to_int(dec_raw)
             if dec is not None:
-                return f"{a}x0.{dec}"
+                return f"{a_str}x0.{dec}"
         b = _cn_num_to_int(b_raw)
         if b is not None:
-            return f"{a}x{b}"
+            return f"{a_str}x{b}"
         return m.group(0)
 
     text = _CN_X_CN_RE.sub(_x_sub, text)
 
     # 2) M四 -> M4, CM四 -> CM4, E三Z -> E3Z
-    text = _ALPHA_CN_DIGITS_RE.sub(
-        lambda m: m.group(1) + m.group(2).translate(CN_DIGIT_MAP), text
-    )
+    #    保护汉语词素尾部：如 "A一字螺丝刀" 中 "一" 后紧跟汉字 "字"，绝不改写成 "A1字螺丝刀"。
+    def _alpha_cn_sub(m):
+        prefix, run = m.group(1), m.group(2)
+        if not _is_valid_en_prefix(prefix):
+            return m.group(0)
+        nxt = text[m.end()] if m.end() < len(text) else ""
+        if _is_cjk(nxt):
+            head, tail = run[:-1], run[-1]
+            if not head:
+                return m.group(0)
+            return prefix + head.translate(CN_DIGIT_MAP) + tail
+        return prefix + run.translate(CN_DIGIT_MAP)
 
-    # 3) 十千瓦 -> 10kW, 四百瓦 -> 400W, 二十四伏五安 -> 24V 5A
-    #    使用 finditer 从右邻校验边界；非法叠加（十千）或多字词素（三安光电）直接跳过。
+    text = _ALPHA_CN_DIGITS_RE.sub(_alpha_cn_sub, text)
+
+    # 3) 十千瓦 -> 10kW, 四百瓦 -> 400W, 一千二百三十四瓦 -> 1234W, 二十四伏五安 -> 24V 5A
+    #    使用迭代边界校验 + 记忆化，防递归栈溢出与平方复杂度。
     out = []
     last_end = 0
     prev_unit_end = None
+    boundary_memo: dict[int, bool] = {}
     pos = 0
     while pos < len(text):
         m = _CN_UNIT_RE.search(text, pos)
@@ -232,7 +293,7 @@ def normalize_cn_spoken_specs(text: str) -> str:
         num_raw, unit = m.group(1), m.group(2)
         start, end = m.span()
         val = _cn_num_to_str(num_raw)
-        if val is None or not _has_valid_cn_unit_boundary(text, unit, end):
+        if val is None or not _has_valid_cn_unit_boundary(text, unit, end, boundary_memo):
             pos = start + 1
             continue
         out.append(text[last_end:start])
@@ -288,7 +349,7 @@ _EN_NUM_PHRASE_PAT = (
     rf"(?:(?:(?:{_EN_TENS_ALT})-(?:{_EN_SINGLE_ONES_ALT}))"
     rf"|(?:{_EN_STRICT_NUM_WORD_ALT}))"
     rf"(?:(?:\s+(?:and\s+)?(?:(?:(?:{_EN_TENS_ALT})-(?:{_EN_SINGLE_ONES_ALT}))"
-    rf"|(?:{_EN_TAIL_NUM_WORD_ALT})|point))|{_EN_ZERO_ALIAS_STEP})*"
+    rf"|(?:{_EN_TAIL_NUM_WORD_ALT})|point))|{_EN_ZERO_ALIAS_STEP}){{0,10}}"
 )
 _EN_NUM_OR_ARABIC_PAT = rf"(?:\d+(?:\.\d+)?|{_EN_NUM_PHRASE_PAT})"
 
@@ -395,9 +456,19 @@ def _is_en_code_tok(tok: str) -> bool:
 
 
 def _en_int_tokens_to_str(tokens: list[str]):
-    """严格解析英文基数词序列；拒绝 ``twenty thirty`` 等非法语法。"""
+    """严格解析英文基数词序列；拒绝 ``twenty thirty``、``one and two`` 等非法语法。"""
     if not tokens:
         return None
+    # "and" 只允许紧跟在 hundred/thousand 之后（如 "three hundred and five"），
+    # 拒绝 "one and two" 被误拼成 "12"。
+    for i, t in enumerate(tokens):
+        if t == "and":
+            if i == 0 or i == len(tokens) - 1:
+                return None
+            if tokens[i - 1] not in ("hundred", "thousand"):
+                return None
+            if tokens[i + 1] == "and":
+                return None
     toks = [t for t in tokens if t != "and"]
     if not toks:
         return None
@@ -512,7 +583,7 @@ def _en_num_phrase_to_str(phrase: str):
 
 def normalize_en_spoken_specs(text: str) -> str:
     """规范化英文口语数字与工业规格，严格词边界与合法语法校验。"""
-    if not text or not re.search(r"[A-Za-z]", text):
+    if not text or len(text) > _MAX_ITN_INPUT_LEN or not re.search(r"[A-Za-z]", text):
         return text
 
     # 1) "F One dash Zero Two" -> "F One-Zero Two"
@@ -565,10 +636,10 @@ def normalize_en_spoken_specs(text: str) -> str:
         unit_raw = m.group("unit")
         unit_low = unit_raw.lower()
         is_arabic = bool(re.fullmatch(r"\d+(?:\.\d+)?", num_raw.strip()))
-        # 单字母单位防误伤："5 a day" / "five a box" / "16 g (grams)" / "10 M four" / "E Three A"
+        # 单字母单位防误伤："5 a day" / "five a box" / "16 g" / "five g" (grams) / "10 M four" / "E Three A"
         if unit_low == "a" and unit_raw != "A":
             return m.group(0)
-        if unit_low == "g" and is_arabic and unit_raw != "G":
+        if unit_low == "g" and unit_raw != "G":
             return m.group(0)
         if not is_arabic and unit_low in ("a", "v", "w", "m"):
             before = text[:m.start()]
@@ -631,10 +702,123 @@ def normalize_en_spoken_specs(text: str) -> str:
     return text
 
 
+# ── 共享基础规整原语（全角、口播连字符、编号上下文短中文数字、引导前缀）──
+
+_CN_DIGIT_RUN_ANY = re.compile(r"[零〇一幺二三四五六七八九]+")
+_POSITION_WORDS = "十百千万亿"
+_DASH_WORDS = ("横杠", "斜杠", "破折号", "减号", "杠")
+_DASH_WORD_RE = re.compile("|".join(sorted(_DASH_WORDS, key=len, reverse=True)))
+_CODE_CHAR_RE = re.compile(r"[A-Za-z0-9零〇一幺二两三四五六七八九]")
+_QUERY_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"物料编码|产品编码|备件编号|物料编号|产品编号|零件编号|备件号|物料号|零件号|"
+    r"型号|规格|编码|编号|货号|料号|"
+    r"part\s*no\.?|part\s*number|sku|item\s*no\.?"
+    r")"
+    r"[\s:：,，、是为的]*",
+    re.IGNORECASE,
+)
+_FULLWIDTH_MAP: dict[int, int] = {}
+for _lo, _hi in ((0xFF10, 0xFF19), (0xFF21, 0xFF3A), (0xFF41, 0xFF5A)):
+    _FULLWIDTH_MAP.update({c: c - 0xFEE0 for c in range(_lo, _hi + 1)})
+_FULLWIDTH_MAP.update({
+    0xFF0D: 0x2D,  # － → -
+    0xFF0E: 0x2E,  # ． → .
+    0xFF0F: 0x2F,  # ／ → /
+    0xFF3F: 0x5F,  # ＿ → _
+    0x3000: 0x20,  # 全角空格 → 半角空格
+})
+
+
+def fullwidth_to_halfwidth(text: str) -> str:
+    if not text or len(text) > _MAX_ITN_INPUT_LEN:
+        return text
+    return text.translate(_FULLWIDTH_MAP)
+
+
+def dash_words_to_hyphen(text: str) -> str:
+    if not text or len(text) > _MAX_ITN_INPUT_LEN:
+        return text
+
+    def _sub(m):
+        prev = text[m.start() - 1] if m.start() > 0 else ""
+        nxt = text[m.end()] if m.end() < len(text) else ""
+        if not (_CODE_CHAR_RE.match(prev or "") and _CODE_CHAR_RE.match(nxt or "")):
+            return m.group()
+        return "-"
+
+    return _DASH_WORD_RE.sub(_sub, text)
+
+
+def cn_digits_in_code_context(text: str) -> str:
+    if not text or len(text) > _MAX_ITN_INPUT_LEN:
+        return text
+
+    def _sub(m):
+        run = m.group()
+        prev = text[m.start() - 1] if m.start() > 0 else ""
+        nxt = text[m.end()] if m.end() < len(text) else ""
+        if (prev and prev in _POSITION_WORDS) or (nxt and nxt in _POSITION_WORDS):
+            return run
+        seeded = bool(re.match(r"[A-Za-z\-]", prev)) or bool(
+            re.match(r"[A-Za-z0-9\-]", nxt)
+        )
+        if not seeded:
+            return run
+        if _is_cjk(nxt):
+            head, tail = run[:-1], run[-1]
+            if not head:
+                return run
+            return head.translate(CN_DIGIT_MAP) + tail
+        return run.translate(CN_DIGIT_MAP)
+
+    return _CN_DIGIT_RUN_ANY.sub(_sub, text)
+
+
+def strip_query_prefix(text: str) -> str:
+    if not text or len(text) > _MAX_ITN_INPUT_LEN:
+        return text
+    stripped = _QUERY_PREFIX_RE.sub("", text).strip()
+    return stripped or text
+
+
 def apply_spoken_itn(text: str) -> str:
     """统一入口：中文规格 ITN → 英文规格 ITN → 中文连续逐字数字还原。"""
-    if not text:
+    if not text or len(text) > _MAX_ITN_INPUT_LEN:
         return text
     out = normalize_cn_spoken_specs(text)
     out = normalize_en_spoken_specs(out)
     return cn_serial_digits_to_arabic(out)
+
+
+def normalize_spoken_query(text: str) -> str:
+    """完整口语查询归一化（非破坏性候选/冲突召回用，不含外部同音表）。"""
+    if not isinstance(text, str) or not text or len(text) > _MAX_ITN_INPUT_LEN:
+        return text
+    out = fullwidth_to_halfwidth(text)
+    out = dash_words_to_hyphen(out)
+    out = apply_spoken_itn(out)
+    out = cn_digits_in_code_context(out)
+    out = strip_query_prefix(out)
+    return out.strip() or text
+
+
+def normalize_for_match(text) -> str:
+    """跨后端（FuzzyMatcher & ERP LocalMatchMixin）唯一匹配用归一化。
+
+    在去空格/标点之前先执行中/英文规格 ITN、全角与连字符归整，避免
+    "M Four" 退化成 "mfour" 或 "四百瓦 风扇" 漏掉单字单位边界；
+    去标点后再执行连续中文数字还原，保留 "一零零-二零一" → "100201"。
+    """
+    if not text:
+        return ""
+    s = str(text)
+    if len(s) <= _MAX_ITN_INPUT_LEN:
+        t = fullwidth_to_halfwidth(s)
+        t = dash_words_to_hyphen(t)
+        t = normalize_cn_spoken_specs(t)
+        t = normalize_en_spoken_specs(t)
+        t = cn_digits_in_code_context(t)
+        t = re.sub(r"[\s\-－/／\(\)（）\[\]【】,，、]+", "", t)
+        return re.sub(r"\s+", "", cn_serial_digits_to_arabic(t)).lower()
+    return re.sub(r"[\s\-－/／\(\)（）\[\]【】,，、]+", "", s).lower()

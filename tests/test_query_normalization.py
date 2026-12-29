@@ -82,6 +82,7 @@ class TestSpokenSpecNormalization:
         ("三千瓦", "3kW"),
         ("一点五千瓦", "1.5kW"),
         ("三千五百瓦", "3500W"),
+        ("一千二百三十四瓦", "1234W"),
         ("八路", "8路"),
         ("八路 继电器", "8路 继电器"),
         ("五米", "5m"),
@@ -94,7 +95,13 @@ class TestSpokenSpecNormalization:
         ("四x零点七五", "4x0.75"),
         ("四x零零五", "4x0.05"),
         ("三x一点五", "3x1.5"),
+        ("二点五乘三", "2.5x3"),
+        ("零点五乘三", "0.5x3"),
         ("四x十二", "4x12"),
+        # M-R3-07: 百/千位完整尺寸操作数正确转换，不截断半截数字
+        ("一百二十乘三十毫米", "120x30毫米"),
+        ("三乘一百二十", "3x120"),
+        ("一千二百乘三百", "1200x300"),
         ("拖链电缆 四x零七十五", "拖链电缆 4x0.75"),
     ])
     def test_converts_spoken_specs(self, src, want):
@@ -121,10 +128,22 @@ class TestSpokenSpecNormalization:
         "三伏贴",
         "八路继电器",
         "五米线缆",
+        # M-R2-08: 字母前缀后紧跟汉语词素绝不误改
+        "A一字螺丝刀",
     ])
     def test_does_not_corrupt_ordinary_names_or_counts(self, src):
         assert cn_digits_to_arabic(src) == src
         assert normalize_query(src) == src
+
+    def test_long_pathological_inputs_do_not_recurse_or_hang(self):
+        """M-R2-07: 超长重复中文/英文输入不得触发 RecursionError 或平方复杂度。"""
+        import time
+        for payload in ("一瓦" * 1100, "一瓦" * 120 + "楞", "one " * 500):
+            t0 = time.perf_counter()
+            out = cn_digits_to_arabic(payload)
+            elapsed = time.perf_counter() - t0
+            assert isinstance(out, str)
+            assert elapsed < 0.2, f"ITN 处理过慢 ({elapsed:.3f}s)"
 
     @pytest.mark.parametrize("src", [
         "M四", "CM四", "四百瓦", "二十四伏五安", "四x零七十五",
@@ -218,11 +237,13 @@ class TestEnglishSpokenSpecNormalization:
         "5 a day",
         "give me five a day",
         "16 g",
-        # Blocker 1.2: 非法英文复合数词语法绝不相加
+        "five g",
+        # Blocker 1.2 / M-R2-08: 非法英文复合数词语法绝不相加或拼接
         "twenty thirty watts",
         "twenty twelve volts",
         "ten ten amps",
         "one hundred hundred watts",
+        "one and two watts",
         # Blocker 1.3: 普通英文名词前缀与习语绝不改写
         "nut four",
         "bolt ten",
@@ -241,10 +262,13 @@ class TestEnglishSpokenSpecNormalization:
     @pytest.mark.parametrize("src", [
         "三安光电", "M Four", "M-four", "四百瓦", "十千瓦",
         "twenty thirty watts", "nut four", "bolt ten", "size six", "one by one",
+        # B-R2-01: 精确 SQL 前严禁改写连续中文数字、全角、口播连字符与引导前缀
+        "B一二三", "ＡＢＣ", "一零杠八", "型号100201", "丝通阀",
     ])
     def test_literal_entry_is_non_destructive(self, src):
         """MCP 入口默认走非破坏性 normalize_query_literal，严禁在精确 SQL 前改写输入。"""
         assert normalize_query_literal(src) == src
+        assert normalize_query_literal(f"  {src}  ") == src
 
     @pytest.mark.parametrize("src", [
         "M Four", "M-four", "CM Four", "M Four by Twelve", "M Four x Twelve",
@@ -417,24 +441,24 @@ class TestConsistencyWithFuzzyMatch:
 
 
 class TestToolDecorator:
-    """装饰器在工具入口生效，且客户 Provider 无需改动。"""
+    """装饰器在工具入口做非破坏性字面透传（仅去首尾空白），不抢在精确 SQL 前改写字面值。"""
 
     @staticmethod
     def _make(param_names, fn):
         import warehouse_mcp
         return warehouse_mcp._normalize_query_args(*param_names)(fn)
 
-    def test_normalizes_keyword_argument(self):
+    def test_trims_keyword_argument_without_rewriting_literal(self):
         seen = {}
 
         def tool(product_name=None):
             seen["v"] = product_name
             return {"success": True}
 
-        self._make(["product_name"], tool)(product_name="型号幺零零二零一")
-        assert seen["v"] == "100201"
+        self._make(["product_name"], tool)(product_name="  B一二三  ")
+        assert seen["v"] == "B一二三"
 
-    def test_normalizes_positional_argument(self):
+    def test_trims_positional_argument_without_rewriting_literal(self):
         """MCP 走 kwargs，但内部/测试可能用位置参数。"""
         seen = {}
 
@@ -442,8 +466,8 @@ class TestToolDecorator:
             seen["v"] = product_name
             return {"success": True}
 
-        self._make(["product_name"], tool)("型号幺零零二零一")
-        assert seen["v"] == "100201"
+        self._make(["product_name"], tool)("  型号幺零零二零一  ")
+        assert seen["v"] == "型号幺零零二零一"
 
     def test_leaves_untargeted_params_alone(self):
         seen = {}
@@ -453,23 +477,21 @@ class TestToolDecorator:
             return {"success": True}
 
         self._make(["product_name"], tool)(
-            product_name="型号幺零零二零一", reason_note="一零零二零一"
+            product_name="  B一二三  ", reason_note="  一零零二零一  "
         )
-        assert seen["product_name"] == "100201"
-        assert seen["reason_note"] == "一零零二零一", "未标注的参数不该被改写"
+        assert seen["product_name"] == "B一二三"
+        assert seen["reason_note"] == "  一零零二零一  ", "未标注的参数不该被改写"
 
     def test_multiple_params(self):
         seen = {}
 
-        def tool(batch_no=None, new_location=None):
-            seen.update(batch_no=batch_no, new_location=new_location)
+        def tool(a=None, b=None):
+            seen.update(a=a, b=b)
             return {"success": True}
 
-        self._make(["batch_no", "new_location"], tool)(
-            batch_no="编号幺二三", new_location="库位四五六"
-        )
-        assert seen["batch_no"] == "123"
-        assert seen["new_location"] == "库位456"
+        self._make(["a", "b"], tool)(a="  编号幺二三 ", b=" 库位四五六 ")
+        assert seen["a"] == "编号幺二三"
+        assert seen["b"] == "库位四五六"
 
     def test_missing_optional_param_is_skipped(self):
         def tool(query=None, entity_type="material"):
@@ -506,17 +528,16 @@ class TestToolDecorator:
 
 
 class TestToolsAreDecorated:
-    """防回归：新增工具时别忘了挂装饰器。"""
+    """防回归：物料查询工具挂非破坏性装饰器，精确批次/库位工具绝不挂通用查询规整装饰器。"""
 
     EXPECTED = {
         "resolve_name": ["text"],
         "query_stock": ["product_name"],
-        "query_batch": ["batch_no"],
         "stock_in": ["product_name"],
         "stock_out": ["product_name"],
         "search": ["query"],
-        "move_batch_location": ["batch_no", "new_location"],
     }
+    UNDECORATED_EXACT_TOOLS = ("query_batch", "move_batch_location")
 
     def test_all_text_taking_tools_declare_normalization(self):
         import re
@@ -536,6 +557,13 @@ class TestToolsAreDecorated:
             declared = re.findall(r'"([^"]+)"', m.group(1))
             if declared != params:
                 missing.append(f"{fname}: 参数为 {declared}，期望 {params}")
+        for fname in self.UNDECORATED_EXACT_TOOLS:
+            pat = (
+                r'@_normalize_query_args\([^)]*\)\s*\n'
+                r'@_antihallucination\("' + re.escape(fname) + r'"\)'
+            )
+            if re.search(pat, src):
+                missing.append(f"{fname}: 精确批次/库位工具不得挂 @_normalize_query_args")
         assert not missing, "\n".join(missing)
 
     def test_decorator_sits_below_log_mcp_call(self):

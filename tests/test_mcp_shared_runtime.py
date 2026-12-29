@@ -385,9 +385,8 @@ async def test_domain_vocabulary_tool_and_resource_over_mcp_protocol(monkeypatch
         '_load_provider_from_db_or_default',
         lambda config: _VocabProviderStub(config['auth']['key']),
     )
-    # get_domain_vocabulary 与 warehouse://vocabulary* 资源均受 _enforce_face("query")
-    # 保护；本用例验证 MCP 协议路由与响应结构，session state 指向不可达的 127.0.0.1:9，
-    # 将人脸闸门桩为 skipped（与 test_two_websocket_sessions_do_not_cross_tenant_provider 一致）。
+    # 指向不可达地址 127.0.0.1:9，人脸门禁默认 fail-closed，因此协议连通性用例桩掉 _face_guard；
+    # 人脸门禁拒绝态由下方 test_domain_vocabulary_face_denied_over_mcp_protocol 单独验证。
     monkeypatch.setattr(
         runtime._warehouse_mcp,
         '_face_guard',
@@ -482,6 +481,192 @@ async def test_domain_vocabulary_tool_and_resource_over_mcp_protocol(monkeypatch
         assert res_limited['ok'] is True
         assert len(res_limited['terms']) == 2
         assert res_limited['truncated'] is True
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        server.close()
+        await server.wait_closed()
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(monkeypatch):
+    """协议层验证：
+    1) 人脸门禁拒绝时，tool 与两个 resource 全部 fail-closed，零词条泄漏；
+    2) 超长字符串 JSON-RPC 请求 ID（4096 字符）叠加大量词条时，实际 WS 帧仍严格 <= MAX_WS_FRAME_BYTES。"""
+    import mcp_shared_runtime
+    from mcp_shared_runtime import SharedMCPRuntime
+
+    class _LargeVocabProviderStub:
+        def get_domain_vocabulary(self, limit=80):
+            terms = [f'高精度工业伺服电机驱动器控制器模组型号{i:03d}' for i in range(min(limit, 160))]
+            return {
+                'success': True,
+                'terms': terms,
+                'count': len(terms),
+                'total': 160,
+                'limit': limit,
+                'truncated': len(terms) < 160,
+                'scope_id': 't1:w1',
+            }
+
+    runtime = SharedMCPRuntime()
+    await runtime.start()
+    monkeypatch.setattr(
+        runtime._warehouse_mcp,
+        '_load_provider_from_db_or_default',
+        lambda config: _LargeVocabProviderStub(),
+    )
+
+    face_state = {'allow': False}
+    monkeypatch.setattr(
+        runtime._warehouse_mcp,
+        '_face_guard',
+        lambda *args, **kwargs: (
+            {'status': 'skipped', 'failure_reason': 'feature_disabled'}
+            if face_state['allow']
+            else {'status': 'deny', 'failure_reason': 'no_match'}
+        ),
+    )
+
+    observed = {}
+    finished = asyncio.Event()
+
+    async def watcher(websocket):
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'id': 0,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': '2025-06-18',
+                'capabilities': {},
+                'clientInfo': {'name': 'vocab-sec-test', 'version': '1.0'},
+            },
+        }))
+        assert json.loads(await websocket.recv())['id'] == 0
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0',
+            'method': 'notifications/initialized',
+            'params': {},
+        }))
+
+        # Phase 1: 人脸门禁拒绝态（不桩放行）
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': 'get_domain_vocabulary', 'arguments': {'limit': 10}},
+        }))
+        observed['denied_tool'] = json.loads(await websocket.recv())
+
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0', 'id': 2, 'method': 'resources/read',
+            'params': {'uri': 'warehouse://vocabulary'},
+        }))
+        observed['denied_res1'] = json.loads(await websocket.recv())
+
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0', 'id': 3, 'method': 'resources/read',
+            'params': {'uri': 'warehouse://vocabulary/10'},
+        }))
+        observed['denied_res2'] = json.loads(await websocket.recv())
+
+        # Phase 2: 放行人脸，验证：
+        # (a) 合法上限内（250B）长字符串 id + 80 条词条 -> 裁剪后 <= MAX_WS_FRAME_BYTES 且保留 id；
+        # (b) 超出 256B 上限的 12300 ASCII / 4096 中文请求 id -> 入口拦截，回包 <= MAX_WS_FRAME_BYTES。
+        face_state['allow'] = True
+        legal_long_id = 'req-' + ('x' * 246)
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0', 'id': legal_long_id, 'method': 'tools/call',
+            'params': {'name': 'get_domain_vocabulary', 'arguments': {'limit': 160}},
+        }))
+        raw_frame = await websocket.recv()
+        observed['legal_long_id_bytes'] = len(raw_frame.encode('utf-8'))
+        observed['legal_long_id_parsed'] = json.loads(raw_frame)
+
+        huge_ascii_id = 'a' * 12300
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0', 'id': huge_ascii_id, 'method': 'tools/call',
+            'params': {'name': 'get_domain_vocabulary', 'arguments': {'limit': 80}},
+        }))
+        raw_huge_ascii = await websocket.recv()
+        observed['huge_ascii_bytes'] = len(raw_huge_ascii.encode('utf-8'))
+        observed['huge_ascii_parsed'] = json.loads(raw_huge_ascii)
+
+        huge_cn_id = '中' * 4096
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0', 'id': huge_cn_id, 'method': 'tools/call',
+            'params': {'name': 'get_domain_vocabulary', 'arguments': {'limit': 80}},
+        }))
+        raw_huge_cn = await websocket.recv()
+        observed['huge_cn_bytes'] = len(raw_huge_cn.encode('utf-8'))
+        observed['huge_cn_parsed'] = json.loads(raw_huge_cn)
+
+        finished.set()
+        await finished.wait()
+
+    server = await websockets.serve(watcher, '127.0.0.1', 0, ping_interval=None)
+    port = server.sockets[0].getsockname()[1]
+    state = runtime.create_session_state('http://127.0.0.1:9/api', 'tenant-sec')
+    task = asyncio.create_task(runtime.run_connection(f'ws://127.0.0.1:{port}', state, 'vocab-sec'))
+
+    try:
+        await asyncio.wait_for(finished.wait(), timeout=10)
+        tool_denied = json.loads(observed['denied_tool']['result']['content'][0]['text'])
+        assert tool_denied['ok'] is False
+        assert '高精度工业伺服电机' not in json.dumps(observed['denied_tool'], ensure_ascii=False)
+
+        r1 = json.loads(observed['denied_res1']['result']['contents'][0]['text'])
+        assert r1['ok'] is False and r1['terms'] == []
+        r2 = json.loads(observed['denied_res2']['result']['contents'][0]['text'])
+        assert r2['ok'] is False and r2['terms'] == []
+
+        assert observed['legal_long_id_bytes'] <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        assert observed['legal_long_id_parsed']['id'] == 'req-' + ('x' * 246)
+        sc = observed['legal_long_id_parsed']['result']['structuredContent']
+        assert sc['ok'] is True
+        assert sc['data']['truncated'] is True
+
+        assert observed['huge_ascii_bytes'] <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        assert observed['huge_ascii_parsed']['error']['code'] == -32600
+        assert observed['huge_cn_bytes'] <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        assert observed['huge_cn_parsed']['error']['code'] == -32600
+
+        # 直接验证非词表失败透传与超大 id 在 _enforce_ws_frame_budget 下均严格 <= MAX_WS_FRAME_BYTES
+        for raw_fail in (
+            json.dumps({'jsonrpc': '2.0', 'id': 'a' * 12300, 'result': {'content': [{'type': 'text', 'text': 'err'}]}}),
+            json.dumps({'jsonrpc': '2.0', 'id': '中' * 4096, 'error': {'code': -32000, 'message': 'x' * 500}}),
+        ):
+            bounded = mcp_shared_runtime._enforce_ws_frame_budget(raw_fail)
+            assert len(bounded.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+
+        # M-R4-04: 超大已提交写操作回执（executed=True）在裁剪时必须保留 ok=True/executed=True，
+        # 绝不能被降级成 -32002 错误诱发重复扣库。
+        huge_write_ack = {
+            'ok': True,
+            'executed': True,
+            'say': '已出库螺母共400个（' + '、'.join(f'批次B{i:04d}出1个' for i in range(400)) + '），当前库存0个。',
+            'say_kind': 'tell',
+            'data': {'name': '螺母', 'out_qty': 400, 'after': 0, 'unit': '个'},
+            'awaiting_confirm': None,
+        }
+        raw_write_frame = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 77,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(huge_write_ack, ensure_ascii=False)}],
+                'structuredContent': huge_write_ack,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_write_frame.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_ack = mcp_shared_runtime._enforce_ws_frame_budget(raw_write_frame)
+        assert len(bounded_ack.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        parsed_ack = json.loads(bounded_ack)
+        assert 'error' not in parsed_ack
+        assert parsed_ack['id'] == 77
+        ack_body = json.loads(parsed_ack['result']['content'][0]['text'])
+        assert ack_body['ok'] is True and ack_body['executed'] is True
+        assert ack_body['data']['name'] == '螺母' and ack_body['data']['out_qty'] == 400
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

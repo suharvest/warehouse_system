@@ -13,11 +13,14 @@ connect_timeout 才失败，语音侧表现为长时间无响应。
 """
 
 import base64
+import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from urllib.parse import quote as _url_quote
 
 import requests
 
@@ -194,12 +197,23 @@ class BaseProvider(ABC):
                 headers=headers,
                 timeout=self.timeout,
             )
-            data = response.json()
-            if response.status_code >= 400:
+            status_code = response.status_code
+            try:
+                data = response.json()
+            except ValueError as e:
                 return {
                     "success": False,
-                    "error": data.get("detail", str(data)),
-                    "message": f"API 返回错误 ({response.status_code})",
+                    "status_code": status_code,
+                    "error": f"invalid_json_response:{e}",
+                    "message": f"API 返回非 JSON 响应 ({status_code})",
+                }
+            if status_code >= 400:
+                detail = data.get("detail", str(data)) if isinstance(data, dict) else str(data)
+                return {
+                    "success": False,
+                    "status_code": status_code,
+                    "error": detail,
+                    "message": f"API 返回错误 ({status_code})",
                 }
             return data
         except (requests.exceptions.ConnectionError,
@@ -228,13 +242,24 @@ class BaseProvider(ABC):
                 headers=headers,
                 timeout=self.timeout,
             )
-            resp_data = response.json()
-            if response.status_code >= 400:
+            status_code = response.status_code
+            try:
+                resp_data = response.json()
+            except ValueError as e:
                 return {
                     "success": False,
-                    "error": resp_data.get("detail", str(resp_data)),
-                    "detail": resp_data.get("detail"),
-                    "message": f"API 返回错误 ({response.status_code})",
+                    "status_code": status_code,
+                    "error": f"invalid_json_response:{e}",
+                    "message": f"API 返回非 JSON 响应 ({status_code})",
+                }
+            if status_code >= 400:
+                detail = resp_data.get("detail", str(resp_data)) if isinstance(resp_data, dict) else str(resp_data)
+                return {
+                    "success": False,
+                    "status_code": status_code,
+                    "error": detail,
+                    "detail": resp_data.get("detail") if isinstance(resp_data, dict) else None,
+                    "message": f"API 返回错误 ({status_code})",
                 }
             return resp_data
         except (requests.exceptions.ConnectionError,
@@ -477,6 +502,10 @@ class BaseProvider(ABC):
     DEFAULT_VOCABULARY_LIMIT = 80
     MAX_VOCABULARY_LIMIT = 500
     MAX_VOCABULARY_TERM_BYTES = 120
+    MAX_VOCABULARY_SCOPE_ID_BYTES = 64
+    # 外部 ERP 子类若已在 search() 内部完成严格租户/仓库隔离但响应项不含 tenant_id/warehouse_id 字段，
+    # 可显式置 True；默认 False（fail-closed：有预期作用域时要求每条记录携带匹配作用域字段）。
+    TRUST_PROVIDER_SEARCH_SCOPE = False
     # FastMCP 同时把返回值序列化进 content[0].text（JSON 字符串再转义一次）和
     # structuredContent 两份字段，云端 WS 帧上限约 13KB；严格按双份完整 JSON-RPC 帧 <= 10240 B 截断。
     VOCABULARY_FRAME_BUDGET_BYTES = 10_240
@@ -485,38 +514,52 @@ class BaseProvider(ABC):
 
     @classmethod
     def _normalize_vocab_limit(cls, limit: int | None) -> int:
-        if limit is None:
+        if limit is None or isinstance(limit, bool) or isinstance(limit, float):
             return cls.DEFAULT_VOCABULARY_LIMIT
-        try:
-            val = int(limit)
-        except (TypeError, ValueError):
+        if isinstance(limit, str):
+            s = limit.strip()
+            if not s or not re.fullmatch(r"[+-]?\d+", s):
+                return cls.DEFAULT_VOCABULARY_LIMIT
+            val = int(s)
+        elif isinstance(limit, int):
+            val = limit
+        else:
             return cls.DEFAULT_VOCABULARY_LIMIT
         if val <= 0:
             return cls.DEFAULT_VOCABULARY_LIMIT
         return min(val, cls.MAX_VOCABULARY_LIMIT)
 
-    @staticmethod
-    def _format_scope_id(tenant_id=None, warehouse_id=None, prefix: str = "") -> str:
+    @classmethod
+    def _format_scope_id(cls, tenant_id=None, warehouse_id=None, prefix: str = "") -> str:
         t_part = str(tenant_id).strip() if tenant_id is not None and str(tenant_id).strip() != "" else ""
         w_part = str(warehouse_id).strip() if warehouse_id is not None and str(warehouse_id).strip() != "" else ""
         if not t_part and not w_part:
             return "default"
         parts = []
         if prefix:
-            parts.append(prefix)
+            parts.append(_url_quote(str(prefix).strip(), safe=""))
         if t_part:
-            parts.append(f"t{t_part}")
+            parts.append(f"t{_url_quote(t_part, safe='')}")
         if w_part:
-            parts.append(f"w{w_part}")
-        return ":".join(parts)
+            parts.append(f"w{_url_quote(w_part, safe='')}")
+        scope_id = ":".join(parts)
+        if len(scope_id.encode("utf-8")) > cls.MAX_VOCABULARY_SCOPE_ID_BYTES:
+            digest = hashlib.sha256(scope_id.encode("utf-8")).hexdigest()[:24]
+            head = _url_quote(str(prefix).strip(), safe="")[:12] if prefix else "s"
+            return f"{head}:h{digest}"
+        return scope_id
 
     @classmethod
     def _estimate_mcp_frame_bytes(cls, payload: dict) -> int:
-        """估算 FastMCP 双份序列化（content[0].text + structuredContent）后的保守 JSON-RPC 帧字节数。"""
+        """估算 FastMCP 双份序列化（content[0].text + structuredContent）后的保守 JSON-RPC 帧字节数。
+
+        按协议契约上限（256 B 字符串 request id）预留信封余量。
+        """
         obj_json = json.dumps(payload, ensure_ascii=False)
         text_json = json.dumps(obj_json, ensure_ascii=False)
+        id_placeholder = "x" * 256
         frame = (
-            '{"jsonrpc":"2.0","id":999999,"result":{'
+            f'{{"jsonrpc":"2.0","id":"{id_placeholder}","result":{{'
             f'"content":[{{"type":"text","text":{text_json}}}],'
             f'"structuredContent":{obj_json},"isError":false}}}}'
         )
@@ -524,10 +567,29 @@ class BaseProvider(ABC):
 
     @staticmethod
     def _is_inactive_vocab_item(item: dict) -> bool:
-        if item.get("is_disabled"):
+        disabled = item.get("is_disabled")
+        if isinstance(disabled, bool):
+            if disabled:
+                return True
+        elif isinstance(disabled, (int, float)):
+            if disabled != 0:
+                return True
+        elif isinstance(disabled, str) and disabled.strip().lower() in ("1", "true", "yes"):
             return True
-        if item.get("is_active") is False:
-            return True
+
+        if "is_active" in item and item.get("is_active") is not None:
+            active = item.get("is_active")
+            if isinstance(active, bool):
+                if not active:
+                    return True
+            elif isinstance(active, (int, float)):
+                if active == 0:
+                    return True
+            elif isinstance(active, str) and active.strip().lower() in (
+                "0", "false", "no", "inactive", "disabled"
+            ):
+                return True
+
         status = str(item.get("status") or "").strip().lower()
         return status in ("inactive", "disabled", "archived")
 
@@ -540,6 +602,7 @@ class BaseProvider(ABC):
         scope_id: str = "default",
         expected_tenant_id=None,
         expected_warehouse_id=None,
+        strict_scope_fields: bool = False,
     ) -> dict:
         """从物料记录提取去重词表，按活跃库存优先 + 数量/名称确定性排序，
         并受单条 UTF-8 字节上限、limit 与 FastMCP 双份 JSON-RPC 帧 10240 B 预算约束。"""
@@ -549,11 +612,19 @@ class BaseProvider(ABC):
                 continue
             if cls._is_inactive_vocab_item(item):
                 continue
-            if expected_tenant_id is not None and item.get("tenant_id") is not None:
-                if str(item.get("tenant_id")) != str(expected_tenant_id):
+            if expected_tenant_id is not None:
+                item_tid = item.get("tenant_id")
+                if item_tid is None:
+                    if strict_scope_fields:
+                        continue
+                elif str(item_tid) != str(expected_tenant_id):
                     continue
-            if expected_warehouse_id is not None and item.get("warehouse_id") is not None:
-                if str(item.get("warehouse_id")) != str(expected_warehouse_id):
+            if expected_warehouse_id is not None:
+                item_wh = item.get("warehouse_id")
+                if item_wh is None:
+                    if strict_scope_fields:
+                        continue
+                elif str(item_wh) != str(expected_warehouse_id):
                     continue
             raw_name = item.get("name") or item.get("material_name")
             if not isinstance(raw_name, str):
@@ -620,6 +691,28 @@ class BaseProvider(ABC):
             "message": f"获取领域词表成功，共 {total_unique} 条，返回 {len(selected)} 条",
         }
 
+    def resolve_vocabulary_scope(self) -> dict:
+        """解析领域词表的作用域（默认实现面向外部 ERP Provider）。"""
+        ext_tid = self.config.get("external_tenant_id")
+        ext_wh = (
+            self.config.get("external_warehouse_id")
+            or getattr(self, "warehouse_id", None)
+            or self.config.get("warehouse_id")
+        )
+        if ext_tid is None and ext_wh is None and not self.TRUST_PROVIDER_SEARCH_SCOPE:
+            return {
+                "success": False,
+                "error": "vocabulary_scope_required",
+                "message": "外部 ERP 未绑定租户或仓库作用域，拒绝导出领域词表",
+            }
+        return {
+            "success": True,
+            "tenant_id": ext_tid,
+            "warehouse_id": ext_wh,
+            "scope_id": self._format_scope_id(ext_tid, ext_wh, prefix="ext"),
+            "is_local_warehouse": False,
+        }
+
     def get_domain_vocabulary(self, limit: int = DEFAULT_VOCABULARY_LIMIT) -> dict:
         """只读提取当前租户/仓库的去重物料词表（供客户端 ASR 热词偏置）。
 
@@ -627,9 +720,18 @@ class BaseProvider(ABC):
         DefaultProvider 会覆盖本方法，直接调 /materials/all 获取受限物料再排序截断。
         """
         eff_limit = self._normalize_vocab_limit(limit)
-        ext_tid = self.config.get("external_tenant_id")
-        ext_wh = self.config.get("external_warehouse_id")
-        scope_id = self._format_scope_id(ext_tid, ext_wh, prefix="ext")
+        scope = self.resolve_vocabulary_scope()
+        if not scope.get("success"):
+            return {
+                "success": False,
+                "error": scope.get("error", "vocabulary_scope_required"),
+                "message": str(scope.get("message") or "未绑定有效作用域，拒绝导出领域词表")[:200],
+            }
+        ext_tid = scope.get("tenant_id")
+        ext_wh = scope.get("warehouse_id")
+        scope_id = scope.get("scope_id") or "default"
+        # 多拉取一定余量再过滤停用项并按活跃度排序，避免先截断后排序丢失高库存热词。
+        fetch_limit = min(self.MAX_VOCABULARY_LIMIT, max(eff_limit * 3, self.DEFAULT_VOCABULARY_LIMIT))
         resp = self.search(
             query=None,
             entity_type="material",
@@ -638,24 +740,27 @@ class BaseProvider(ABC):
             contact_type=None,
             fuzzy=False,
             include_batches=False,
-            max_results=eff_limit,
+            max_results=fetch_limit,
         )
         if not isinstance(resp, dict) or not resp.get("success"):
             err = (resp.get("error") if isinstance(resp, dict) else None) or "vocabulary_fetch_failed"
             msg = (resp.get("message") if isinstance(resp, dict) else None) or "获取领域词表失败"
-            return {"success": False, "error": err, "message": msg}
+            return {"success": False, "error": str(err)[:120], "message": str(msg)[:200]}
+        raw_items = resp.get("items") or []
         result = self._build_vocabulary_result(
-            resp.get("items") or [],
+            raw_items,
             eff_limit,
             scope_id=scope_id,
             expected_tenant_id=ext_tid,
             expected_warehouse_id=ext_wh,
+            strict_scope_fields=not self.TRUST_PROVIDER_SEARCH_SCOPE,
         )
         reported_total = int(resp.get("total") or 0)
-        if reported_total > result["total"]:
-            result["total"] = reported_total
-            result["truncated"] = result["count"] < reported_total
-            result["message"] = (
-                f"获取领域词表成功，共 {reported_total} 条，返回 {result['count']} 条"
-            )
+        if (
+            bool(resp.get("truncated"))
+            or reported_total > len(raw_items)
+            or len(raw_items) >= fetch_limit
+        ):
+            # m-R4-01: 继承上游 truncated 标记，并在报告总数超页或触及拉取上限时保守标记 truncated=True。
+            result["truncated"] = True
         return result

@@ -135,7 +135,8 @@ class CurrentUser:
                  display_name: str = None, role: str = RoleName.VIEW.value,
                  is_guest: bool = True, source: str = 'guest',
                  warehouse_id: int = None,
-                 tenant_id: int = 1):
+                 tenant_id: int = 1,
+                 api_key_id: int = None):
         self.id = user_id
         self.username = username
         self.display_name = display_name
@@ -144,6 +145,7 @@ class CurrentUser:
         self.source = source  # 'session' | 'api_key' | 'guest'
         self.warehouse_id = warehouse_id  # 从API key自动绑定的仓库
         self.tenant_id = tenant_id  # 所属租户ID
+        self.api_key_id = api_key_id  # 唯一 API key ID（用于 MCP 连接级隔离）
 
     def has_permission(self, min_role: str) -> bool:
         """检查是否有最低权限"""
@@ -163,6 +165,9 @@ class CurrentUser:
         Phase 2b: read via SQLAlchemy Core. ``conn`` retained for signature
         compatibility but unused.
         """
+        # API key 携带仓库绑定即作为唯一授权仓库（与 can_access_warehouse 保持一致）
+        if self.source == 'api_key' and self.warehouse_id is not None:
+            return [self.warehouse_id]
         with get_engine().connect() as sa_conn:
             if self.role == RoleName.ADMIN:
                 if self.tenant_id is None:
@@ -257,7 +262,8 @@ async def get_current_user(request: Request) -> CurrentUser:
                 is_guest=False,
                 source='api_key',
                 warehouse_id=key_row.warehouse_id,
-                tenant_id=key_row.tenant_id
+                tenant_id=key_row.tenant_id,
+                api_key_id=key_row.id,
             )
 
     # 2. 检查 session_token Cookie
