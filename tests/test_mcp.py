@@ -1549,7 +1549,8 @@ class TestMCPStockOutDefaultReason:
         resp = asyncio.run(fn(product_name="螺母 M四", quantity=2))
         assert resp["ok"] is True
         assert resp["executed"] is True
-        assert captured["args"] == ("螺母 M4", 2, "consume")
+        # Blocker 1.4: 工具入口保留字面 "螺母 M四"，禁止在精确 SQL 查询前覆写为 ITN 文本
+        assert captured["args"] == ("螺母 M四", 2, "consume")
 
         # 显式传入 reason_category 仍覆盖默认值
         resp2 = asyncio.run(fn(product_name="螺母 M4", quantity=1, reason_category="sell"))
@@ -1587,14 +1588,44 @@ class TestMCPStockOutDefaultReason:
             assert names == ["螺母 M4", "树莓派 CM4 模组", "螺栓 M4x12"]
             assert wrapped["data"]["candidates"][1]["sku"] == "ELC-CM4"
 
-        # resolve_name 精确命中 SKU 条目时也展示物料名
+        # resolve_name 精确命中 SKU 条目时也展示物料名，同时在 data 保留 sku
         resolved = warehouse_mcp._wrap_response("resolve_name", {
             "confident": True,
             "best_match": raw_cands[1],
             "candidates": [raw_cands[1]],
         })
         assert resolved["data"]["name"] == "树莓派 CM4 模组"
+        assert resolved["data"]["sku"] == "ELC-CM4"
         assert resolved["say"] == "我识别为树莓派 CM4 模组。"
+
+    def test_candidates_preserve_zero_stock_and_sku_with_spec(self):
+        """Major 3：stock=0 不得变成 None；同时存在 spec 与 sku 时保留两者防撞名。"""
+        warehouse_mcp = _import_warehouse_mcp()
+        cands = [
+            {
+                "name": "螺母", "score": 90.0, "entity_type": "material", "entity_id": 1,
+                "stock": 0,
+                "extra": {"sku": "NUT-A", "canonical_name": "螺母", "variant": "M4", "stock": 5},
+            },
+            {
+                "name": "螺母", "score": 90.0, "entity_type": "material", "entity_id": 2,
+                "extra": {"sku": "NUT-B", "canonical_name": "螺母", "variant": "M4", "stock": 0},
+            },
+        ]
+        wrapped = warehouse_mcp._wrap_response(
+            "resolve_name", {"confident": False, "candidates": cands}
+        )
+        assert wrapped["say_kind"] == "ask"
+        assert wrapped["data"]["candidates"][0]["stock"] == 0
+        assert wrapped["data"]["candidates"][1]["stock"] == 0
+        assert "螺母（M4，NUT-A）库存0" in wrapped["say"]
+        assert "螺母（M4，NUT-B）库存0" in wrapped["say"]
+
+        search_wrapped = warehouse_mcp._wrap_response("search", {
+            "success": True, "total": 1,
+            "items": [{"name": "零库存件", "current_stock": 0, "quantity": 9, "unit": "个"}],
+        })
+        assert search_wrapped["data"]["items"][0]["qty"] == 0
 
     def test_stock_out_m4_ambiguity_e2e_blocks_deduction_and_shows_names(
             self, monkeypatch, admin_client, default_warehouse_id):
@@ -1670,6 +1701,113 @@ class TestMCPStockOutDefaultReason:
                     conn.execute(_t_batches.delete().where(_t_batches.c.material_id == nut_mid))
                 if inserted_mids:
                     conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
+            get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+    def test_literal_vs_itn_conflict_blocks_blind_deduction_e2e(
+            self, monkeypatch, admin_client, default_warehouse_id):
+        """Blocker 1 E2E：
+        1) '三安光电' 与 '3A光电' 并存时查/出 '三安光电' 精确命中自己；
+        2) '四百瓦' 与 '400W' 并存时出库/入库/查询 '四百瓦' 强制返回 ambiguous_name，零扣减。"""
+        from db import get_engine
+        from metadata import batches as _t_batches, materials as _t_materials
+
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        inserted_mids = []
+        with eng.begin() as conn:
+            sa_mid = conn.execute(_t_materials.insert().values(
+                name="三安光电", sku=f"SA-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(sa_mid)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BSA-{tag}", material_id=sa_mid,
+                quantity=7, initial_quantity=7, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="A-01", tenant_id=1,
+            ))
+
+            a3_mid = conn.execute(_t_materials.insert().values(
+                name="3A光电", sku=f"A3-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(a3_mid)
+
+            w_cn_mid = conn.execute(_t_materials.insert().values(
+                name="四百瓦", sku=f"WCN-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(w_cn_mid)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BWCN-{tag}", material_id=w_cn_mid,
+                quantity=5, initial_quantity=5, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="A-02", tenant_id=1,
+            ))
+
+            w_en_mid = conn.execute(_t_materials.insert().values(
+                name="400W", sku=f"WEN-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(w_en_mid)
+
+        from app import get_fuzzy_matcher
+        get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+        warehouse_mcp = _import_warehouse_mcp()
+        from providers.default import DefaultProvider
+
+        class _TestClientProvider(DefaultProvider):
+            def __init__(self):
+                super().__init__({})
+
+            def http_get(self, path, params=None):
+                r = admin_client.get(f"/api{path}", params=params or {})
+                if r.status_code != 200:
+                    return {"error": r.text}
+                return r.json()
+
+            def http_post(self, path, payload=None):
+                r = admin_client.post(f"/api{path}", json=payload or {})
+                return r.json()
+
+        monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _TestClientProvider())
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", lambda *a, **k: (None, None))
+        try:
+            q_fn = getattr(warehouse_mcp.query_stock, "fn", warehouse_mcp.query_stock)
+            o_fn = getattr(warehouse_mcp.stock_out, "fn", warehouse_mcp.stock_out)
+            i_fn = getattr(warehouse_mcp.stock_in, "fn", warehouse_mcp.stock_in)
+
+            # 1) 三安光电 不被 ITN 改写，精确命中自己
+            sa_q = asyncio.run(q_fn(product_name="三安光电"))
+            assert sa_q["ok"] is True
+            assert sa_q["data"]["name"] == "三安光电"
+            assert sa_q["data"]["qty"] == 7
+
+            # 2) 四百瓦 vs 400W 冲突：查询/出库/入库全部返回 ask 且零扣减
+            for resp in (
+                asyncio.run(q_fn(product_name="四百瓦")),
+                asyncio.run(o_fn(product_name="四百瓦", quantity=1)),
+                asyncio.run(i_fn(product_name="四百瓦", quantity=1)),
+            ):
+                assert resp["ok"] is False
+                assert resp["executed"] is False
+                assert resp["say_kind"] == "ask"
+                cnames = {c["name"] for c in resp["data"]["candidates"]}
+                assert {"四百瓦", "400W"}.issubset(cnames)
+
+            from sqlalchemy import select as _select
+            with eng.connect() as conn:
+                qty = conn.execute(
+                    _select(_t_batches.c.quantity).where(_t_batches.c.material_id == w_cn_mid)
+                ).scalar_one()
+            assert qty == 5
+        finally:
+            with eng.begin() as conn:
+                conn.execute(_t_batches.delete().where(_t_batches.c.material_id.in_(inserted_mids)))
+                conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
             get_fuzzy_matcher().invalidate_cache(entity_type="material")
 
     def test_query_stock_and_stock_out_english_m_four_ambiguity_e2e(
@@ -1762,6 +1900,113 @@ class TestMCPStockOutDefaultReason:
                     conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
             get_fuzzy_matcher().invalidate_cache(entity_type="material")
 
+    def test_literal_vs_itn_conflict_blocks_blind_deduction_e2e(
+            self, monkeypatch, admin_client, default_warehouse_id):
+        """Blocker 1 E2E：
+        1) '三安光电' 与 '3A光电' 并存时查/出 '三安光电' 精确命中自己；
+        2) '四百瓦' 与 '400W' 并存时出库/入库/查询 '四百瓦' 强制返回 ambiguous_name，零扣减。"""
+        from db import get_engine
+        from metadata import batches as _t_batches, materials as _t_materials
+
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        inserted_mids = []
+        with eng.begin() as conn:
+            sa_mid = conn.execute(_t_materials.insert().values(
+                name="三安光电", sku=f"SA-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(sa_mid)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BSA-{tag}", material_id=sa_mid,
+                quantity=7, initial_quantity=7, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="A-01", tenant_id=1,
+            ))
+
+            a3_mid = conn.execute(_t_materials.insert().values(
+                name="3A光电", sku=f"A3-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(a3_mid)
+
+            w_cn_mid = conn.execute(_t_materials.insert().values(
+                name="四百瓦", sku=f"WCN-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(w_cn_mid)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BWCN-{tag}", material_id=w_cn_mid,
+                quantity=5, initial_quantity=5, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="A-02", tenant_id=1,
+            ))
+
+            w_en_mid = conn.execute(_t_materials.insert().values(
+                name="400W", sku=f"WEN-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(w_en_mid)
+
+        from app import get_fuzzy_matcher
+        get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+        warehouse_mcp = _import_warehouse_mcp()
+        from providers.default import DefaultProvider
+
+        class _TestClientProvider(DefaultProvider):
+            def __init__(self):
+                super().__init__({})
+
+            def http_get(self, path, params=None):
+                r = admin_client.get(f"/api{path}", params=params or {})
+                if r.status_code != 200:
+                    return {"error": r.text}
+                return r.json()
+
+            def http_post(self, path, payload=None):
+                r = admin_client.post(f"/api{path}", json=payload or {})
+                return r.json()
+
+        monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _TestClientProvider())
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", lambda *a, **k: (None, None))
+        try:
+            q_fn = getattr(warehouse_mcp.query_stock, "fn", warehouse_mcp.query_stock)
+            o_fn = getattr(warehouse_mcp.stock_out, "fn", warehouse_mcp.stock_out)
+            i_fn = getattr(warehouse_mcp.stock_in, "fn", warehouse_mcp.stock_in)
+
+            # 1) 三安光电 不被 ITN 改写，精确命中自己
+            sa_q = asyncio.run(q_fn(product_name="三安光电"))
+            assert sa_q["ok"] is True
+            assert sa_q["data"]["name"] == "三安光电"
+            assert sa_q["data"]["qty"] == 7
+
+            # 2) 四百瓦 vs 400W 冲突：查询/出库/入库全部返回 ask 且零扣减
+            for resp in (
+                asyncio.run(q_fn(product_name="四百瓦")),
+                asyncio.run(o_fn(product_name="四百瓦", quantity=1)),
+                asyncio.run(i_fn(product_name="四百瓦", quantity=1)),
+            ):
+                assert resp["ok"] is False
+                assert resp["executed"] is False
+                assert resp["say_kind"] == "ask"
+                cnames = {c["name"] for c in resp["data"]["candidates"]}
+                assert {"四百瓦", "400W"}.issubset(cnames)
+
+            from sqlalchemy import select as _select
+            with eng.connect() as conn:
+                qty = conn.execute(
+                    _select(_t_batches.c.quantity).where(_t_batches.c.material_id == w_cn_mid)
+                ).scalar_one()
+            assert qty == 5
+        finally:
+            with eng.begin() as conn:
+                conn.execute(_t_batches.delete().where(_t_batches.c.material_id.in_(inserted_mids)))
+                conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
+            get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
 
 class TestMCPDomainVocabulary:
     """只读领域词表暴露：tool + resource，去重/排序/limit/租户隔离，严禁外联 OVS。"""
@@ -1789,11 +2034,15 @@ class TestMCPDomainVocabulary:
         _import_warehouse_mcp()
         from providers.default import DefaultProvider
 
+        calls = []
+
         class _MockDefault(DefaultProvider):
-            def __init__(self, payload):
+            def __init__(self, payload, *, wh_id=7, tid=3):
+                super().__init__({"tenant_id": tid, "warehouse_id": wh_id})
                 self._payload = payload
 
             def http_get(self, endpoint, params=None):
+                calls.append((endpoint, params))
                 assert endpoint == "/materials/all"
                 return self._payload
 
@@ -1804,6 +2053,7 @@ class TestMCPDomainVocabulary:
             {"name": "伺服电机 400W", "quantity": 50},
             {"name": "拖链电缆 4x0.75", "quantity": 10},
             {"name": "   ", "quantity": 5},          # 空名称跳过
+            {"name": "停用物料", "quantity": 99, "is_disabled": 1},
         ]
         p = _MockDefault(rows)
         res = p.get_domain_vocabulary(limit=3)
@@ -1812,21 +2062,71 @@ class TestMCPDomainVocabulary:
         assert res["count"] == 3
         assert res["limit"] == 3
         assert res["truncated"] is True
+        assert res["scope_id"] == "t3:w7"
+        assert calls[0][1]["warehouse_id"] == 7
+        assert calls[0][1]["limit"] == 1000
         # 活跃库存优先，同活跃下高频/高库存优先，零库存排最后被截断
         assert res["terms"] == ["螺母 M4", "伺服电机 400W", "拖链电缆 4x0.75"]
 
-        # 异常 limit（<=0）回退默认 80；超上限钳制到 MAX_VOCABULARY_LIMIT
+        # 异常 limit（<=0）回退默认 80；超上限钳制到 MAX_VOCABULARY_LIMIT；
+        # 命中 TTL 缓存不再重复拉取 /materials/all
         res_default = p.get_domain_vocabulary(limit=0)
         assert res_default["limit"] == 80
         assert res_default["truncated"] is False
         assert len(res_default["terms"]) == 4
         res_capped = p.get_domain_vocabulary(limit=9999)
         assert res_capped["limit"] == DefaultProvider.MAX_VOCABULARY_LIMIT
+        assert len(calls) == 1, "短 TTL 缓存应复用 /materials/all 结果"
 
         # 后端错误透传
         err_res = _MockDefault({"success": False, "error": "backend_unreachable", "message": "连不上"}).get_domain_vocabulary()
         assert err_res["success"] is False
         assert err_res["error"] == "backend_unreachable"
+
+    def test_vocabulary_frame_budget_double_serialized_and_no_first_term_bypass(self):
+        """Major 1：80 条中文物料双份 JSON-RPC 帧必须 <= 10240 B；超长首条（10200 B）不得放行。"""
+        _import_warehouse_mcp()
+        from providers.base import BaseProvider
+
+        # 1) 80 条较长中文物料名（单条约 90 UTF-8 B，双份若不截断会超过 15KB）
+        long_cn_items = [
+            {"name": f"高精度工业伺服电机驱动器控制器模组型号{i:02d}", "quantity": 100 - i}
+            for i in range(80)
+        ]
+        res = BaseProvider._build_vocabulary_result(long_cn_items, limit=80, scope_id="t1:w1")
+        assert res["success"] is True
+        assert res["truncated"] is True
+        assert 0 < res["count"] < 80
+        wrapped = {
+            "ok": True,
+            "executed": False,
+            "say": f"已获取领域词表，共{res['total']}条，返回{res['count']}条。",
+            "say_kind": "tell",
+            "data": {
+                "terms": res["terms"],
+                "count": res["count"],
+                "total": res["total"],
+                "limit": res["limit"],
+                "truncated": res["truncated"],
+                "scope_id": res["scope_id"],
+            },
+            "awaiting_confirm": None,
+        }
+        obj_json = _json.dumps(wrapped, ensure_ascii=False)
+        text_json = _json.dumps(obj_json, ensure_ascii=False)
+        frame = (
+            '{"jsonrpc":"2.0","id":1,"result":{'
+            f'"content":[{{"type":"text","text":{text_json}}}],'
+            f'"structuredContent":{obj_json},"isError":false}}}}'
+        )
+        assert len(frame.encode("utf-8")) <= 10_240
+
+        # 2) 首条 10,200 B 绝不放行
+        oversized = [{"name": "甲" * 3400, "quantity": 999}]
+        res_over = BaseProvider._build_vocabulary_result(oversized, limit=80, scope_id="default")
+        assert res_over["success"] is True
+        assert res_over["terms"] == []
+        assert res_over["count"] == 0
 
     def test_base_provider_fallback_uses_search(self):
         _import_warehouse_mcp()
@@ -1847,25 +2147,34 @@ class TestMCPDomainVocabulary:
                     "success": True,
                     "total": 12,
                     "items": [
-                        {"name": "外接物料A", "current_stock": 5},
-                        {"name": "外接物料B", "current_stock": 3},
+                        {"name": "外接物料A", "current_stock": 5, "tenant_id": "T9", "warehouse_id": "W2"},
+                        {"name": "停用外接B", "current_stock": 100, "is_active": False},
+                        {"name": "归档外接C", "current_stock": 100, "status": "archived"},
+                        {"name": "跨仓外接D", "current_stock": 100, "warehouse_id": "W9"},
+                        {"name": "外接物料B", "current_stock": 3, "tenant_id": "T9", "warehouse_id": "W2"},
                     ],
                 }
 
-        p = _ExternalProvider({"api_base_url": "http://ext.invalid"})
+        p = _ExternalProvider({
+            "api_base_url": "http://ext.invalid",
+            "external_tenant_id": "T9",
+            "external_warehouse_id": "W2",
+        })
         res = p.get_domain_vocabulary(limit=2)
         assert res["success"] is True
         assert res["terms"] == ["外接物料A", "外接物料B"]
         assert res["total"] == 12
         assert res["truncated"] is True
+        assert res["scope_id"] == "ext:tT9:wW2"
 
-    def test_tool_does_not_call_face_guard_and_wraps_response(self, monkeypatch):
+    def test_tool_and_resources_enforce_face_guard(self, monkeypatch):
+        """Blocker 2：get_domain_vocabulary 与两个 Resource 都必须走 _enforce_face('query')。"""
         warehouse_mcp = _import_warehouse_mcp()
-        face_called = []
+        face_ops = []
 
-        def _boom(*a, **k):
-            face_called.append(True)
-            raise AssertionError("get_domain_vocabulary 不应触发人脸门禁")
+        def _allow(op, *a, **k):
+            face_ops.append(op)
+            return None, None
 
         class _StubProvider:
             def get_domain_vocabulary(self, limit=80):
@@ -1876,14 +2185,14 @@ class TestMCPDomainVocabulary:
                     "total": 2,
                     "limit": limit,
                     "truncated": False,
+                    "scope_id": "t1:w2",
                 }
 
-        monkeypatch.setattr(warehouse_mcp, "_enforce_face", _boom)
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", _allow)
         monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _StubProvider())
 
         fn = getattr(warehouse_mcp.get_domain_vocabulary, "fn", warehouse_mcp.get_domain_vocabulary)
         resp = asyncio.run(fn(limit=50))
-        assert not face_called
         assert resp["ok"] is True
         assert resp["executed"] is False
         assert resp["say_kind"] == "tell"
@@ -1893,19 +2202,41 @@ class TestMCPDomainVocabulary:
             "total": 2,
             "limit": 50,
             "truncated": False,
+            "scope_id": "t1:w2",
         }
 
-        # 同源 MCP resources 也能正常读出 JSON
         res_default = asyncio.run(warehouse_mcp.domain_vocabulary_resource.fn())
         parsed = _json.loads(res_default)
         assert parsed["ok"] is True
         assert parsed["terms"] == ["螺母 M4", "伺服电机 400W"]
         assert parsed["limit"] == 80
+        assert parsed["scope_id"] == "t1:w2"
 
         res_limited = asyncio.run(warehouse_mcp.domain_vocabulary_limited_resource.fn(limit=10))
         parsed_limited = _json.loads(res_limited)
         assert parsed_limited["ok"] is True
         assert parsed_limited["limit"] == 10
+        assert parsed_limited["scope_id"] == "t1:w2"
+        assert face_ops == ["query", "query", "query"]
+
+        # 门禁拒绝时：三个入口全部拒绝且不泄漏任何物料词条
+        monkeypatch.setattr(
+            warehouse_mcp,
+            "_enforce_face",
+            lambda op, *a, **k: (
+                {"success": False, "error": "face_auth_denied", "message": "需要人脸验证"},
+                None,
+            ),
+        )
+        denied_tool = asyncio.run(fn(limit=50))
+        assert denied_tool["ok"] is False
+        assert "terms" not in denied_tool["data"]
+        assert "螺母 M4" not in denied_tool["say"]
+
+        denied_r1 = _json.loads(asyncio.run(warehouse_mcp.domain_vocabulary_resource.fn()))
+        assert denied_r1["ok"] is False and denied_r1["terms"] == []
+        denied_r2 = _json.loads(asyncio.run(warehouse_mcp.domain_vocabulary_limited_resource.fn(limit=10)))
+        assert denied_r2["ok"] is False and denied_r2["terms"] == []
 
     def test_e2e_scoped_by_tenant_and_warehouse(self, monkeypatch, admin_client, default_warehouse_id):
         """真链路验证：仅返回当前租户/授权仓库内的启用物料，排除停用和跨仓物料。"""
@@ -1967,6 +2298,7 @@ class TestMCPDomainVocabulary:
 
         class _TestClientProvider(DefaultProvider):
             def __init__(self):
+                super().__init__({})
                 self.max_results = 10
 
             def http_get(self, path, params=None):
@@ -1976,6 +2308,7 @@ class TestMCPDomainVocabulary:
                 return r.json()
 
         monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _TestClientProvider())
+        monkeypatch.setattr(warehouse_mcp, "_enforce_face", lambda *a, **k: (None, None))
         try:
             fn = getattr(warehouse_mcp.get_domain_vocabulary, "fn", warehouse_mcp.get_domain_vocabulary)
             resp = asyncio.run(fn(limit=200))
@@ -1984,6 +2317,7 @@ class TestMCPDomainVocabulary:
             assert active_name in terms
             assert disabled_name not in terms
             assert other_tenant_name not in terms
+            assert resp["data"]["scope_id"].startswith("t1")
         finally:
             with eng.begin() as conn:
                 if mid_active is not None:

@@ -5,9 +5,9 @@
 ## 1. 三个标准 MCP 契约
 
 1. **领域热词提取：`get_domain_vocabulary(limit=80)`**
-   - 只读、幂等、不触发人脸门禁（`readOnlyHint: true`、`idempotentHint: true`、`openWorldHint: false`）。
-   - 同时提供同源只读 MCP Resource：`warehouse://vocabulary`（默认 Top 80）与 `warehouse://vocabulary/{limit}`。
-   - 按当前 API Key 绑定的租户/授权仓库提取去重后的启用物料名，活跃库存优先排序，供客户端做 ASR 热词偏置；**不耦合任何特定语音服务端（零 OVS 依赖）**。
+   - 只读、幂等、受查询人脸门禁保护（`_enforce_face("query")`；`readOnlyHint: true`、`idempotentHint: true`、`openWorldHint: false`）。
+   - 同时提供同源只读 MCP Resource：`warehouse://vocabulary`（默认 Top 80）与 `warehouse://vocabulary/{limit}`，同样受 `_enforce_face("query")` 保护。
+   - 按当前 API Key 绑定的租户/授权仓库提取去重后的启用物料名，活跃库存优先排序，返回 `scope_id` 供客户端分桶缓存，并按 FastMCP `content` + `structuredContent` 双份 JSON-RPC 帧 `<= 10240 B` 严格截断；**不耦合任何特定语音服务端（零 OVS 依赖）**。
 2. **多候选歧义选单：`say_kind="ask"` + `data.candidates`**
    - 当名称或短型号（如 `M4`）命中多个相近物料且分差不足时，返回 `ok: false`、`executed: false`、`say_kind: "ask"`，绝不盲目扣减库存。
    - `data.candidates` 返回最多前 3 项，字段为 `name`（优先取真实物料名 `canonical_name`，避免把 SKU 重复当名字展示）、`sku`、`spec`、`score`、`stock`，供 Watcher 触屏/旋钮直接展示选单，用户选中后按确定名称/编码重试即可确定性执行。

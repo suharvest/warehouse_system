@@ -73,6 +73,7 @@ from models import (
     RoleName, RecordType,
 )
 from fuzzy_match import FuzzyMatcher
+from spoken_itn import apply_spoken_itn
 from sqlalchemy import select, and_, or_, insert, update, delete, case, text, false
 from sqlalchemy.exc import IntegrityError, OperationalError
 from db import get_engine
@@ -3889,6 +3890,7 @@ def _search_operators(cursor, q, fuzzy, fmt, page, page_size, scope_filter='', s
 @app.get("/api/materials/all", response_model=List[MaterialItem])
 def get_all_materials(
     warehouse_id: Optional[int] = Query(None, description="仓库ID"),
+    limit: Optional[int] = Query(None, ge=1, le=5000, description="最多返回条数（活跃库存优先）"),
     current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ))
 ):
     """获取所有库存（兼容旧API）— Phase 2e: SA Core read."""
@@ -3910,7 +3912,15 @@ def get_all_materials(
         _t_materials.c.name, _t_materials.c.sku, _t_materials.c.category,
         qty_col, _t_materials.c.unit, _t_materials.c.safe_stock,
         _t_materials.c.location, _t_materials.c.is_disabled,
-    ).select_from(j_all).where(and_(*preds)).order_by(_t_materials.c.name.asc())
+    ).select_from(j_all).where(and_(*preds))
+    if limit is not None:
+        stmt = stmt.order_by(
+            case((_sa_func.coalesce(batch_sum.c.qty, 0) > 0, 0), else_=1).asc(),
+            _sa_func.coalesce(batch_sum.c.qty, 0).desc(),
+            _t_materials.c.name.asc(),
+        ).limit(limit)
+    else:
+        stmt = stmt.order_by(_t_materials.c.name.asc())
     with get_engine().connect() as sa_conn:
         rows = sa_conn.execute(stmt).fetchall()
 
@@ -4880,6 +4890,48 @@ def _disambiguate_rows_by_variant(rows, wh_id, variant):
     return None, None
 
 
+def _lookup_material_exact_with_itn_conflict(sa_conn, product_name: str, m_scope, cols):
+    """字面精确优先 + ITN 冲突检测。
+
+    1. 先用原始字面输入查精确 SQL 命中（A）。
+    2. 若字面命中非空且 ITN 改写后字符串不同，再查 ITN 精确命中（B）。
+    3. 若 B 存在与 A 不同的物料 ID，返回合并去重后的 [A, B]，由调用方强制返回
+       ``ambiguous_name``，绝不静默挑其中一个扣库存。
+    """
+    literal_rows = sa_conn.execute(
+        select(*cols).where(
+            and_(
+                or_(_t_materials.c.name == product_name, _t_materials.c.sku == product_name),
+                _t_materials.c.is_disabled == 0,
+                *m_scope,
+            )
+        )
+    ).fetchall()
+    if not literal_rows:
+        return [], False
+    itn_name = apply_spoken_itn(product_name)
+    if not itn_name or itn_name == product_name:
+        return list(literal_rows), False
+    itn_rows = sa_conn.execute(
+        select(*cols).where(
+            and_(
+                or_(_t_materials.c.name == itn_name, _t_materials.c.sku == itn_name),
+                _t_materials.c.is_disabled == 0,
+                *m_scope,
+            )
+        )
+    ).fetchall()
+    seen_ids = {r.id for r in literal_rows}
+    merged = list(literal_rows)
+    has_conflict = False
+    for r in itn_rows:
+        if r.id not in seen_ids:
+            seen_ids.add(r.id)
+            merged.append(r)
+            has_conflict = True
+    return merged, has_conflict
+
+
 def _ambiguous_name_candidates(rows, wh_id):
     """同名多行的候选列表（带 sku 与各自的 active variants，供语音端播报规格）。"""
     return [
@@ -4944,23 +4996,19 @@ async def stock_in(
 
     m_scope = build_authorized_scope_predicates(_t_materials, current_user, wh_id)
 
-    # 查询产品（先精确匹配，按仓库过滤；排除已禁用物料）
+    # 查询产品（字面精确优先 + ITN 冲突检测，按仓库过滤；排除已禁用物料）
     normalized_variant = None
     with get_engine().connect() as sa_conn:
-        exact_rows = sa_conn.execute(
-            select(_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
-                   _t_materials.c.unit).where(
-                and_(
-                    or_(_t_materials.c.name == product_name, _t_materials.c.sku == product_name),
-                    _t_materials.c.is_disabled == 0,
-                    *m_scope,
-                )
-            )
-        ).fetchall()
+        exact_rows, itn_conflict = _lookup_material_exact_with_itn_conflict(
+            sa_conn,
+            product_name,
+            m_scope,
+            (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku, _t_materials.c.unit),
+        )
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
-        # 同名多行：若带 variant，逐行做规格归一，恰好一行命中则选定；否则请用户澄清
-        if request.variant:
+        # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清
+        if not itn_conflict and request.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
                 exact_rows, wh_id, request.variant)
         if row is None:
@@ -4968,8 +5016,13 @@ async def stock_in(
             return StockInResponse(
                 success=False,
                 error="ambiguous_name",
-                message=f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
-                        f"{_fmt_ambiguous_names(cand)}。请提供规格以区分",
+                message=(
+                    f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
+                    f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
+                    if itn_conflict
+                    else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
+                         f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
+                ),
                 candidates=cand,
             )
     if row and row.name != product_name:
@@ -5171,25 +5224,22 @@ async def stock_out(
 
     normalized_variant = None
     with get_engine().connect() as sa_conn:
-        exact_rows = sa_conn.execute(
-            select(
+        exact_rows, itn_conflict = _lookup_material_exact_with_itn_conflict(
+            sa_conn,
+            product_name,
+            m_scope,
+            (
                 _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
                 _t_materials.c.unit, _t_materials.c.safe_stock,
-            ).where(
-                and_(
-                    or_(_t_materials.c.name == product_name, _t_materials.c.sku == product_name),
-                    _t_materials.c.is_disabled == 0,
-                    *m_scope,
-                )
-            )
-        ).fetchall()
+            ),
+        )
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
-        # 同名多行：若带 variant，逐行做规格归一，恰好一行命中则选定；否则请用户澄清
-        if stock_data.variant:
+        # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定
+        if not itn_conflict and stock_data.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
                 exact_rows, wh_id, stock_data.variant)
-        if row is None and stock_data.batch_no:
+        if not itn_conflict and row is None and stock_data.batch_no:
             # 带 batch_no 时批次已能唯一定位物料：批次归属恰是同名行之一 → 选定该行
             with get_engine().connect() as sa_conn:
                 bn_row = sa_conn.execute(
@@ -5203,8 +5253,13 @@ async def stock_out(
             cand = _ambiguous_name_candidates(exact_rows, wh_id)
             return StockOutResponse(
                 success=False, error="ambiguous_name",
-                message=f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
-                        f"{_fmt_ambiguous_names(cand)}。请提供规格以区分",
+                message=(
+                    f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
+                    f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
+                    if itn_conflict
+                    else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
+                         f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
+                ),
                 candidates=cand,
             )
     if row and row.name != product_name:

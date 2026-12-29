@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 from datetime import datetime, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -41,6 +43,10 @@ def _resolve_mcp_timezone() -> tuple[tzinfo, str | None]:
             continue
     return _utc_tz(), None
 
+
+# DefaultProvider 领域词表短 TTL 缓存（按 (tenant_id, warehouse_id) 分桶，实例级隔离）。
+_VOCAB_CACHE_TTL_SEC = 30.0
+_VOCAB_FETCH_CAP = 1000
 # Cloud WS gateway (watcher-agent-api.seeed.cc) caps inbound frames around 13 KB.
 # Trim per-tool responses to a safer threshold so a single big result can't kill
 # the WebSocket with 1009. Critical for `search` with include_batches=True.
@@ -163,6 +169,11 @@ class DefaultProvider(BaseProvider):
             }
         super().__init__(config)
         self.max_results = int(config.get("max_results", 10))
+        self._vocab_lock = threading.Lock()
+        self._vocab_cache: dict[tuple, tuple[float, list]] = {}
+        self._scope_resolved = False
+        self._scope_tenant_id = config.get("tenant_id")
+        self._scope_warehouse_id = config.get("warehouse_id")
 
     def get_auth_headers(self) -> dict:
         headers = super().get_auth_headers()
@@ -200,22 +211,35 @@ class DefaultProvider(BaseProvider):
             sku = (c.get("extra") or {}).get("sku", "")
             return f"{disp_name}（SKU: {sku}）" if sku and sku != disp_name else disp_name
 
-        # 精确查询成功时，仍需检查是否存在同名多条（精确匹配只返回第一条）
+        # 精确查询成功时，仍需检查是否存在同名多条或字面/ITN 冲突（精确匹配只返回第一条）
         if "error" not in data:
             resolve_result = self.http_get(
                 "/fuzzy-match", params={"q": product_name, "entity_type": "material"}
             )
             candidates = resolve_result.get("candidates", [])
-            # 同名多条：所有候选都与查询词完全一致 → 需要用户澄清
-            exact_same = [c for c in candidates if c.get("name") == product_name]
+            exact_same = []
+            seen_ids = set()
+            for c in candidates:
+                is_exact_or_itn = (
+                    c.get("name") == product_name
+                    or (c.get("extra") or {}).get("canonical_name") == product_name
+                    or float(c.get("score") or 0) >= 100.0
+                )
+                if not is_exact_or_itn:
+                    continue
+                eid = c.get("entity_id")
+                key = eid if eid is not None else c.get("name")
+                if key not in seen_ids:
+                    seen_ids.add(key)
+                    exact_same.append(c)
             if not resolve_result.get("confident") and len(exact_same) > 1:
                 items = "、".join(_fmt(c) for c in exact_same[:6])
                 return {
                     "success": False,
-                    "error": f"找到 {len(exact_same)} 个同名产品",
+                    "error": "ambiguous_name",
                     "candidates": exact_same[:6],
                     "message": (
-                        f"'{product_name}' 在系统中有 {len(exact_same)} 个同名产品：{items}。"
+                        f"'{product_name}' 在系统中有 {len(exact_same)} 个同名或规格冲突产品：{items}。"
                         "请告知需要查询哪个（可指定规格或 SKU）"
                     ),
                 }
@@ -392,7 +416,10 @@ class DefaultProvider(BaseProvider):
         if actual_operator:
             payload["actual_operator"] = actual_operator
 
-        return self.http_post("/materials/stock-in", payload)
+        resp = self.http_post("/materials/stock-in", payload)
+        if isinstance(resp, dict) and resp.get("success"):
+            self._invalidate_vocab_cache()
+        return resp
 
     def stock_out(self, product_name, quantity, reason_category, reason_note,
                   operator, fuzzy, variant=None, location=None,
@@ -418,7 +445,10 @@ class DefaultProvider(BaseProvider):
             payload["allow_partial_fallback"] = True
         if actual_operator:
             payload["actual_operator"] = actual_operator
-        return self.http_post("/materials/stock-out", payload)
+        resp = self.http_post("/materials/stock-out", payload)
+        if isinstance(resp, dict) and resp.get("success"):
+            self._invalidate_vocab_cache()
+        return resp
 
     def search(self, query, entity_type, category, status, contact_type, fuzzy,
                include_batches=False, max_results=0):
@@ -553,20 +583,79 @@ class DefaultProvider(BaseProvider):
             payload["product_name"] = product_name
         return self.http_post("/materials/batches/move-location", payload)
 
+    def _invalidate_vocab_cache(self) -> None:
+        lock = getattr(self, "_vocab_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._vocab_cache.clear()
+
+    def _resolve_vocab_scope(self) -> tuple:
+        """解析当前会话的 (tenant_id, warehouse_id, scope_id)，按实例缓存一次。"""
+        with self._vocab_lock:
+            if not self._scope_resolved:
+                tid = self._scope_tenant_id
+                wh_id = self._scope_warehouse_id
+                if tid is None:
+                    me = self.http_get("/auth/me")
+                    if isinstance(me, dict) and "error" not in me:
+                        tid = me.get("tenant_id")
+                if wh_id is None:
+                    wh_resp = self.http_get("/auth/warehouses")
+                    if isinstance(wh_resp, dict) and isinstance(wh_resp.get("warehouses"), list):
+                        whs = wh_resp["warehouses"]
+                        if whs:
+                            default_wh = next((w for w in whs if w.get("is_default")), None)
+                            if default_wh is not None:
+                                wh_id = default_wh.get("id")
+                            elif len(whs) == 1:
+                                wh_id = whs[0].get("id")
+                self._scope_tenant_id = tid
+                self._scope_warehouse_id = wh_id
+                self._scope_resolved = True
+            tid = self._scope_tenant_id
+            wh_id = self._scope_warehouse_id
+        scope_id = self._format_scope_id(tid, wh_id)
+        return tid, wh_id, scope_id
+
     def get_domain_vocabulary(self, limit: int = BaseProvider.DEFAULT_VOCABULARY_LIMIT) -> dict:
-        """从当前租户/仓库作用域提取去重物料词表（只读，按库存活跃度优先截断）。"""
+        """从当前租户/仓库作用域提取去重物料词表（只读，短 TTL 缓存，受限查询）。"""
         eff_limit = self._normalize_vocab_limit(limit)
-        data = self.http_get("/materials/all")
-        if isinstance(data, dict):
-            return {
-                "success": False,
-                "error": data.get("error", "vocabulary_fetch_failed"),
-                "message": data.get("message") or f"获取领域词表失败: {data.get('error', '')}",
-            }
-        if not isinstance(data, list):
-            return {
-                "success": False,
-                "error": "invalid_vocabulary_response",
-                "message": "获取领域词表失败：后端返回格式异常",
-            }
-        return self._build_vocabulary_result(data, eff_limit)
+        tid, wh_id, scope_id = self._resolve_vocab_scope()
+        cache_key = (tid, wh_id)
+        now = time.monotonic()
+
+        cached_items = None
+        with self._vocab_lock:
+            entry = self._vocab_cache.get(cache_key)
+            if entry is not None and (now - entry[0]) < _VOCAB_CACHE_TTL_SEC:
+                cached_items = entry[1]
+
+        if cached_items is None:
+            params: dict = {"limit": _VOCAB_FETCH_CAP}
+            if wh_id is not None:
+                params["warehouse_id"] = wh_id
+            data = self.http_get("/materials/all", params=params)
+            if isinstance(data, dict):
+                return {
+                    "success": False,
+                    "error": data.get("error", "vocabulary_fetch_failed"),
+                    "message": data.get("message") or f"获取领域词表失败: {data.get('error', '')}",
+                }
+            if not isinstance(data, list):
+                return {
+                    "success": False,
+                    "error": "invalid_vocabulary_response",
+                    "message": "获取领域词表失败：后端返回格式异常",
+                }
+            cached_items = data
+            with self._vocab_lock:
+                self._vocab_cache[cache_key] = (now, cached_items)
+
+        return self._build_vocabulary_result(
+            cached_items,
+            eff_limit,
+            scope_id=scope_id,
+            expected_tenant_id=tid,
+            expected_warehouse_id=wh_id,
+        )

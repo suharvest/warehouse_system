@@ -123,7 +123,7 @@ _config = load_config()
 # 确保能找到 providers 包（直接运行 warehouse_mcp.py 时需要）
 sys.path.insert(0, os.path.dirname(__file__))
 from providers import load_provider  # noqa: E402
-from providers.normalize import configure_synonyms, normalize_query  # noqa: E402
+from providers.normalize import configure_synonyms, normalize_query_literal  # noqa: E402
 
 # ASR 同音/误听词表走配置（config.yml 的 asr_synonyms），缺省空表 ——
 # 同音错法跟声学模型和口音绑定，不同现场不一样，不该硬编码在代码里。
@@ -529,12 +529,15 @@ _RULES_FOOTER = """\
 _WRITE_OPS = {"stock_in", "stock_out", "move_batch_location"}
 
 
-def _fmt_candidate_say(c: dict) -> str:
-    """歧义候选的播报文案：优先 名称（规格），无规格用 名称（SKU），再拼库存。"""
+def _fmt_candidate_say(c: dict, *, include_sku_with_spec: bool = False) -> str:
+    """歧义候选的播报文案：有规格时优先播报规格，无规格用 SKU；
+    仅当多个候选在 (name, spec) 上撞名时额外附带 SKU 以便确定性重试。"""
     n = c.get("name", "")
     spec = c.get("spec") or ""
     sku = c.get("sku") or ""
-    if spec:
+    if spec and include_sku_with_spec and sku and sku != n:
+        n += f"（{spec}，{sku}）"
+    elif spec:
         n += f"（{spec}）"
     elif sku and sku != n:
         n += f"（{sku}）"
@@ -542,6 +545,21 @@ def _fmt_candidate_say(c: dict) -> str:
     if stock is not None:
         n += f"库存{stock}"
     return n
+
+
+def _fmt_candidates_say(candidates: list[dict]) -> str:
+    """批量格式化候选播报：若存在 (name, spec) 撞名，自动对撞名项附带 SKU。"""
+    counts: dict[tuple[str, str], int] = {}
+    for c in candidates:
+        key = (c.get("name", ""), c.get("spec") or "")
+        counts[key] = counts.get(key, 0) + 1
+    return "、".join(
+        _fmt_candidate_say(
+            c,
+            include_sku_with_spec=counts.get((c.get("name", ""), c.get("spec") or ""), 0) > 1,
+        )
+        for c in candidates
+    )
 
 
 def _clarify_tail(shown: int, total: int) -> str:
@@ -625,12 +643,15 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             # SKU / name+variant 组合索引条目的 c["name"] 可能是纯 SKU（如 "ELC-CM4"），
             # 优先取 extra.canonical_name 展示真实物料名，避免播报成 "ELC-CM4（ELC-CM4）"。
             name = extra.get("canonical_name") or c.get("name", "")
+            raw_stock = c.get("stock")
+            if raw_stock is None:
+                raw_stock = extra.get("stock")
             out.append({
                 "name": name,
                 "sku": extra.get("sku", "") or c.get("sku", ""),
                 "spec": spec or "",
                 "score": c.get("score"),
-                "stock": c.get("stock") or extra.get("stock"),
+                "stock": raw_stock,
             })
         return out
 
@@ -684,7 +705,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             if candidates:
                 data["candidates"] = candidates
             if err in ("ambiguous_name", "location_ambiguous", "variant_ambiguous"):
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = ("我不确定你说的是哪一个，候选有："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
                 say_kind = "ask"
@@ -732,7 +753,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             if candidates:
                 data["candidates"] = candidates
             if err == "variant_ambiguous" and candidates:
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = (
                     f"库里已有相近规格：{names}。"
                     f"你要的是其中一个已有规格，还是新建规格？"
@@ -741,7 +762,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 say_kind = "ask"
                 awaiting_confirm = {"patch": {"allow_new_variant": True}}
             elif candidates:
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = ("我不确定你说的是哪一个，候选有："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
                 say_kind = "ask"
@@ -843,7 +864,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             candidates = _candidates()
             if candidates:
                 data["candidates"] = candidates
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = ("找到多个相似产品："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
                 say_kind = "ask"
@@ -854,9 +875,12 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         total = int(resp.get("total") or 0)
         items = []
         for item in (resp.get("items") or [])[:5]:
+            raw_qty = item.get("current_stock")
+            if raw_qty is None:
+                raw_qty = item.get("quantity")
             items.append({
                 "name": item.get("name") or item.get("material_name") or item.get("display_name"),
-                "qty": item.get("current_stock") or item.get("quantity"),
+                "qty": raw_qty,
                 "unit": item.get("unit"),
             })
         data = {"total": total, "items": items}
@@ -874,13 +898,20 @@ def _wrap_response(operation: str, resp: dict) -> dict:
     elif operation == "resolve_name":
         if resp.get("confident") and resp.get("best_match"):
             best = resp["best_match"]
-            best_name = (best.get("extra") or {}).get("canonical_name") or best.get("name", "")
+            extra = best.get("extra") or {}
+            best_name = extra.get("canonical_name") or best.get("name", "")
+            best_sku = extra.get("sku") or best.get("sku") or ""
+            best_spec = extra.get("variant") or "/".join(extra.get("variants") or [])
             say = f"我识别为{best_name}。"
             data = {"name": best_name}
+            if best_sku:
+                data["sku"] = best_sku
+            if best_spec:
+                data["spec"] = best_spec
         elif resp.get("candidates"):
             candidates = _candidates()
             data["candidates"] = candidates
-            names = "、".join(_fmt_candidate_say(c) for c in candidates)
+            names = _fmt_candidates_say(candidates)
             say = ("我不确定你说的是哪一个，候选有："
                    f"{names}{_clarify_tail(len(candidates), _cand_total())}")
             say_kind = "ask"
@@ -979,6 +1010,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             total = int(resp.get("total") if resp.get("total") is not None else len(terms))
             limit_val = int(resp.get("limit") or len(terms))
             truncated = bool(resp.get("truncated", len(terms) < total))
+            scope_id = str(resp.get("scope_id") or "default")
             say = f"已获取领域词表，共{total}条，返回{len(terms)}条。"
             data = {
                 "terms": terms,
@@ -986,6 +1018,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 "total": total,
                 "limit": limit_val,
                 "truncated": truncated,
+                "scope_id": scope_id,
             }
         else:
             say = _fail_text("领域词表获取失败。")
@@ -1063,7 +1096,9 @@ def _normalize_query_args(*param_names: str):
                 if name not in bound.arguments:
                     continue
                 old = bound.arguments[name]
-                new = normalize_query(old)
+                # 非破坏性字面规整：严禁在精确 SQL 查询前执行单位/英文型号 ITN，
+                # 避免误改真实物料名（如 "三安光电" / "nut four"）或 batch_no / new_location。
+                new = normalize_query_literal(old)
                 if new != old:
                     bound.arguments[name] = new
                     changed.append(f"{name}: {old!r} -> {new!r}")
@@ -1366,10 +1401,26 @@ def _fetch_domain_vocabulary(limit: int = 80) -> dict:
 @_antihallucination("get_domain_vocabulary")
 def get_domain_vocabulary(limit: int = 80) -> dict:
     """只读：返回当前仓库去重物料词表（供客户端 ASR 热词偏置，非库存查询工具）。"""
+    blocked, _ = _enforce_face("query")
+    if blocked is not None:
+        return blocked
     return _fetch_domain_vocabulary(limit=limit)
 
 
 def _domain_vocabulary_resource_payload(limit: int = 80) -> dict:
+    blocked, _ = _enforce_face("query")
+    if blocked is not None:
+        return {
+            "ok": False,
+            "terms": [],
+            "count": 0,
+            "total": 0,
+            "limit": limit,
+            "truncated": False,
+            "scope_id": "default",
+            "error": blocked.get("error", "face_auth_denied"),
+            "message": blocked.get("message", "人脸验证未通过，拒绝导出领域词表"),
+        }
     raw = _fetch_domain_vocabulary(limit=limit)
     if not isinstance(raw, dict) or not raw.get("success"):
         return {
@@ -1379,6 +1430,7 @@ def _domain_vocabulary_resource_payload(limit: int = 80) -> dict:
             "total": 0,
             "limit": limit,
             "truncated": False,
+            "scope_id": "default",
             "error": (raw.get("error") if isinstance(raw, dict) else "vocabulary_fetch_failed"),
             "message": (raw.get("message") if isinstance(raw, dict) else "领域词表获取失败"),
         }
@@ -1392,6 +1444,7 @@ def _domain_vocabulary_resource_payload(limit: int = 80) -> dict:
         "total": total,
         "limit": eff_limit,
         "truncated": bool(raw.get("truncated", len(terms) < total)),
+        "scope_id": str(raw.get("scope_id") or "default"),
     }
 
 

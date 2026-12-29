@@ -22,6 +22,7 @@ from providers.normalize import (  # noqa: E402
     cn_digits_to_arabic,
     fullwidth_to_halfwidth,
     normalize_query,
+    normalize_query_literal,
     strip_query_prefix,
 )
 
@@ -77,8 +78,14 @@ class TestSpokenSpecNormalization:
         ("开关电源 二十四伏五安", "开关电源 24V 5A"),
         ("三点三伏", "3.3V"),
         ("五安培", "5A"),
-        ("八路继电器", "8路继电器"),
-        ("五米线缆", "5m线缆"),
+        ("十千瓦", "10kW"),
+        ("三千瓦", "3kW"),
+        ("一点五千瓦", "1.5kW"),
+        ("三千五百瓦", "3500W"),
+        ("八路", "8路"),
+        ("八路 继电器", "8路 继电器"),
+        ("五米", "5m"),
+        ("五米 线缆", "5m 线缆"),
         # NxM 乘积（必须在字母+数字之前执行，防止 x零七 被提前切分）
         ("四x零七十五", "4x0.75"),
         ("四X零七十五", "4x0.75"),
@@ -105,9 +112,19 @@ class TestSpokenSpecNormalization:
         "10-8四通",
         "A-三十五个",
         "X二十个",
+        # Blocker 1.1: 中文单字单位紧跟汉字是词素而非物理单位
+        "三安光电",
+        "九安医疗",
+        "五瓦楞纸箱",
+        "一安装支架",
+        "一米白色胶带",
+        "三伏贴",
+        "八路继电器",
+        "五米线缆",
     ])
     def test_does_not_corrupt_ordinary_names_or_counts(self, src):
         assert cn_digits_to_arabic(src) == src
+        assert normalize_query(src) == src
 
     @pytest.mark.parametrize("src", [
         "M四", "CM四", "四百瓦", "二十四伏五安", "四x零七十五",
@@ -130,7 +147,9 @@ class TestEnglishSpokenSpecNormalization:
         ("M Four by Twelve", "M4x12"),
         ("M Four x Twelve", "M4x12"),
         ("M4 by 12", "M4x12"),
-        ("four by twelve", "4x12"),
+        ("4 by 0.75", "4x0.75"),
+        ("four by zero point seven five", "4x0.75"),
+        ("four x twelve", "4x12"),
         ("E Three Z", "E3Z"),
         ("E Three A", "E3A"),
         ("SHT Thirty", "SHT30"),
@@ -199,10 +218,33 @@ class TestEnglishSpokenSpecNormalization:
         "5 a day",
         "give me five a day",
         "16 g",
+        # Blocker 1.2: 非法英文复合数词语法绝不相加
+        "twenty thirty watts",
+        "twenty twelve volts",
+        "ten ten amps",
+        "one hundred hundred watts",
+        # Blocker 1.3: 普通英文名词前缀与习语绝不改写
+        "nut four",
+        "bolt ten",
+        "size six",
+        "one by one",
+        "two by two",
+        "four by twelve",
+        "NUT FOUR",
+        "SIZE SIX",
+        "ONE BY ONE",
     ])
     def test_does_not_corrupt_ordinary_english(self, src):
         assert cn_digits_to_arabic(src) == src
         assert normalize_query(src) == src
+
+    @pytest.mark.parametrize("src", [
+        "三安光电", "M Four", "M-four", "四百瓦", "十千瓦",
+        "twenty thirty watts", "nut four", "bolt ten", "size six", "one by one",
+    ])
+    def test_literal_entry_is_non_destructive(self, src):
+        """MCP 入口默认走非破坏性 normalize_query_literal，严禁在精确 SQL 前改写输入。"""
+        assert normalize_query_literal(src) == src
 
     @pytest.mark.parametrize("src", [
         "M Four", "M-four", "CM Four", "M Four by Twelve", "M Four x Twelve",
@@ -347,6 +389,10 @@ class TestConsistencyWithFuzzyMatch:
             "四x零七十五", "四x零点七五", "四x零零五", "三x一点五", "四x十二",
             "螺母 M四", "罗姆M四", "伺服电机 四百瓦", "拖链电缆 四x零七十五",
             "开关电源 二十四伏五安", "10-8四通", "X二十个",
+            "三安光电", "九安医疗", "五瓦楞纸箱", "一安装支架", "一米白色胶带",
+            "三伏贴", "十千瓦", "三千瓦", "一点五千瓦", "三千五百瓦",
+            "twenty thirty watts", "nut four", "bolt ten", "size six", "one by one",
+            "4 by 0.75", "four by zero point seven five",
             "M Four", "M-four", "CM Four", "M Four by Twelve", "M Four x Twelve",
             "E Three Z", "E Three A", "SHT Thirty", "Cat Six",
             "Sixteen G", "Sixteen GB", "F One dash Zero Two", "F One Oh Two",

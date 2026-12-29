@@ -469,3 +469,59 @@ class TestSpokenSpecFuzzyResolution:
                     conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
                 if isolated_wh is not None:
                     conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))
+
+    def test_literal_and_itn_conflict_and_non_corruption(self, admin_client):
+        """Blocker 1 回归：汉语词素/非法复合数词/英文名词不误改；
+        字面 'M四' 与 ITN 'M4' 并存时必须判 confident=False。"""
+        from db import get_engine
+        from metadata import materials as _t_materials, warehouses as _t_warehouses
+
+        tag = uuid.uuid4().hex[:6]
+        catalog = [
+            ("三安光电", f"SA-OPT-{tag}"),
+            ("3A光电", f"A3-OPT-{tag}"),
+            ("M四", f"LIT-M4CN-{tag}"),
+            ("M4", f"ITN-M4-{tag}"),
+            ("伺服电机 10kW", f"KW-10-{tag}"),
+        ]
+        eng = get_engine()
+        seeded_ids = []
+        isolated_wh = None
+        try:
+            with eng.begin() as conn:
+                isolated_wh = conn.execute(_t_warehouses.insert().values(
+                    slug=f"itn-safe-{tag}", name=f"ITN安全仓-{tag}",
+                    is_default=0, is_disabled=0, tenant_id=1,
+                )).inserted_primary_key[0]
+                for name, sku in catalog:
+                    mid = conn.execute(_t_materials.insert().values(
+                        name=name, sku=sku, category="T", quantity=0,
+                        unit="pcs", safe_stock=0, location="",
+                        warehouse_id=isolated_wh, tenant_id=1, is_disabled=0,
+                    )).inserted_primary_key[0]
+                    seeded_ids.append(mid)
+
+            matcher = _fresh_matcher()
+            matcher.invalidate_cache(entity_type="material")
+
+            # 三安光电 必须精确命中自己，绝不与 3A光电 混淆
+            sa = matcher.resolve("三安光电", entity_type="material", warehouse_id=isolated_wh)
+            assert sa["confident"] is True
+            assert sa["best_match"]["name"] == "三安光电"
+
+            # M四 与 M4 并存时必须返回非 confident 供人工澄清
+            m4_conflict = matcher.resolve("M四", entity_type="material", warehouse_id=isolated_wh)
+            assert m4_conflict["confident"] is False
+            cnames = {c["extra"]["canonical_name"] for c in m4_conflict["candidates"]}
+            assert {"M四", "M4"}.issubset(cnames)
+
+            # 十千瓦 正确归一为 10kW（非 1010W）
+            kw = matcher.resolve("伺服电机 十千瓦", entity_type="material", warehouse_id=isolated_wh)
+            assert kw["confident"] is True
+            assert kw["best_match"]["name"] == "伺服电机 10kW"
+        finally:
+            with eng.begin() as conn:
+                if seeded_ids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
+                if isolated_wh is not None:
+                    conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))

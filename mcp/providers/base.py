@@ -476,7 +476,12 @@ class BaseProvider(ABC):
     # 架构红线：warehouse_system 仅提供只读词表能力，绝不感知或直连任何 OVS / ASR 服务。
     DEFAULT_VOCABULARY_LIMIT = 80
     MAX_VOCABULARY_LIMIT = 500
-    VOCABULARY_BUDGET_BYTES = 10_000
+    MAX_VOCABULARY_TERM_BYTES = 120
+    # FastMCP 同时把返回值序列化进 content[0].text（JSON 字符串再转义一次）和
+    # structuredContent 两份字段，云端 WS 帧上限约 13KB；严格按双份完整 JSON-RPC 帧 <= 10240 B 截断。
+    VOCABULARY_FRAME_BUDGET_BYTES = 10_240
+    # 兼容旧引用：单份 payload 预算约为总帧减去信封开销后的不到一半。
+    VOCABULARY_BUDGET_BYTES = 4_400
 
     @classmethod
     def _normalize_vocab_limit(cls, limit: int | None) -> int:
@@ -490,18 +495,73 @@ class BaseProvider(ABC):
             return cls.DEFAULT_VOCABULARY_LIMIT
         return min(val, cls.MAX_VOCABULARY_LIMIT)
 
+    @staticmethod
+    def _format_scope_id(tenant_id=None, warehouse_id=None, prefix: str = "") -> str:
+        t_part = str(tenant_id).strip() if tenant_id is not None and str(tenant_id).strip() != "" else ""
+        w_part = str(warehouse_id).strip() if warehouse_id is not None and str(warehouse_id).strip() != "" else ""
+        if not t_part and not w_part:
+            return "default"
+        parts = []
+        if prefix:
+            parts.append(prefix)
+        if t_part:
+            parts.append(f"t{t_part}")
+        if w_part:
+            parts.append(f"w{w_part}")
+        return ":".join(parts)
+
     @classmethod
-    def _build_vocabulary_result(cls, items: list, limit: int) -> dict:
-        """从物料记录提取去重词表，按活跃库存优先 + 数量/名称确定性排序，并受 limit 与字节预算双重约束。"""
+    def _estimate_mcp_frame_bytes(cls, payload: dict) -> int:
+        """估算 FastMCP 双份序列化（content[0].text + structuredContent）后的保守 JSON-RPC 帧字节数。"""
+        obj_json = json.dumps(payload, ensure_ascii=False)
+        text_json = json.dumps(obj_json, ensure_ascii=False)
+        frame = (
+            '{"jsonrpc":"2.0","id":999999,"result":{'
+            f'"content":[{{"type":"text","text":{text_json}}}],'
+            f'"structuredContent":{obj_json},"isError":false}}}}'
+        )
+        return len(frame.encode("utf-8"))
+
+    @staticmethod
+    def _is_inactive_vocab_item(item: dict) -> bool:
+        if item.get("is_disabled"):
+            return True
+        if item.get("is_active") is False:
+            return True
+        status = str(item.get("status") or "").strip().lower()
+        return status in ("inactive", "disabled", "archived")
+
+    @classmethod
+    def _build_vocabulary_result(
+        cls,
+        items: list,
+        limit: int,
+        *,
+        scope_id: str = "default",
+        expected_tenant_id=None,
+        expected_warehouse_id=None,
+    ) -> dict:
+        """从物料记录提取去重词表，按活跃库存优先 + 数量/名称确定性排序，
+        并受单条 UTF-8 字节上限、limit 与 FastMCP 双份 JSON-RPC 帧 10240 B 预算约束。"""
         stats: dict[str, list[int]] = {}  # term -> [occurrences, total_qty]
         for item in items or []:
             if not isinstance(item, dict):
                 continue
+            if cls._is_inactive_vocab_item(item):
+                continue
+            if expected_tenant_id is not None and item.get("tenant_id") is not None:
+                if str(item.get("tenant_id")) != str(expected_tenant_id):
+                    continue
+            if expected_warehouse_id is not None and item.get("warehouse_id") is not None:
+                if str(item.get("warehouse_id")) != str(expected_warehouse_id):
+                    continue
             raw_name = item.get("name") or item.get("material_name")
             if not isinstance(raw_name, str):
                 continue
             term = raw_name.strip()
             if not term:
+                continue
+            if len(term.encode("utf-8")) > cls.MAX_VOCABULARY_TERM_BYTES:
                 continue
             raw_qty = item.get("quantity")
             if raw_qty is None:
@@ -522,15 +582,31 @@ class BaseProvider(ABC):
             key=lambda kv: (-(1 if kv[1][1] > 0 else 0), -kv[1][0], -kv[1][1], kv[0]),
         )
         total_unique = len(ranked)
+        eff_scope = scope_id or "default"
 
         selected: list[str] = []
-        used_bytes = 2  # JSON array brackets "[]"
+        # 按 FastMCP _wrap_response 对外包络（ok/executed/say/say_kind/data/awaiting_confirm）
+        # 逐条验证双份序列化总帧字节，不对第 1 条开特例。
         for term, _ in ranked[:limit]:
-            term_bytes = len(json.dumps(term, ensure_ascii=False).encode("utf-8")) + 2
-            if selected and used_bytes + term_bytes > cls.VOCABULARY_BUDGET_BYTES:
+            candidate = selected + [term]
+            wrapped_estimate = {
+                "ok": True,
+                "executed": False,
+                "say": f"已获取领域词表，共{total_unique}条，返回{len(candidate)}条。",
+                "say_kind": "tell",
+                "data": {
+                    "terms": candidate,
+                    "count": len(candidate),
+                    "total": total_unique,
+                    "limit": limit,
+                    "truncated": len(candidate) < total_unique,
+                    "scope_id": eff_scope,
+                },
+                "awaiting_confirm": None,
+            }
+            if cls._estimate_mcp_frame_bytes(wrapped_estimate) > cls.VOCABULARY_FRAME_BUDGET_BYTES:
                 break
             selected.append(term)
-            used_bytes += term_bytes
 
         truncated = len(selected) < total_unique
         return {
@@ -540,6 +616,7 @@ class BaseProvider(ABC):
             "total": total_unique,
             "limit": limit,
             "truncated": truncated,
+            "scope_id": eff_scope,
             "message": f"获取领域词表成功，共 {total_unique} 条，返回 {len(selected)} 条",
         }
 
@@ -547,9 +624,12 @@ class BaseProvider(ABC):
         """只读提取当前租户/仓库的去重物料词表（供客户端 ASR 热词偏置）。
 
         默认回退到 search(entity_type="material")，兼容所有既有外部 ERP Provider；
-        DefaultProvider 会覆盖本方法，直接调 /materials/all 获取全量物料再排序截断。
+        DefaultProvider 会覆盖本方法，直接调 /materials/all 获取受限物料再排序截断。
         """
         eff_limit = self._normalize_vocab_limit(limit)
+        ext_tid = self.config.get("external_tenant_id")
+        ext_wh = self.config.get("external_warehouse_id")
+        scope_id = self._format_scope_id(ext_tid, ext_wh, prefix="ext")
         resp = self.search(
             query=None,
             entity_type="material",
@@ -564,7 +644,13 @@ class BaseProvider(ABC):
             err = (resp.get("error") if isinstance(resp, dict) else None) or "vocabulary_fetch_failed"
             msg = (resp.get("message") if isinstance(resp, dict) else None) or "获取领域词表失败"
             return {"success": False, "error": err, "message": msg}
-        result = self._build_vocabulary_result(resp.get("items") or [], eff_limit)
+        result = self._build_vocabulary_result(
+            resp.get("items") or [],
+            eff_limit,
+            scope_id=scope_id,
+            expected_tenant_id=ext_tid,
+            expected_warehouse_id=ext_wh,
+        )
         reported_total = int(resp.get("total") or 0)
         if reported_total > result["total"]:
             result["total"] = reported_total
