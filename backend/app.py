@@ -4232,7 +4232,8 @@ def get_product_stats(
     yesterday_range = local_day_utc_range(yesterday_date.isoformat(), request_tz)
 
     if material_id is not None:
-        ident_pred = _t_materials.c.id == material_id
+        # M-01: 显式 ID 读边界同样排除已禁用物料，与写路径一致
+        ident_pred = and_(_t_materials.c.id == material_id, _t_materials.c.is_disabled == 0)
     else:
         ident_pred = or_(_t_materials.c.name == name, _t_materials.c.sku == name)
 
@@ -4324,7 +4325,7 @@ def get_material_batches(
     m_scope = list(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
     b_scope = list(build_authorized_scope_predicates(_t_batches, current_user, wh_id))
     if material_id is not None:
-        ident_pred = _t_materials.c.id == material_id
+        ident_pred = and_(_t_materials.c.id == material_id, _t_materials.c.is_disabled == 0)
     else:
         ident_pred = _t_materials.c.name == name
     with get_engine().connect() as sa_conn:
@@ -5177,107 +5178,135 @@ async def stock_in(
 
     m_scope = build_authorized_scope_predicates(_t_materials, current_user, wh_id)
 
-    # 查询产品（字面精确优先 + ITN 冲突检测，按仓库过滤；排除已禁用物料）
+    # 查询产品：显式 material_id 优先（在授权作用域内精确命中，不做模糊回退）；
+    # 否则走字面精确优先 + ITN 冲突检测，按仓库过滤；排除已禁用物料
     normalized_variant = None
-    exact_rows, itn_conflict = await asyncio.to_thread(
-        _lookup_material_exact_with_itn_conflict,
-        product_name,
-        m_scope,
-        (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku, _t_materials.c.unit),
-        check_normalized_conflict=bool(request.fuzzy),
-        tenant_id=current_user.tenant_id,
-        warehouse_id=wh_id,
-    )
-    row = exact_rows[0] if len(exact_rows) == 1 else None
-    if len(exact_rows) > 1:
-        # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清；
-        # 入库消歧须纳入授权租户/仓库下的历史（含已耗尽）变体（B-R20-02 / B-R20-03）；
-        # allow_new_variant=True 时禁止近似模糊回退覆盖新规格（B-R23-01）。
-        if not itn_conflict and request.variant:
-            row, normalized_variant = _disambiguate_rows_by_variant(
-                exact_rows,
-                wh_id,
-                request.variant,
-                tenant_id=current_user.tenant_id,
-                include_exhausted=True,
-                allow_fuzzy=not request.allow_new_variant,
-            )
-        if row is None:
-            cand = _ambiguous_name_candidates(exact_rows, wh_id)
+    if request.material_id is not None:
+        if request.material_id <= 0:
             return StockInResponse(
                 success=False,
-                error="ambiguous_name",
-                message=(
-                    f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
-                    f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
-                    if itn_conflict
-                    else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
-                         f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
-                ),
-                candidates=cand,
+                error=f"产品不存在: {product_name}",
+                message=f"入库失败：未找到指定物料 (ID={request.material_id})",
             )
-    if row is not None and request.fuzzy and not request.variant:
-        same_mat_v_cands = await asyncio.to_thread(
-            _find_same_material_variant_conflicts,
-            row,
-            product_name,
-            wh_id,
-            tenant_id=current_user.tenant_id,
-        )
-        if same_mat_v_cands:
-            return StockInResponse(
-                success=False,
-                error="ambiguous_name",
-                message=(
-                    f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
-                    f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
-                ),
-                candidates=same_mat_v_cands,
-            )
-    if row and row.name != product_name:
-        resolved_from = product_name
-        product_name = row.name
-
-    # 模糊匹配
-    if not row and request.fuzzy:
-        matcher = get_fuzzy_matcher()
-        result = matcher.resolve(product_name, entity_type="material",
-                                 tenant_id=current_user.tenant_id, warehouse_id=wh_id)
-
-        if result['confident'] and result['best_match']:
-            resolved_from = product_name
-            best = result['best_match']
-            extra = best.get('extra') or {}
-            resolved_material_id = best.get('entity_id')
-            resolved_variant = extra.get('variant')
-            resolved_name = extra.get('canonical_name') or best['name']
-            if resolved_variant and not extra.get('canonical_name'):
-                resolved_name = resolved_name.replace(f" {resolved_variant}", "").strip()
-            product_name = resolved_name
-            with get_engine().connect() as sa_conn:
-                row_preds = [_t_materials.c.is_disabled == 0, *m_scope]
-                if resolved_material_id is not None:
-                    row_preds.append(_t_materials.c.id == resolved_material_id)
-                else:
-                    row_preds.append(_t_materials.c.name == product_name)
-                row = sa_conn.execute(
-                    select(_t_materials.c.id, _t_materials.c.name, _t_materials.c.unit).where(
-                        and_(*row_preds)
+        with get_engine().connect() as sa_conn:
+            row = sa_conn.execute(
+                select(_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku, _t_materials.c.unit).where(
+                    and_(
+                        _t_materials.c.id == request.material_id,
+                        _t_materials.c.is_disabled == 0,
+                        *m_scope,
                     )
-                ).first()
-                if row:
-                    product_name = row.name
-        elif result['candidates']:
-            names = [
-                (c.get('extra') or {}).get('canonical_name') or c['name']
-                for c in result['candidates'][:5]
-            ]
+                )
+            ).first()
+        if not row:
             return StockInResponse(
                 success=False,
-                error="ambiguous_name",
-                message=f"无法确定产品 '{product_name}'，候选：{', '.join(names)}",
-                candidates=result['candidates'],
+                error=f"产品不存在: {product_name}",
+                message=f"入库失败：未找到指定物料 (ID={request.material_id})",
             )
+        if row.name != product_name:
+            resolved_from = product_name
+            product_name = row.name
+    else:
+        exact_rows, itn_conflict = await asyncio.to_thread(
+            _lookup_material_exact_with_itn_conflict,
+            product_name,
+            m_scope,
+            (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku, _t_materials.c.unit),
+            check_normalized_conflict=bool(request.fuzzy),
+            tenant_id=current_user.tenant_id,
+            warehouse_id=wh_id,
+        )
+        row = exact_rows[0] if len(exact_rows) == 1 else None
+        if len(exact_rows) > 1:
+            # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清；
+            # 入库消歧须纳入授权租户/仓库下的历史（含已耗尽）变体（B-R20-02 / B-R20-03）；
+            # allow_new_variant=True 时禁止近似模糊回退覆盖新规格（B-R23-01）。
+            if not itn_conflict and request.variant:
+                row, normalized_variant = _disambiguate_rows_by_variant(
+                    exact_rows,
+                    wh_id,
+                    request.variant,
+                    tenant_id=current_user.tenant_id,
+                    include_exhausted=True,
+                    allow_fuzzy=not request.allow_new_variant,
+                )
+            if row is None:
+                cand = _ambiguous_name_candidates(exact_rows, wh_id)
+                return StockInResponse(
+                    success=False,
+                    error="ambiguous_name",
+                    message=(
+                        f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
+                        f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
+                        if itn_conflict
+                        else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
+                             f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
+                    ),
+                    candidates=cand,
+                )
+        if row is not None and request.fuzzy and not request.variant:
+            same_mat_v_cands = await asyncio.to_thread(
+                _find_same_material_variant_conflicts,
+                row,
+                product_name,
+                wh_id,
+                tenant_id=current_user.tenant_id,
+            )
+            if same_mat_v_cands:
+                return StockInResponse(
+                    success=False,
+                    error="ambiguous_name",
+                    message=(
+                        f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
+                        f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
+                    ),
+                    candidates=same_mat_v_cands,
+                )
+        if row and row.name != product_name:
+            resolved_from = product_name
+            product_name = row.name
+
+        # 模糊匹配
+        if not row and request.fuzzy:
+            matcher = get_fuzzy_matcher()
+            result = matcher.resolve(product_name, entity_type="material",
+                                     tenant_id=current_user.tenant_id, warehouse_id=wh_id)
+
+            if result['confident'] and result['best_match']:
+                resolved_from = product_name
+                best = result['best_match']
+                extra = best.get('extra') or {}
+                resolved_material_id = best.get('entity_id')
+                resolved_variant = extra.get('variant')
+                resolved_name = extra.get('canonical_name') or best['name']
+                if resolved_variant and not extra.get('canonical_name'):
+                    resolved_name = resolved_name.replace(f" {resolved_variant}", "").strip()
+                product_name = resolved_name
+                with get_engine().connect() as sa_conn:
+                    row_preds = [_t_materials.c.is_disabled == 0, *m_scope]
+                    if resolved_material_id is not None:
+                        row_preds.append(_t_materials.c.id == resolved_material_id)
+                    else:
+                        row_preds.append(_t_materials.c.name == product_name)
+                    row = sa_conn.execute(
+                        select(_t_materials.c.id, _t_materials.c.name, _t_materials.c.unit).where(
+                            and_(*row_preds)
+                        )
+                    ).first()
+                    if row:
+                        product_name = row.name
+            elif result['candidates']:
+                names = [
+                    (c.get('extra') or {}).get('canonical_name') or c['name']
+                    for c in result['candidates'][:5]
+                ]
+                return StockInResponse(
+                    success=False,
+                    error="ambiguous_name",
+                    message=f"无法确定产品 '{product_name}'，候选：{', '.join(names)}",
+                    candidates=result['candidates'],
+                )
 
     if not row:
         return StockInResponse(
@@ -5342,6 +5371,7 @@ async def stock_in(
                     }
                     for v in hist_norm_matches[:5]
                 ],
+                can_create_new_variant=False,
             )
         if candidate_variant in hist_variants:
             # 精确命中本仓授权历史规格（含已耗尽补货场景），直接保留，不被其他活跃规格替换
@@ -5370,6 +5400,7 @@ async def stock_in(
                     message=f"库里已有相近规格：{'、'.join(v_names)}。"
                             f"你要的是其中一个，还是新建规格 '{candidate_variant}'？",
                     candidates=vres['candidates'],
+                    can_create_new_variant=True,
                 )
 
     record_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
@@ -5501,115 +5532,145 @@ async def stock_out(
     b_scope = build_authorized_scope_predicates(_t_batches, current_user, wh_id)
 
     normalized_variant = None
-    exact_rows, itn_conflict = await asyncio.to_thread(
-        _lookup_material_exact_with_itn_conflict,
-        product_name,
-        m_scope,
-        (
-            _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
-            _t_materials.c.unit, _t_materials.c.safe_stock,
-        ),
-        check_normalized_conflict=bool(stock_data.fuzzy),
-        tenant_id=current_user.tenant_id,
-        warehouse_id=wh_id,
-    )
-    row = exact_rows[0] if len(exact_rows) == 1 else None
-    if len(exact_rows) > 1:
-        # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定；
-        # B-R30-01: 消歧须纳入历史（含已耗尽）变体，防止料 A 已耗尽 M4 时被料 B 活跃 M40 近似选中。
-        if not itn_conflict and stock_data.variant:
-            row, normalized_variant = _disambiguate_rows_by_variant(
-                exact_rows,
-                wh_id,
-                stock_data.variant,
-                tenant_id=current_user.tenant_id,
-                include_exhausted=True,
-            )
-        if not itn_conflict and row is None and stock_data.batch_no:
-            # 带 batch_no 时批次已能唯一定位物料：批次归属恰是同名行之一 → 选定该行
-            with get_engine().connect() as sa_conn:
-                bn_row = sa_conn.execute(
-                    select(_t_batches.c.material_id).where(and_(
-                        _t_batches.c.batch_no == stock_data.batch_no, *b_scope,
-                    ))
-                ).first()
-            if bn_row:
-                row = next((r for r in exact_rows if r.id == bn_row.material_id), None)
-        if row is None:
-            cand = _ambiguous_name_candidates(exact_rows, wh_id)
-            return StockOutResponse(
-                success=False, error="ambiguous_name",
-                message=(
-                    f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
-                    f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
-                    if itn_conflict
-                    else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
-                         f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
-                ),
-                candidates=cand,
-            )
-    if row is not None and stock_data.fuzzy and not stock_data.variant and not stock_data.batch_no:
-        same_mat_v_cands = await asyncio.to_thread(
-            _find_same_material_variant_conflicts,
-            row,
-            product_name,
-            wh_id,
-            tenant_id=current_user.tenant_id,
-        )
-        if same_mat_v_cands:
+    if stock_data.material_id is not None:
+        if stock_data.material_id <= 0:
             return StockOutResponse(
                 success=False,
-                error="ambiguous_name",
-                message=(
-                    f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
-                    f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
-                ),
-                candidates=same_mat_v_cands,
+                error=f"产品不存在: {product_name}",
+                message=f"出库失败：未找到指定物料 (ID={stock_data.material_id})",
             )
-    if row and row.name != product_name:
-        resolved_from = product_name
-        product_name = row.name
-
-    if not row and stock_data.fuzzy:
-        matcher = get_fuzzy_matcher()
-        result = matcher.resolve(product_name, entity_type="material",
-                                 tenant_id=current_user.tenant_id, warehouse_id=wh_id)
-        if result['confident'] and result['best_match']:
-            resolved_from = product_name
-            best = result['best_match']
-            extra = best.get('extra') or {}
-            resolved_material_id = best.get('entity_id')
-            resolved_variant = extra.get('variant')
-            resolved_name = extra.get('canonical_name') or best['name']
-            if resolved_variant:
-                resolved_name = resolved_name.replace(f" {resolved_variant}", "").strip()
-            product_name = resolved_name
-            with get_engine().connect() as sa_conn:
-                row_preds = [_t_materials.c.is_disabled == 0, *m_scope]
-                if resolved_material_id is not None:
-                    row_preds.append(_t_materials.c.id == resolved_material_id)
-                else:
-                    row_preds.append(_t_materials.c.name == product_name)
-                row = sa_conn.execute(
-                    select(
-                        _t_materials.c.id, _t_materials.c.name,
-                        _t_materials.c.unit, _t_materials.c.safe_stock,
-                    ).where(
-                        and_(*row_preds)
+        with get_engine().connect() as sa_conn:
+            row = sa_conn.execute(
+                select(
+                    _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
+                    _t_materials.c.unit, _t_materials.c.safe_stock,
+                ).where(
+                    and_(
+                        _t_materials.c.id == stock_data.material_id,
+                        _t_materials.c.is_disabled == 0,
+                        *m_scope,
                     )
-                ).first()
-                if row:
-                    product_name = row.name
-        elif result['candidates']:
-            names = [
-                (c.get('extra') or {}).get('canonical_name') or c['name']
-                for c in result['candidates'][:5]
-            ]
+                )
+            ).first()
+        if not row:
             return StockOutResponse(
-                success=False, error="ambiguous_name",
-                message=f"无法确定产品 '{product_name}'，候选：{', '.join(names)}",
-                candidates=result['candidates'],
+                success=False,
+                error=f"产品不存在: {product_name}",
+                message=f"出库失败：未找到指定物料 (ID={stock_data.material_id})",
             )
+        if row.name != product_name:
+            resolved_from = product_name
+            product_name = row.name
+    else:
+        exact_rows, itn_conflict = await asyncio.to_thread(
+            _lookup_material_exact_with_itn_conflict,
+            product_name,
+            m_scope,
+            (
+                _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
+                _t_materials.c.unit, _t_materials.c.safe_stock,
+            ),
+            check_normalized_conflict=bool(stock_data.fuzzy),
+            tenant_id=current_user.tenant_id,
+            warehouse_id=wh_id,
+        )
+        row = exact_rows[0] if len(exact_rows) == 1 else None
+        if len(exact_rows) > 1:
+            # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定；
+            # B-R30-01: 消歧须纳入历史（含已耗尽）变体，防止料 A 已耗尽 M4 时被料 B 活跃 M40 近似选中。
+            if not itn_conflict and stock_data.variant:
+                row, normalized_variant = _disambiguate_rows_by_variant(
+                    exact_rows,
+                    wh_id,
+                    stock_data.variant,
+                    tenant_id=current_user.tenant_id,
+                    include_exhausted=True,
+                )
+            if not itn_conflict and row is None and stock_data.batch_no:
+                # 带 batch_no 时批次已能唯一定位物料：批次归属恰是同名行之一 → 选定该行
+                with get_engine().connect() as sa_conn:
+                    bn_row = sa_conn.execute(
+                        select(_t_batches.c.material_id).where(and_(
+                            _t_batches.c.batch_no == stock_data.batch_no, *b_scope,
+                        ))
+                    ).first()
+                if bn_row:
+                    row = next((r for r in exact_rows if r.id == bn_row.material_id), None)
+            if row is None:
+                cand = _ambiguous_name_candidates(exact_rows, wh_id)
+                return StockOutResponse(
+                    success=False, error="ambiguous_name",
+                    message=(
+                        f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
+                        f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
+                        if itn_conflict
+                        else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
+                             f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
+                    ),
+                    candidates=cand,
+                )
+        if row is not None and stock_data.fuzzy and not stock_data.variant and not stock_data.batch_no:
+            same_mat_v_cands = await asyncio.to_thread(
+                _find_same_material_variant_conflicts,
+                row,
+                product_name,
+                wh_id,
+                tenant_id=current_user.tenant_id,
+            )
+            if same_mat_v_cands:
+                return StockOutResponse(
+                    success=False,
+                    error="ambiguous_name",
+                    message=(
+                        f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
+                        f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
+                    ),
+                    candidates=same_mat_v_cands,
+                )
+        if row and row.name != product_name:
+            resolved_from = product_name
+            product_name = row.name
+
+        if not row and stock_data.fuzzy:
+            matcher = get_fuzzy_matcher()
+            result = matcher.resolve(product_name, entity_type="material",
+                                     tenant_id=current_user.tenant_id, warehouse_id=wh_id)
+            if result['confident'] and result['best_match']:
+                resolved_from = product_name
+                best = result['best_match']
+                extra = best.get('extra') or {}
+                resolved_material_id = best.get('entity_id')
+                resolved_variant = extra.get('variant')
+                resolved_name = extra.get('canonical_name') or best['name']
+                if resolved_variant:
+                    resolved_name = resolved_name.replace(f" {resolved_variant}", "").strip()
+                product_name = resolved_name
+                with get_engine().connect() as sa_conn:
+                    row_preds = [_t_materials.c.is_disabled == 0, *m_scope]
+                    if resolved_material_id is not None:
+                        row_preds.append(_t_materials.c.id == resolved_material_id)
+                    else:
+                        row_preds.append(_t_materials.c.name == product_name)
+                    row = sa_conn.execute(
+                        select(
+                            _t_materials.c.id, _t_materials.c.name,
+                            _t_materials.c.unit, _t_materials.c.safe_stock,
+                        ).where(
+                            and_(*row_preds)
+                        )
+                    ).first()
+                    if row:
+                        product_name = row.name
+            elif result['candidates']:
+                names = [
+                    (c.get('extra') or {}).get('canonical_name') or c['name']
+                    for c in result['candidates'][:5]
+                ]
+                return StockOutResponse(
+                    success=False, error="ambiguous_name",
+                    message=f"无法确定产品 '{product_name}'，候选：{', '.join(names)}",
+                    candidates=result['candidates'],
+                )
 
     if not row:
         return StockOutResponse(success=False,
@@ -5689,37 +5750,53 @@ async def stock_out(
     effective_location = stock_data.location
 
     if stock_data.location_fuzzy and effective_location:
-        loc_result = get_fuzzy_matcher().resolve_location_in_scope(
-            material_id, wh_id, effective_location)
-        if loc_result['confident'] and loc_result['best_match']:
-            effective_location = loc_result['best_match']['name']
-        elif loc_result['candidates']:
-            names = [c['name'] for c in loc_result['candidates'][:5]]
-            return StockOutResponse(
-                success=False, error="location_ambiguous",
-                message=f"库位 '{stock_data.location}' 在该产品下匹配多个：{', '.join(names)}",
-                candidates=loc_result['candidates'],
-            )
-        else:
-            with get_engine().connect() as sa_conn:
-                avail_rows = sa_conn.execute(
-                    select(_t_batches.c.location).where(
-                        and_(
-                            _t_batches.c.material_id == material_id,
-                            _t_batches.c.warehouse_id == wh_id,
-                            _t_batches.c.is_exhausted == 0,
-                            _t_batches.c.quantity > 0,
-                            _t_batches.c.location.is_not(None),
-                            _t_batches.c.location != '',
-                        )
-                    ).distinct()
-                ).all()
-            avail = [r.location for r in avail_rows]
-            return StockOutResponse(
-                success=False, error="location_not_found",
-                message=f"该产品在此仓库下没有匹配 '{stock_data.location}' 的库位。"
-                        f"可用库位：{', '.join(avail) if avail else '（无）'}",
-            )
+        # M-07: 先按字面精确匹配当前物料/仓库下的活跃库位（避免库内并存 A-01 与 A01 时，
+        # 消歧选中 A-01 重放仍走模糊归一化而陷入无限循环），仅未精确命中时才走模糊解析。
+        with get_engine().connect() as sa_conn:
+            exact_loc_hit = sa_conn.execute(
+                select(_t_batches.c.location).where(
+                    and_(
+                        _t_batches.c.material_id == material_id,
+                        _t_batches.c.warehouse_id == wh_id,
+                        _t_batches.c.is_exhausted == 0,
+                        _t_batches.c.quantity > 0,
+                        _t_batches.c.location == effective_location,
+                        *b_scope,
+                    )
+                ).limit(1)
+            ).first()
+        if not exact_loc_hit:
+            loc_result = get_fuzzy_matcher().resolve_location_in_scope(
+                material_id, wh_id, effective_location)
+            if loc_result['confident'] and loc_result['best_match']:
+                effective_location = loc_result['best_match']['name']
+            elif loc_result['candidates']:
+                names = [c['name'] for c in loc_result['candidates'][:5]]
+                return StockOutResponse(
+                    success=False, error="location_ambiguous",
+                    message=f"库位 '{stock_data.location}' 在该产品下匹配多个：{', '.join(names)}",
+                    candidates=loc_result['candidates'],
+                )
+            else:
+                with get_engine().connect() as sa_conn:
+                    avail_rows = sa_conn.execute(
+                        select(_t_batches.c.location).where(
+                            and_(
+                                _t_batches.c.material_id == material_id,
+                                _t_batches.c.warehouse_id == wh_id,
+                                _t_batches.c.is_exhausted == 0,
+                                _t_batches.c.quantity > 0,
+                                _t_batches.c.location.is_not(None),
+                                _t_batches.c.location != '',
+                            )
+                        ).distinct()
+                    ).all()
+                avail = [r.location for r in avail_rows]
+                return StockOutResponse(
+                    success=False, error="location_not_found",
+                    message=f"该产品在此仓库下没有匹配 '{stock_data.location}' 的库位。"
+                            f"可用库位：{', '.join(avail) if avail else '（无）'}",
+                )
 
     record_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
     now_dt = utc_now()

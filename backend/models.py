@@ -2,7 +2,7 @@
 Pydantic models for API request/response validation
 """
 from enum import Enum
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 from typing import List, Optional, Generic, TypeVar
 
 T = TypeVar('T')
@@ -197,6 +197,7 @@ class ProductRecord(BaseModel):
 class StockOperationRequest(BaseModel):
     """入库/出库请求"""
     product_name: str
+    material_id: Optional[StrictInt] = Field(default=None, gt=0)  # 精确物料ID（提供时优先，严格正整数防 bool/浮点强转）
     quantity: int
     reason_category: str  # 原因分类，如 purchase/sell/lend 等
     reason_note: Optional[str] = None  # 备注详情，如借给谁
@@ -653,6 +654,7 @@ class StockInResponse(BaseModel):
     error: Optional[str] = None
     resolved_from: Optional[str] = None  # 模糊匹配时原始查询文本
     candidates: Optional[list] = None  # 模糊匹配候选列表
+    can_create_new_variant: Optional[bool] = None  # variant_ambiguous 时是否允许以 allow_new_variant=True 新建规格
 
 
 class StockOutResponse(BaseModel):

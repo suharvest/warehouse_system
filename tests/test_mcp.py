@@ -687,7 +687,7 @@ class TestMCPSlimResponse:
 
         assert "routing_retry" not in params["properties"]
         assert "show_batches" not in params["properties"]
-        assert set(params["properties"]) == {"product_name"}
+        assert set(params["properties"]) == {"product_name", "material_id", "variant"}
 
     def test_routing_fallback_to_batch(self):
         _import_warehouse_mcp()

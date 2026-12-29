@@ -191,9 +191,38 @@ class DefaultProvider(BaseProvider):
     def resolve_name(self, text, entity_type="all"):
         return self.http_get("/fuzzy-match", params={"q": text, "entity_type": entity_type})
 
-    def query_stock(self, product_name, show_batches=False, _routing_fallback=False):
+    def query_stock(
+        self,
+        product_name,
+        show_batches=False,
+        _routing_fallback=False,
+        material_id=None,
+        variant=None,
+    ):
+        # R4 M-03: 显式 variant 不得静默裁剪空白或回落为无过滤查询，非规范值直接 fail-closed
+        if variant is not None:
+            if (
+                not isinstance(variant, str)
+                or not variant
+                or not variant.strip()
+                or variant != variant.strip()
+            ):
+                return {
+                    "success": False,
+                    "error": "invalid_variant",
+                    "message": "规格参数无效（不能为空或包含首尾空白），请重新选择或提供准确规格",
+                }
+            explicit_variant = variant
+        else:
+            explicit_variant = None
+
         def _batch_fallback(original_resp):
-            if _routing_fallback or not _BATCH_NO_RE.fullmatch(str(product_name or "").strip()):
+            # M-05: 显式指定 variant 时禁用批次号路由回退，避免静默忽略显式规格过滤条件
+            if (
+                _routing_fallback
+                or explicit_variant
+                or not _BATCH_NO_RE.fullmatch(str(product_name or "").strip())
+            ):
                 return original_resp
             batch_resp = self.query_batch(product_name, _routing_fallback=True)
             if isinstance(batch_resp, dict):
@@ -206,9 +235,45 @@ class DefaultProvider(BaseProvider):
                     return batch_resp
             return original_resp
 
-        # 先尝试精确查询，同时做多义检测
-        resolved_material_id = None
-        data = self.http_get("/materials/product-stats", params={"name": product_name})
+        # 显式 material_id 精确查询（消歧回填路径）：直接按 ID 查 product-stats，
+        # 绕过名称/ITN 归一化碰撞，未命中或异常时直接 fail-closed 不做模糊回退。
+        if material_id is not None:
+            if isinstance(material_id, bool) or not isinstance(material_id, int) or material_id <= 0:
+                return {
+                    "success": False,
+                    "error": "invalid_material_id",
+                    "message": "物料 ID 无效，请重新选择或提供物料名称",
+                }
+            resolved_material_id = material_id
+            data = self.http_get("/materials/product-stats", params={"material_id": material_id})
+            if not self._is_stats_hit(data):
+                if self._is_confirmed_not_found(data):
+                    return {
+                        "success": False,
+                        "error": f"未找到物料 ID={material_id}",
+                        "message": f"未找到指定物料 (ID={material_id})",
+                    }
+                return {
+                    "success": False,
+                    "error": (data.get("error") if isinstance(data, dict) else None) or "lookup_failed",
+                    "message": (data.get("message") if isinstance(data, dict) else None)
+                    or "查询产品失败，请稍后重试",
+                }
+            final_stats_err = self._validate_stats_payload(
+                data,
+                require_stock_fields=True,
+                expected_material_id=resolved_material_id,
+                require_material_id=True,
+            )
+            if final_stats_err is not None:
+                return final_stats_err
+            data = dict(data)
+            if explicit_variant:
+                data["resolved_variant"] = explicit_variant
+        else:
+            # 先尝试精确查询，同时做多义检测
+            resolved_material_id = None
+            data = self.http_get("/materials/product-stats", params={"name": product_name})
 
         def _spec_of(c):
             """候选的规格描述：单值 variant 优先，其次 variants 列表用 / 连接。"""
@@ -314,7 +379,7 @@ class DefaultProvider(BaseProvider):
             return None
 
         # 精确查询成功时，仍需检查是否存在同名多条或字面/ITN/同音词冲突（精确匹配只返回第一条）
-        if self._is_stats_hit(data):
+        if material_id is None and self._is_stats_hit(data):
             stats_err = self._validate_stats_payload(data)
             if stats_err is not None:
                 return stats_err
@@ -328,7 +393,7 @@ class DefaultProvider(BaseProvider):
         pre_orig_fm = None
         pre_best_syn_res = None
         syn_evaluated = False
-        if not self._is_stats_hit(data) and self._is_confirmed_not_found(data):
+        if material_id is None and not self._is_stats_hit(data) and self._is_confirmed_not_found(data):
             syn_variants = self._synonym_variants(product_name)
             if syn_variants:
                 syn_evaluated = True
@@ -499,14 +564,19 @@ class DefaultProvider(BaseProvider):
 
         # M-R11-01 / M-R12-01: 统一校验最终 product-stats 必需库存字段与 ID/名称一致性
         final_stats_err = self._validate_stats_payload(
-            data, require_stock_fields=True, expected_material_id=resolved_material_id
+            data,
+            require_stock_fields=True,
+            expected_material_id=resolved_material_id,
+            require_material_id=(material_id is not None),
         )
         if final_stats_err is not None:
             return final_stats_err
 
         unit = data["unit"]
         quantity = data["current_stock"]
-        resolved_variant = data.pop("resolved_variant", None)
+        # M-04: 显式传入的 variant 优先于模糊推导出的 resolved_variant，绝不被模糊推导静默覆盖
+        inferred_variant = data.pop("resolved_variant", None)
+        resolved_variant = explicit_variant or inferred_variant
 
         # 始终获取批次明细（用于多位置/多变体展示）；优先按 material_id 查询避免同名多 SKU 串批次
         if not resolved_material_id:
@@ -516,15 +586,48 @@ class DefaultProvider(BaseProvider):
         else:
             batch_params = {"name": data["name"]}
         batches_data = self.http_get("/materials/batches", params=batch_params)
-        batches_list = []
-        if isinstance(batches_data, dict) and "error" not in batches_data:
-            batches_list = batches_data.get("batches", [])
+        batches_ok = (
+            isinstance(batches_data, dict)
+            and "error" not in batches_data
+            and ("success" not in batches_data or batches_data.get("success") is True)
+            and isinstance(batches_data.get("batches"), list)
+        )
+        # M-02: 当调用方显式指定 variant 过滤查询时，若批次接口失败或返回畸形载荷，
+        # 绝不能退回整料总量冒充该规格库存，必须 fail-closed 报错。
+        if explicit_variant and not batches_ok:
+            return {
+                "success": False,
+                "error": (batches_data.get("error") if isinstance(batches_data, dict) else None)
+                or "batches_lookup_failed",
+                "message": (batches_data.get("message") if isinstance(batches_data, dict) else None)
+                or f"获取规格 '{explicit_variant}' 的批次明细失败，无法确认该规格库存，请稍后重试",
+            }
+        batches_list = batches_data.get("batches", []) if batches_ok else []
+        # M-06: 显式指定 variant 过滤时，必须校验每条批次行包含合法的 variant 与有限数值 quantity，
+        # 防止缺 variant 键的畸形行被静默滤除而误报 0 库存。
+        if explicit_variant and batches_ok:
+            for row in batches_list:
+                if (
+                    not isinstance(row, dict)
+                    or "variant" not in row
+                    or (row.get("variant") is not None and not isinstance(row.get("variant"), str))
+                    or isinstance(row.get("quantity"), bool)
+                    or not isinstance(row.get("quantity"), (int, float))
+                    or not math.isfinite(row.get("quantity"))
+                ):
+                    return {
+                        "success": False,
+                        "error": "invalid_batches_response",
+                        "message": f"批次明细格式异常，无法确认规格 '{explicit_variant}' 的库存，请稍后重试",
+                    }
 
         # 按 variant 过滤批次并重算库存
-        # variant_filtered 记录「过滤是否真的发生」：批次接口报错或该料无批次时
-        # batches_list 为空，下面这段不执行，quantity 仍是整料总量 —— 此时它与
-        # safe_stock 同维度、可以比较，不能按「已按规格过滤」对待。
-        variant_filtered = bool(resolved_variant and batches_list)
+        # variant_filtered 记录「过滤是否真的发生」：
+        # - 显式 variant 且批次接口成功返回列表（即使为空列表）→ 过滤已生效（空列表则该规格库存确为 0）；
+        # - 仅模糊推导的 variant 且批次接口报错或无批次 → 保持兼容：quantity 仍是整料总量，不打 variant_scoped。
+        variant_filtered = bool(
+            (explicit_variant and batches_ok) or (resolved_variant and batches_list)
+        )
         if variant_filtered:
             batches_list = [b for b in batches_list if b.get("variant") == resolved_variant]
             quantity = sum(b["quantity"] for b in batches_list)
@@ -670,11 +773,11 @@ class DefaultProvider(BaseProvider):
 
     @staticmethod
     def _is_stats_hit(stats_data) -> bool:
-        """B-R10-01: 判定 /materials/product-stats 是否为有效精确命中（显式拒绝 success=False 失败包络）。"""
+        """B-R10-01 / M-03: 判定 /materials/product-stats 是否为有效精确命中（仅允许 success 缺席或严格 True）。"""
         return (
             isinstance(stats_data, dict)
             and "error" not in stats_data
-            and stats_data.get("success") is not False
+            and ("success" not in stats_data or stats_data.get("success") is True)
         )
 
     @staticmethod
@@ -696,10 +799,13 @@ class DefaultProvider(BaseProvider):
         require_stock_fields: bool = False,
         expected_material_id=None,
         expected_name: str | None = None,
+        require_material_id: bool = False,
     ) -> dict | None:
         """m-R9-02 / B-R10-01 / B-R11-01 / M-R11-01 / M-R12-01: 校验 /materials/product-stats 响应合法性，
         拒绝失败包络、空白或不可哈希 ID、缺身份包，以及可选的必需库存字段、safe_stock 与目标身份一致性校验。"""
-        if not isinstance(stats_data, dict) or stats_data.get("success") is False:
+        if not isinstance(stats_data, dict) or (
+            "success" in stats_data and stats_data.get("success") is not True
+        ):
             return {
                 "success": False,
                 "error": (stats_data.get("error") if isinstance(stats_data, dict) else None)
@@ -739,6 +845,12 @@ class DefaultProvider(BaseProvider):
                         "error": "invalid_lookup_response",
                         "message": "物料查询响应与目标物料 ID 不一致，已中止操作",
                     }
+            elif require_material_id:
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料查询响应缺少目标物料 ID，无法确认身份一致性，已中止操作",
+                }
             elif expected_name is not None and raw_name != expected_name:
                 return {
                     "success": False,
@@ -1098,10 +1210,19 @@ class DefaultProvider(BaseProvider):
 
     def stock_in(self, product_name, quantity, reason_category, reason_note,
                  operator, fuzzy, location=None, contact_id=None, variant=None,
-                 allow_new_variant=False, actual_operator=None):
-        eff_name, conflict_resp = self._resolve_synonym_for_write(product_name, fuzzy)
-        if conflict_resp is not None:
-            return conflict_resp
+                 allow_new_variant=False, actual_operator=None, material_id=None):
+        if material_id is not None:
+            if isinstance(material_id, bool) or not isinstance(material_id, int) or material_id <= 0:
+                return {
+                    "success": False,
+                    "error": "invalid_material_id",
+                    "message": "物料 ID 无效，已中止入库",
+                }
+            eff_name = product_name
+        else:
+            eff_name, conflict_resp = self._resolve_synonym_for_write(product_name, fuzzy)
+            if conflict_resp is not None:
+                return conflict_resp
         payload = {
             "product_name": eff_name,
             "quantity": quantity,
@@ -1110,6 +1231,8 @@ class DefaultProvider(BaseProvider):
             "operator": operator,
             "fuzzy": fuzzy,
         }
+        if material_id is not None:
+            payload["material_id"] = material_id
         if location is not None:
             payload["location"] = location
         if contact_id is not None:
@@ -1129,10 +1252,20 @@ class DefaultProvider(BaseProvider):
     def stock_out(self, product_name, quantity, reason_category, reason_note,
                   operator, fuzzy, variant=None, location=None,
                   batch_no=None, location_fuzzy=False,
-                  allow_partial_fallback=False, actual_operator=None):
-        eff_name, conflict_resp = self._resolve_synonym_for_write(product_name, fuzzy)
-        if conflict_resp is not None:
-            return conflict_resp
+                  allow_partial_fallback=False, actual_operator=None,
+                  material_id=None):
+        if material_id is not None:
+            if isinstance(material_id, bool) or not isinstance(material_id, int) or material_id <= 0:
+                return {
+                    "success": False,
+                    "error": "invalid_material_id",
+                    "message": "物料 ID 无效，已中止出库",
+                }
+            eff_name = product_name
+        else:
+            eff_name, conflict_resp = self._resolve_synonym_for_write(product_name, fuzzy)
+            if conflict_resp is not None:
+                return conflict_resp
         payload = {
             "product_name": eff_name,
             "quantity": quantity,
@@ -1141,6 +1274,8 @@ class DefaultProvider(BaseProvider):
             "operator": operator,
             "fuzzy": fuzzy,
         }
+        if material_id is not None:
+            payload["material_id"] = material_id
         if variant is not None:
             payload["variant"] = variant
         if location is not None:
@@ -1354,13 +1489,45 @@ class DefaultProvider(BaseProvider):
                     "message": (alt_resp.get("message") if isinstance(alt_resp, dict) else None)
                     or "备选批次查询失败，无法确认唯一批次，请稍后重试",
                 }
-        if len(hits) == 1:
-            return hits[0]
-        if len(hits) > 1:
+        # R4 M-04: 按精确原始 batch_no 去重与构建候选（严禁 .strip()，防止折叠 " B-123" 与 "B-123" 或改写权威标识符）
+        dedup_hits = []
+        seen_batch_nos: set[str] = set()
+        for h in hits:
+            raw_b_no = (h.get("batch") or {}).get("batch_no")
+            if isinstance(raw_b_no, str) and raw_b_no and raw_b_no.strip():
+                if raw_b_no not in seen_batch_nos:
+                    seen_batch_nos.add(raw_b_no)
+                    dedup_hits.append(h)
+        if len(dedup_hits) == 1:
+            return dedup_hits[0]
+        if len(dedup_hits) > 1:
+            batch_cands = []
+            for h in dedup_hits[:5]:
+                b = h.get("batch") or {}
+                raw_b_no = b.get("batch_no")
+                bno = raw_b_no if isinstance(raw_b_no, str) else ""
+                mat_name = str(b.get("material_name") or "").strip()
+                batch_cands.append({
+                    "name": bno,
+                    "score": 100.0,
+                    "entity_type": "batch",
+                    "entity_id": None,
+                    "extra": {
+                        "batch_no": bno,
+                        "canonical_name": bno,
+                        "material_name": mat_name,
+                        "sku": str(b.get("material_sku") or ""),
+                        "variant": str(b.get("variant") or ""),
+                        "location": str(b.get("location") or ""),
+                        "stock": b.get("quantity"),
+                    },
+                })
+            listed = "、".join(c["name"].strip() or c["name"] for c in batch_cands)
             return {
                 "success": False,
                 "error": "ambiguous_batch",
-                "message": f"批次号 '{raw_bn}' 匹配到多个候选批次，请明确完整批次号",
+                "candidates": batch_cands,
+                "message": f"批次号 '{raw_bn}' 匹配到多个候选批次：{listed}，请明确完整批次号",
             }
         text = str(batch_no or "").strip()
         looks_like_product = bool(re.search(r"[\u4e00-\u9fff]", text)) or not _BATCH_NO_RE.fullmatch(

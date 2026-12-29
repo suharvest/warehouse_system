@@ -123,6 +123,7 @@ _config = load_config()
 
 # 确保能找到 providers 包（直接运行 warehouse_mcp.py 时需要）
 sys.path.insert(0, os.path.dirname(__file__))
+from disambiguation import attach_disambiguation_metadata  # noqa: E402
 from providers import load_provider  # noqa: E402
 from providers.base import BaseProvider  # noqa: E402
 from providers.normalize import configure_synonyms, normalize_query_literal  # noqa: E402
@@ -532,17 +533,20 @@ _WRITE_OPS = {"stock_in", "stock_out", "move_batch_location"}
 
 
 def _fmt_candidate_say(c: dict, *, include_sku_with_spec: bool = False) -> str:
-    """歧义候选的播报文案：有规格时优先播报规格，无规格用 SKU；
-    仅当多个候选在 (name, spec) 上撞名时额外附带 SKU 以便确定性重试。"""
-    n = c.get("name", "")
-    spec = c.get("spec") or ""
-    sku = c.get("sku") or ""
-    if spec and include_sku_with_spec and sku and sku != n:
-        n += f"（{spec}，{sku}）"
-    elif spec:
-        n += f"（{spec}）"
-    elif sku and sku != n:
-        n += f"（{sku}）"
+    """歧义候选的播报文案：优先复用碰撞感知构造好的 label；无 label 时按规格/SKU 回退。"""
+    lbl = c.get("label")
+    if isinstance(lbl, str) and lbl.strip():
+        n = lbl.strip()
+    else:
+        n = c.get("name", "")
+        spec = c.get("spec") or ""
+        sku = c.get("sku") or ""
+        if spec and include_sku_with_spec and sku and sku != n:
+            n += f"（{spec}，{sku}）"
+        elif spec:
+            n += f"（{spec}）"
+        elif sku and sku != n:
+            n += f"（{sku}）"
     stock = c.get("stock")
     if stock is not None:
         n += f"库存{stock}"
@@ -622,18 +626,41 @@ def _wrap_response(operation: str, resp: dict) -> dict:
     if not isinstance(resp, dict):
         return resp
 
-    success = bool(resp.get("success"))
-    # 读超时：请求已送达后端、没等到响应，写操作可能已经执行完了。
-    # Provider 用 executed="unknown" 标记这种状态（见 BaseProvider
-    # ._backend_timeout_response），播报层此时绝不能说"未执行"。
-    executed_unknown = resp.get("executed") == "unknown"
-    executed = "unknown" if executed_unknown else (
-        success and (operation in _WRITE_OPS)
-    )
+    # M-01: 严格要求 success 为字面 True（拒绝 1/"true" 等非布尔真值伪装成功）
+    raw_success = resp.get("success")
+    success = raw_success is True
+    malformed_success = "success" in resp and not isinstance(raw_success, bool)
+    malformed_write_success = (operation in _WRITE_OPS) and malformed_success
+    # B-01 / B-03: 区分 executed 键缺席与显式提供；任何非字面 False 的显式值（含 True/"unknown"/1/"true"/None）
+    # 一律按非 False 保守处理，绝不降级成 executed=False 或输出可执行消歧绑定。
+    has_raw_executed = "executed" in resp
+    raw_executed = resp.get("executed") if has_raw_executed else None
+    if has_raw_executed:
+        if raw_executed is False:
+            executed = False
+            executed_unknown = False
+            executed_explicit_true = False
+        elif raw_executed is True:
+            executed = True
+            executed_unknown = False
+            executed_explicit_true = True
+        else:
+            executed = "unknown"
+            executed_unknown = True
+            executed_explicit_true = False
+    elif malformed_write_success:
+        executed = "unknown"
+        executed_unknown = True
+        executed_explicit_true = False
+    else:
+        executed = success and (operation in _WRITE_OPS)
+        executed_unknown = False
+        executed_explicit_true = False
     say = None
     say_kind = "tell" if success else "fail"
     data = {}
-    awaiting_confirm = None
+    # M-02: 继承上游已声明的 awaiting_confirm（非 None 一律保留并阻止自动执行选单）
+    awaiting_confirm = resp.get("awaiting_confirm") if resp.get("awaiting_confirm") is not None else None
 
     def _cand_total():
         """Provider 实际给了多少候选（可能已被它自己截断，见 _clarify_tail）。"""
@@ -726,8 +753,31 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 entry["entity_id"] = c.get("entity_id")
             if capped_variants:
                 entry["variants"] = capped_variants
+            if extra.get("batch_no"):
+                entry["batch_no"] = str(extra["batch_no"])
+            if extra.get("location"):
+                entry["location"] = str(extra["location"])
             out.append(entry)
         return out
+
+    raw_cands = resp.get("candidates") or []
+    disambig_ctx = resp.get("_mcp_ctx") if isinstance(resp.get("_mcp_ctx"), dict) else None
+    resp_err = str(resp.get("error") or "")
+
+    def _finalize_candidates(cands: list[dict], *, op_err: str = "") -> None:
+        if not cands:
+            return
+        attach_disambiguation_metadata(
+            operation,
+            op_err or resp_err,
+            data,
+            cands,
+            raw_cands,
+            say_kind="fail" if malformed_success else say_kind,
+            executed=executed,
+            awaiting_confirm=awaiting_confirm,
+            ctx=disambig_ctx,
+        )
 
     def _copy(keys):
         return {k: resp[k] for k in keys if k in resp}
@@ -792,10 +842,11 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             if candidates:
                 data["candidates"] = candidates
             if err in ("ambiguous_name", "location_ambiguous", "variant_ambiguous"):
+                say_kind = "ask"
+                _finalize_candidates(candidates, op_err=err)
                 names = _fmt_candidates_say(candidates)
                 say = ("我不确定你说的是哪一个，候选有："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
-                say_kind = "ask"
             elif err == "batch_insufficient_stock":
                 bn = resp.get("batch_no_requested") or "该批次"
                 avail = resp.get("batch_available")
@@ -803,12 +854,21 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 can = resp.get("can_fallback")
                 other = resp.get("fallback_total_available")
                 if can:
-                    say = (
-                        f"批次{bn}只有{avail}个，缺{short}个；其他批次合计{other}个可补。"
-                        f"要不要先扣完{bn}的{avail}个，再从其他批次补{short}个？请说是或否。"
-                    )
                     say_kind = "ask"
-                    awaiting_confirm = {"patch": {"allow_partial_fallback": True}}
+                    default_patch = {"patch": {"allow_partial_fallback": True}}
+                    if awaiting_confirm is None:
+                        awaiting_confirm = default_patch
+                    # R5-M-02: 仅当确认载荷确实对应 allow_partial_fallback 时才播报跨批补扣话术，
+                    # 否则保留上游确认说明，避免话术与实际执行 patch 语义背离。
+                    if awaiting_confirm == default_patch:
+                        say = (
+                            f"批次{bn}只有{avail}个，缺{short}个；其他批次合计{other}个可补。"
+                            f"要不要先扣完{bn}的{avail}个，再从其他批次补{short}个？请说是或否。"
+                        )
+                    else:
+                        say = _fail_text(
+                            f"批次{bn}只有{avail}个，缺{short}个，请确认是否继续操作。"
+                        )
                 else:
                     say = (
                         f"本次没有扣任何库存。批次{bn}只有{avail}个，"
@@ -845,19 +905,40 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             if candidates:
                 data["candidates"] = candidates
             if err == "variant_ambiguous" and candidates:
-                names = _fmt_candidates_say(candidates)
-                say = (
-                    f"库里已有相近规格：{names}。"
-                    f"你要的是其中一个已有规格，还是新建规格？"
-                    f"已有请说规格名，新建请确认。"
-                )
-                say_kind = "ask"
-                awaiting_confirm = {"patch": {"allow_new_variant": True}}
+                if resp.get("can_create_new_variant") is False:
+                    say_kind = "ask"
+                    _finalize_candidates(candidates, op_err=err)
+                    names = _fmt_candidates_say(candidates)
+                    say = ("我不确定你说的是哪一个规格，候选有："
+                           f"{names}{_clarify_tail(len(candidates), _cand_total())}")
+                else:
+                    say_kind = "ask"
+                    default_patch = {"patch": {"allow_new_variant": True}}
+                    # R4 M-02 + R5 M-02: 仅当上游未提供 awaiting_confirm 时设置默认 allow_new_variant 确认，
+                    # 且仅在确认载荷确实对应 allow_new_variant 时才播报"新建规格"话术，
+                    # 避免上游传入其他 patch（如 location）时话术与确认载荷语义背离。
+                    if awaiting_confirm is None:
+                        awaiting_confirm = default_patch
+                    # awaiting_confirm 非空：只补展示 label，绝不输出 select_param/value/args，
+                    # 防止客户端在用户确认时误自动执行某条已有规格。
+                    _finalize_candidates(candidates, op_err=err)
+                    names = _fmt_candidates_say(candidates)
+                    if awaiting_confirm == default_patch:
+                        say = (
+                            f"库里已有相近规格：{names}。"
+                            f"你要的是其中一个已有规格，还是新建规格？"
+                            f"已有请说规格名，新建请确认。"
+                        )
+                    else:
+                        say = _fail_text(
+                            f"库里已有相近规格：{names}，请确认后续操作。"
+                        )
             elif candidates:
+                say_kind = "ask"
+                _finalize_candidates(candidates, op_err=err)
                 names = _fmt_candidates_say(candidates)
                 say = ("我不确定你说的是哪一个，候选有："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
-                say_kind = "ask"
             else:
                 say = f"本次没有入库。{_fail_text('入库失败')}"
 
@@ -956,10 +1037,11 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             candidates = _candidates()
             if candidates:
                 data["candidates"] = candidates
+                say_kind = "ask"
+                _finalize_candidates(candidates)
                 names = _fmt_candidates_say(candidates)
                 say = ("找到多个相似产品："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
-                say_kind = "ask"
             else:
                 say = _fail_text("查询失败，未找到该产品。")
 
@@ -996,7 +1078,11 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             say = _fail_text("搜索失败。")
 
     elif operation == "resolve_name":
-        if resp.get("confident") and resp.get("best_match"):
+        if (
+            resp.get("confident") is True
+            and isinstance(resp.get("best_match"), dict)
+            and ("success" not in resp or resp.get("success") is True)
+        ):
             success = True
             say_kind = "tell"
             best = resp["best_match"]
@@ -1020,10 +1106,11 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         elif resp.get("candidates"):
             candidates = _candidates()
             data["candidates"] = candidates
+            say_kind = "ask"
+            _finalize_candidates(candidates)
             names = _fmt_candidates_say(candidates)
             say = ("我不确定你说的是哪一个，候选有："
                    f"{names}{_clarify_tail(len(candidates), _cand_total())}")
-            say_kind = "ask"
         else:
             say = _fail_text("没有找到匹配的名称。")
 
@@ -1066,7 +1153,17 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                     "location": loc,
                 }
         else:
-            say = _fail_text("没有找到该批次。")
+            err = resp.get("error") or ""
+            candidates = _candidates()
+            if candidates and err == "ambiguous_batch":
+                data["candidates"] = candidates
+                say_kind = "ask"
+                _finalize_candidates(candidates, op_err=err)
+                names = _fmt_candidates_say(candidates)
+                say = ("批次号不够明确，候选批次有："
+                       f"{names}{_clarify_tail(len(candidates), _cand_total())}")
+            else:
+                say = _fail_text("没有找到该批次。")
 
     elif operation == "move_batch_location":
         if success:
@@ -1147,6 +1244,16 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         # 开头 —— 那是在断言未执行，读超时下是假话。直接用 Provider 的原文。
         say = _fail_text("外部系统响应超时，执行结果未知，请到系统里核对。")
         say_kind = "fail"
+        awaiting_confirm = None
+    elif executed_explicit_true and not success:
+        # B-03: 上游显式声明已执行但返回失败态，绝不降级成未执行或可重放澄清
+        say = _fail_text("操作已执行但后续处理异常，请到系统里核对后再决定是否重试。")
+        say_kind = "fail"
+        awaiting_confirm = None
+    elif malformed_success:
+        say = _fail_text("后端响应格式异常，已中止操作。")
+        say_kind = "fail"
+        awaiting_confirm = None
 
     out = {
         "ok": success,
@@ -1168,6 +1275,11 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 f"重要：本次{operation}是否生效未知，请求已发出但没收到后端响应。"
                 "你必须照 say 内容播报，严禁告诉用户操作已完成，"
                 "也严禁告诉用户库存没有变化。"
+            )
+        elif executed_explicit_true:
+            out["say"] = f"【操作已执行，存在异常】{say}"
+            out["notice"] = (
+                f"重要：本次{operation}已执行但存在异常，请先到系统核对库存，严禁重复重试。"
             )
         else:
             out["say"] = f"【操作失败，未执行】{say}"
@@ -1301,35 +1413,154 @@ mcp = FastMCP("Warehouse System", instructions=_RULES_FOOTER.strip())
 def resolve_name(text: str, entity_type: str = "all") -> dict:
     """仅"先确认实体再下一步"时用；查库存/批次/出入库已内建模糊匹配，请直接调对应工具。"""
     try:
-        return _get_provider().resolve_name(text, entity_type)
+        resp = _get_provider().resolve_name(text, entity_type)
     except Exception as e:
-        return _tool_error("名称解析", e)
+        resp = _tool_error("名称解析", e)
+    return _with_disambig_ctx(
+        resp,
+        caller_args={"text": text, "entity_type": entity_type},
+    )
+
+
+def _validate_explicit_material_id(material_id) -> dict | None:
+    """M-02: Validate explicit positive integer material_id at the shared MCP boundary
+    before dispatching to any provider (default or external)."""
+    if material_id is None:
+        return None
+    if isinstance(material_id, bool) or not isinstance(material_id, int) or material_id <= 0:
+        return {
+            "success": False,
+            "error": "invalid_material_id",
+            "message": "物料 ID 必须为正整数，已中止操作。",
+        }
+    return None
+
+
+def _provider_accepts_param(fn, param_name: str) -> bool:
+    """Require an explicitly declared named parameter (never treat generic ``**kwargs``
+    as authoritative capability for ``material_id`` or ``variant``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get(param_name)
+    if param is None:
+        return False
+    return param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _validate_explicit_variant(variant) -> dict | None:
+    """R4 M-03: Reject blank or whitespace-padded explicit variant at the shared MCP boundary
+    without silent stripping."""
+    if variant is None:
+        return None
+    if (
+        not isinstance(variant, str)
+        or not variant
+        or not variant.strip()
+        or variant != variant.strip()
+    ):
+        return {
+            "success": False,
+            "error": "invalid_variant",
+            "message": "规格参数无效（不能为空或包含首尾空白），请重新选择或提供准确规格。",
+        }
+    return None
+
+
+def _with_disambig_ctx(resp, *, provider_fn=None, caller_args: dict | None = None):
+    if not isinstance(resp, dict) or resp.get("success") is True:
+        return resp
+    ctx = {
+        "caller_args": {k: v for k, v in (caller_args or {}).items() if v is not None},
+        "supports_material_id": _provider_accepts_param(provider_fn, "material_id") if provider_fn else True,
+        "supports_variant": _provider_accepts_param(provider_fn, "variant") if provider_fn else True,
+        "supports_location": _provider_accepts_param(provider_fn, "location") if provider_fn else True,
+    }
+    out = dict(resp)
+    out["_mcp_ctx"] = ctx
+    return out
 
 
 @mcp.tool()
 @log_mcp_call
 @_normalize_query_args("product_name")
 @_antihallucination("query_stock")
-def query_stock(product_name: str) -> dict:
+def query_stock(product_name: str, material_id: StrictInt = None, variant: str = None) -> dict:
     """按产品名或物料编码/SKU 查库存数量和存放位置（"X还有多少/放在哪/在哪个库位"）。
 
     用户只报一串编码（如 MB-WZ-001、"MB WZ 001"、mbwz001）时也直接调本工具，
     把编码原样填进 product_name，不要先调 resolve_name。
+    消歧选中后可直接传 material_id（及可选 variant）精确定位物料。
     """
     # 查询类共用 operation='query' 规则（按名称/SKU/批次/今日统计一体配置）。
     # 未配置规则时后端返回 skipped，零开销放行。
     blocked, _ = _enforce_face("query")
     if blocked is not None:
         return blocked
+    bad_mid = _validate_explicit_material_id(material_id)
+    if bad_mid is not None:
+        return bad_mid
+    bad_var = _validate_explicit_variant(variant)
+    if bad_var is not None:
+        return bad_var
+    provider = None
     try:
-        resp = _get_provider().query_stock(product_name, show_batches=True)
+        provider = _get_provider()
+        if material_id is None and variant is None:
+            resp = provider.query_stock(product_name, show_batches=True)
+        else:
+            extra_kw = {}
+            if material_id is not None:
+                if not _provider_accepts_param(provider.query_stock, "material_id"):
+                    return {
+                        "success": False,
+                        "error": "unsupported_material_id",
+                        "message": "当前外部系统不支持按物料 ID 查询，请提供物料编码或名称。",
+                    }
+                extra_kw["material_id"] = material_id
+            if variant is not None:
+                if not _provider_accepts_param(provider.query_stock, "variant"):
+                    return {
+                        "success": False,
+                        "error": "unsupported_variant",
+                        "message": "当前外部系统不支持按规格过滤查询，请提供物料编码或名称。",
+                    }
+                extra_kw["variant"] = variant
+            resp = provider.query_stock(product_name, show_batches=True, **extra_kw)
     except Exception as e:
         resp = _tool_error("查询库存", e)
+    # M-01 / M-03: Shared envelope & response identity validation for explicit material_id across ALL providers.
+    if material_id is not None and isinstance(resp, dict):
+        raw_ok = resp.get("success")
+        if "success" in resp and not isinstance(raw_ok, bool):
+            resp = {
+                "success": False,
+                "error": "invalid_lookup_response",
+                "message": "物料查询响应 success 字段格式异常，已中止查询。",
+            }
+        elif raw_ok is True:
+            prod = resp.get("product")
+            prod_mid = prod.get("material_id") if isinstance(prod, dict) else None
+            if isinstance(prod_mid, bool) or not isinstance(prod_mid, int) or prod_mid != material_id:
+                resp = {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料查询响应缺少或不符合目标物料 ID，已中止查询。",
+                }
     # 原始查询词带给 _wrap_response，用来判断要不要在播报里回读编码。
     # setdefault：provider 若已自带 query 字段则不覆盖。
     if isinstance(resp, dict):
+        resp = dict(resp)
         resp.setdefault("query", product_name)
-    return resp
+    return _with_disambig_ctx(
+        resp,
+        provider_fn=getattr(provider, "query_stock", None),
+        caller_args={"product_name": product_name, "material_id": material_id, "variant": variant},
+    )
 
 
 @mcp.tool()
@@ -1340,11 +1571,17 @@ def query_batch(batch_no: str) -> dict:
     blocked, _ = _enforce_face("query")
     if blocked is not None:
         return blocked
+    provider = None
     try:
-        resp = _get_provider().query_batch(batch_no)
+        provider = _get_provider()
+        resp = provider.query_batch(batch_no)
     except Exception as e:
         resp = _tool_error("批次查询", e)
-    return resp
+    return _with_disambig_ctx(
+        resp,
+        provider_fn=getattr(provider, "query_batch", None),
+        caller_args={"batch_no": batch_no},
+    )
 
 
 @mcp.tool(
@@ -1361,12 +1598,13 @@ def stock_in(product_name: str, quantity: int,
              operator: str = "MCP系统",
              location: str = None, contact_id: int = None,
              variant: str = None,
+             material_id: StrictInt = None,
              allow_new_variant: bool = False,
              face_image_b64: str = None,
              face_embedding_b64: str = None,
              face_model_tag: str = None) -> dict:
     """入库。reason_category: purchase|return|refund|produce|transfer_in|other_in（也接受中文别名）。
-    同名多规格物料歧义时，候选会带规格；追问用户后把规格填入 variant 参数（或"名称 规格"一起放 product_name）。"""
+    同名多规格物料歧义时，候选会带规格；追问用户后把规格填入 variant 参数（或直接传消歧候选的 material_id）。"""
     blocked, face_name = _enforce_face(
         "stock_in",
         image_b64=face_image_b64,
@@ -1375,13 +1613,42 @@ def stock_in(product_name: str, quantity: int,
     )
     if blocked is not None:
         return blocked
+    bad_mid = _validate_explicit_material_id(material_id)
+    if bad_mid is not None:
+        return bad_mid
+    provider = None
     try:
-        return _get_provider().stock_in(product_name, quantity, reason_category, reason_note,
-                                  operator, True, location, contact_id, variant,
-                                  allow_new_variant=allow_new_variant,
-                                  actual_operator=face_name)
+        provider = _get_provider()
+        extra_kw = {}
+        if material_id is not None:
+            if not _provider_accepts_param(provider.stock_in, "material_id"):
+                return {
+                    "success": False,
+                    "error": "unsupported_material_id",
+                    "message": "当前外部系统不支持按物料 ID 入库，请提供物料编码或名称。",
+                }
+            extra_kw["material_id"] = material_id
+        resp = provider.stock_in(
+            product_name, quantity, reason_category, reason_note,
+            operator, True, location, contact_id, variant,
+            allow_new_variant=allow_new_variant,
+            actual_operator=face_name,
+            **extra_kw,
+        )
     except Exception as e:
-        return _tool_error("入库", e)
+        resp = _tool_error("入库", e)
+    return _with_disambig_ctx(
+        resp,
+        provider_fn=getattr(provider, "stock_in", None),
+        caller_args={
+            "product_name": product_name,
+            "quantity": quantity,
+            "reason_category": reason_category,
+            "location": location,
+            "variant": variant,
+            "material_id": material_id,
+        },
+    )
 
 
 @mcp.tool(
@@ -1398,12 +1665,13 @@ def stock_out(product_name: str, quantity: int,
               operator: str = "MCP系统",
               variant: str = None, location: str = None,
               batch_no: str = None,
+              material_id: StrictInt = None,
               allow_partial_fallback: bool = False,
               face_image_b64: str = None,
               face_embedding_b64: str = None,
               face_model_tag: str = None) -> dict:
     """出库。reason_category: sell|lend|consume|loss|transfer_out|other_out（默认 consume，也接受中文别名/use→consume/scrap→loss）。
-    同名多规格物料歧义时，候选会带规格；追问用户后把规格填入 variant 参数（或"名称 规格"一起放 product_name）。"""
+    同名多规格物料歧义时，候选会带规格；追问用户后把规格填入 variant 参数（或直接传消歧候选的 material_id）。"""
     blocked, face_name = _enforce_face(
         "stock_out",
         image_b64=face_image_b64,
@@ -1412,14 +1680,44 @@ def stock_out(product_name: str, quantity: int,
     )
     if blocked is not None:
         return blocked
+    bad_mid = _validate_explicit_material_id(material_id)
+    if bad_mid is not None:
+        return bad_mid
+    provider = None
     try:
-        return _get_provider().stock_out(product_name, quantity, reason_category, reason_note,
-                                   operator, True, variant, location,
-                                   batch_no=batch_no, location_fuzzy=True,
-                                   allow_partial_fallback=allow_partial_fallback,
-                                   actual_operator=face_name)
+        provider = _get_provider()
+        extra_kw = {}
+        if material_id is not None:
+            if not _provider_accepts_param(provider.stock_out, "material_id"):
+                return {
+                    "success": False,
+                    "error": "unsupported_material_id",
+                    "message": "当前外部系统不支持按物料 ID 出库，请提供物料编码或名称。",
+                }
+            extra_kw["material_id"] = material_id
+        resp = provider.stock_out(
+            product_name, quantity, reason_category, reason_note,
+            operator, True, variant, location,
+            batch_no=batch_no, location_fuzzy=True,
+            allow_partial_fallback=allow_partial_fallback,
+            actual_operator=face_name,
+            **extra_kw,
+        )
     except Exception as e:
-        return _tool_error("出库", e)
+        resp = _tool_error("出库", e)
+    return _with_disambig_ctx(
+        resp,
+        provider_fn=getattr(provider, "stock_out", None),
+        caller_args={
+            "product_name": product_name,
+            "quantity": quantity,
+            "reason_category": reason_category,
+            "variant": variant,
+            "location": location,
+            "batch_no": batch_no,
+            "material_id": material_id,
+        },
+    )
 
 
 @mcp.tool(exclude_args=["category", "status", "contact_type", "include_batches", "max_results"])
