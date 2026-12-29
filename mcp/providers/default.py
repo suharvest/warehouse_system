@@ -197,9 +197,10 @@ class DefaultProvider(BaseProvider):
                 return original_resp
             batch_resp = self.query_batch(product_name, _routing_fallback=True)
             if isinstance(batch_resp, dict):
-                if batch_resp.get("success"):
+                # M-R22-01: 仅当通过严格 _is_valid_batch_hit 校验时才采信路由命中
+                if self._is_valid_batch_hit(batch_resp):
                     return batch_resp
-                # M-R21-01: 路由回退查询到畸形 200 成功包络时，透传结构化校验失败
+                # M-R21-01 / M-R22-01: 路由回退查询到畸形 200 包络时，透传结构化校验失败
                 if batch_resp.get("error") == "invalid_batch_response":
                     return batch_resp
             return original_resp
@@ -1262,6 +1263,28 @@ class DefaultProvider(BaseProvider):
         bno = batch.get("batch_no")
         return isinstance(bno, str) and bool(bno.strip())
 
+    @classmethod
+    def _validate_batch_response(cls, resp) -> dict | None:
+        """M-R20-01 / M-R21-01 / M-R22-01: 校验 /batches/by-no 响应包络，
+        拒绝非布尔/真值 success（如 'false'/1）、缺 batch 对象或空白 batch_no 的畸形 200 响应。"""
+        if not isinstance(resp, dict):
+            return {
+                "success": False,
+                "error": "invalid_batch_response",
+                "message": "批次查询响应格式异常，缺少有效批次信息",
+            }
+        if cls._is_confirmed_not_found(resp):
+            return None
+        if resp.get("success") is False or ("error" in resp and resp.get("success") is not True):
+            return None
+        if not cls._is_valid_batch_hit(resp):
+            return {
+                "success": False,
+                "error": "invalid_batch_response",
+                "message": "批次查询响应格式异常，缺少有效批次信息",
+            }
+        return None
+
     def query_batch(self, batch_no, _routing_fallback=False):
         raw_bn = batch_no.strip() if isinstance(batch_no, str) else batch_no
         # 首次查询严格使用字面批次号，避免 "A 1" 绕过自身直接命中 "A-1"
@@ -1269,14 +1292,11 @@ class DefaultProvider(BaseProvider):
             "/batches/by-no",
             params={"batch_no": raw_bn, "include_exhausted": True},
         )
-        # M-R20-01 / M-R21-01: 在 _routing_fallback 提前返回前即校验主路径成功批次包络
-        if isinstance(resp, dict) and resp.get("success") is True:
-            if not self._is_valid_batch_hit(resp):
-                return {
-                    "success": False,
-                    "error": "invalid_batch_response",
-                    "message": "批次查询响应格式异常，缺少有效批次信息",
-                }
+        # M-R20-01 / M-R21-01 / M-R22-01: 在 _routing_fallback 提前返回前即校验主路径批次包络
+        bad_err = self._validate_batch_response(resp)
+        if bad_err is not None:
+            return bad_err
+        if self._is_valid_batch_hit(resp):
             return resp
         if _routing_fallback:
             return resp
@@ -1295,13 +1315,10 @@ class DefaultProvider(BaseProvider):
                     "/batches/by-no",
                     params={"batch_no": alt_bn, "include_exhausted": True},
                 )
-                if isinstance(alt_resp, dict) and alt_resp.get("success") is True:
-                    if not self._is_valid_batch_hit(alt_resp):
-                        return {
-                            "success": False,
-                            "error": "invalid_batch_response",
-                            "message": "备选批次查询响应格式异常，缺少有效批次信息",
-                        }
+                alt_bad = self._validate_batch_response(alt_resp)
+                if alt_bad is not None:
+                    return alt_bad
+                if self._is_valid_batch_hit(alt_resp):
                     hits.append(alt_resp)
                 elif not self._is_confirmed_not_found(alt_resp):
                     # M-R19-03: 任一备选批次查询返回非确认不存在故障（如 504/超时）时，

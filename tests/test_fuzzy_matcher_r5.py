@@ -991,6 +991,31 @@ class TestSpokenSpecFuzzyResolution:
                         assert r_dup.status_code == 200
                         body_dup = r_dup.json()
                         assert body_dup["success"] is False and body_dup["error"] == "ambiguous_name"
+
+                        # B-R22-01: 同名两料（料 A 仅有已耗尽 M40、料 B 无任何规格），入库指定 variant='M4'
+                        # 无论 allow_new_variant=False 或 True，均须返回 ambiguous_name 且零写入，
+                        # 绝不得让料 A 的已耗尽近似规格 M40 替用户选定料 A 并入库到 M40。
+                        with eng.begin() as conn:
+                            conn.execute(_t_batches.delete().where(_t_batches.c.material_id.in_([m_dup_a, m_dup_b])))
+                            conn.execute(_t_batches.insert().values(
+                                batch_no=f"BDA-EX40-{tag}", material_id=m_dup_a, variant="M40",
+                                quantity=0, initial_quantity=5, is_exhausted=1,
+                                warehouse_id=default_warehouse_id, location="DA2", tenant_id=1,
+                            ))
+                        for allow_nv in (False, True):
+                            r_dup2 = admin_client.post("/api/materials/stock-in", json={
+                                "product_name": f"同名螺钉{tag}", "variant": "M4", "quantity": 3,
+                                "allow_new_variant": allow_nv,
+                                "reason_category": "purchase", "operator": "tester",
+                                "fuzzy": True, "warehouse_id": default_warehouse_id,
+                            })
+                            assert r_dup2.status_code == 200
+                            body_d2 = r_dup2.json()
+                            assert body_d2["success"] is False and body_d2["error"] == "ambiguous_name"
+                        with eng.connect() as conn:
+                            assert conn.execute(
+                                sa.select(_t_records.c.id).where(_t_records.c.material_id.in_([m_dup_a, m_dup_b]))
+                            ).fetchall() == []
                     finally:
                         with eng.begin() as conn:
                             for did in (m_dup_a, m_dup_b):

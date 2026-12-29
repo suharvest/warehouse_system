@@ -4888,21 +4888,38 @@ def _disambiguate_rows_by_variant(
 ):
     """同名多行 + 用户给了 variant：逐行做规格归一。
 
-    B-R4-01 / B-R20-02 / B-R20-03：仅当恰好一行 confident 命中、且没有任何其他行存在同等或近分
-    竞争候选（含内部变体平分导致的 confident=False 竞争）时才选定；否则返回
-    (None, None) 强制人工澄清，绝不丢弃内部有竞争变体的行而误选另一物料。
+    B-R4-01 / B-R20-02 / B-R20-03 / B-R22-01：
+    - 仅当恰好一行 confident 命中、且没有任何其他行存在同等或近分竞争候选
+      （含内部变体平分导致的 confident=False 竞争）时才选定；否则返回 (None, None) 强制人工澄清；
+    - 当 ``include_exhausted=True``（入库补货）时，已耗尽历史变体**仅**参与精确/规范化等价匹配
+      （score >= 100.0），绝不允许已耗尽的近似规格（如 M40 对 M4 得 96.7 分）替用户选定同名物料。
     """
     matcher = get_fuzzy_matcher()
     confident_matches = []
     competing_scores = []
     for r in rows:
-        vres = matcher.resolve_variant_in_scope(
-            r.id,
-            wh_id,
-            variant,
-            tenant_id=tenant_id,
-            include_exhausted=include_exhausted,
-        )
+        if include_exhausted:
+            vres_hist = matcher.resolve_variant_in_scope(
+                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=True
+            )
+            exact_hist = [
+                c for c in (vres_hist.get("candidates") or [])
+                if float(c.get("score") or 0.0) >= 100.0
+            ]
+            if len(exact_hist) == 1:
+                confident_matches.append((r, exact_hist[0]["name"], 100.0))
+                continue
+            if len(exact_hist) > 1:
+                competing_scores.append((r.id, 100.0))
+                continue
+            # 无精确/规范化等价历史变体时，仅对活跃批次做模糊回退（绝不采信已耗尽近似项）
+            vres = matcher.resolve_variant_in_scope(
+                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=False
+            )
+        else:
+            vres = matcher.resolve_variant_in_scope(
+                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=False
+            )
         cands = vres.get("candidates") or []
         top_score = float(cands[0]["score"]) if cands else 0.0
         if vres.get("confident") and vres.get("best_match"):
