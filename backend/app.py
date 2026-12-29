@@ -4885,22 +4885,25 @@ def _disambiguate_rows_by_variant(
     *,
     tenant_id: int | None = None,
     include_exhausted: bool = False,
+    allow_fuzzy: bool = True,
 ):
     """同名多行 + 用户给了 variant：逐行做规格归一。
 
-    B-R4-01 / B-R20-02 / B-R20-03 / B-R22-01：
+    B-R4-01 / B-R20-02 / B-R20-03 / B-R22-01 / B-R23-01：
     - 仅当恰好一行 confident 命中、且没有任何其他行存在同等或近分竞争候选
       （含内部变体平分导致的 confident=False 竞争）时才选定；否则返回 (None, None) 强制人工澄清；
     - 当 ``include_exhausted=True``（入库补货）时，已耗尽历史变体**仅**参与精确/规范化等价匹配
-      （score >= 100.0），绝不允许已耗尽的近似规格（如 M40 对 M4 得 96.7 分）替用户选定同名物料。
+      （score >= 100.0），绝不允许已耗尽的近似规格替用户选定同名物料；
+    - 当 ``allow_fuzzy=False``（如 ``allow_new_variant=True``）时，仅接受精确/规范化等价变体，
+      绝不让近似变体（如活跃 M40）替用户选定同名物料并覆盖显式新规格。
     """
     matcher = get_fuzzy_matcher()
     confident_matches = []
     competing_scores = []
     for r in rows:
-        if include_exhausted:
+        if include_exhausted or not allow_fuzzy:
             vres_hist = matcher.resolve_variant_in_scope(
-                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=True
+                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=include_exhausted
             )
             exact_hist = [
                 c for c in (vres_hist.get("candidates") or [])
@@ -4911,6 +4914,8 @@ def _disambiguate_rows_by_variant(
                 continue
             if len(exact_hist) > 1:
                 competing_scores.append((r.id, 100.0))
+                continue
+            if not allow_fuzzy:
                 continue
             # 无精确/规范化等价历史变体时，仅对活跃批次做模糊回退（绝不采信已耗尽近似项）
             vres = matcher.resolve_variant_in_scope(
@@ -5167,7 +5172,8 @@ async def stock_in(
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
         # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清；
-        # 入库消歧须纳入授权租户/仓库下的历史（含已耗尽）变体（B-R20-02 / B-R20-03）。
+        # 入库消歧须纳入授权租户/仓库下的历史（含已耗尽）变体（B-R20-02 / B-R20-03）；
+        # allow_new_variant=True 时禁止近似模糊回退覆盖新规格（B-R23-01）。
         if not itn_conflict and request.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
                 exact_rows,
@@ -5175,6 +5181,7 @@ async def stock_in(
                 request.variant,
                 tenant_id=current_user.tenant_id,
                 include_exhausted=True,
+                allow_fuzzy=not request.allow_new_variant,
             )
         if row is None:
             cand = _ambiguous_name_candidates(exact_rows, wh_id)

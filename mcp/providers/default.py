@@ -200,8 +200,9 @@ class DefaultProvider(BaseProvider):
                 # M-R22-01: 仅当通过严格 _is_valid_batch_hit 校验时才采信路由命中
                 if self._is_valid_batch_hit(batch_resp):
                     return batch_resp
-                # M-R21-01 / M-R22-01: 路由回退查询到畸形 200 包络时，透传结构化校验失败
-                if batch_resp.get("error") == "invalid_batch_response":
+                # M-R21-01 / M-R22-01 / M-R23-02: 除非批次端点明确确认领域级不存在，
+                # 否则所有故障（504/超时/非 JSON/路由缺失 404/畸形包）均透传给调用方。
+                if not self._is_confirmed_not_found(batch_resp):
                     return batch_resp
             return original_resp
 
@@ -1265,13 +1266,21 @@ class DefaultProvider(BaseProvider):
 
     @classmethod
     def _validate_batch_response(cls, resp) -> dict | None:
-        """M-R20-01 / M-R21-01 / M-R22-01: 校验 /batches/by-no 响应包络，
-        拒绝非布尔/真值 success（如 'false'/1）、缺 batch 对象或空白 batch_no 的畸形 200 响应。"""
+        """M-R20-01 / M-R21-01 / M-R22-01 / M-R23-01: 校验 /batches/by-no 响应包络，
+        先拒收存在但非布尔的 success（即使携带 error 键，如 {'success':'false','error':'...'}），
+        再对非确认失败包络严格要求有效 batch 对象与非空 batch_no。"""
         if not isinstance(resp, dict):
             return {
                 "success": False,
                 "error": "invalid_batch_response",
                 "message": "批次查询响应格式异常，缺少有效批次信息",
+            }
+        # M-R23-01: 只要存在 success 键，其值必须为严格布尔型（防 {"success":"false","error":"..."} 绕过）
+        if "success" in resp and not isinstance(resp.get("success"), bool):
+            return {
+                "success": False,
+                "error": "invalid_batch_response",
+                "message": "批次查询响应 success 字段格式异常",
             }
         if cls._is_confirmed_not_found(resp):
             return None

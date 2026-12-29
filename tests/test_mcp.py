@@ -4014,9 +4014,34 @@ class TestMCPDomainVocabulary:
                         return self._batch_payload
                     return {"error": "unexpected"}
 
-            for bad_batch_env in ({"success": True}, {"success": 1}, {"success": "false"}):
-                qs_bad_batch = _RoutedBatchMalformed200Provider(bad_batch_env).query_stock("20250101-1")
+            for bad_batch_env in (
+                {"success": True},
+                {"success": 1},
+                {"success": "false"},
+                {"success": "false", "error": "gateway_error"},  # M-R23-01
+                {"success": 1, "error": None},                   # M-R23-01
+            ):
+                p_b = _RoutedBatchMalformed200Provider(bad_batch_env)
+                qs_bad_batch = p_b.query_stock("20250101-1")
                 assert qs_bad_batch["success"] is False and qs_bad_batch["error"] == "invalid_batch_response"
+                qb_direct_bad = p_b.query_batch("20250101-1")
+                assert qb_direct_bad["success"] is False and qb_direct_bad["error"] == "invalid_batch_response"
+
+            # M-R23-02: 路由批次查询遇 504 / 超时 / 非 JSON 网关错误 / 路由缺失 404 时必须透传故障，
+            # 绝不得退回“系统中没有与 ... 相似的产品”；仅当确认批次不存在时才回退原未找到提示。
+            for gw_err in (
+                {"success": False, "status_code": 504, "error": "Gateway Timeout"},
+                {"success": False, "error": "backend_timeout", "message": "后端响应超时"},
+                {"success": False, "status_code": 502, "error": "invalid_json_response:html"},
+                {"success": False, "status_code": 404, "error": "Not Found"},
+            ):
+                r_gw = _RoutedBatchMalformed200Provider(gw_err).query_stock("20250101-1")
+                assert r_gw["success"] is False
+                assert r_gw["error"] == gw_err["error"]
+            r_domain_nf = _RoutedBatchMalformed200Provider(
+                {"success": False, "status_code": 404, "error": "批次不存在"}
+            ).query_stock("20250101-1")
+            assert r_domain_nf["success"] is False and "没有与" in r_domain_nf["message"]
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):

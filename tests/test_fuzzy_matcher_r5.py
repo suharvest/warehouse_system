@@ -1012,6 +1012,22 @@ class TestSpokenSpecFuzzyResolution:
                             assert r_dup2.status_code == 200
                             body_d2 = r_dup2.json()
                             assert body_d2["success"] is False and body_d2["error"] == "ambiguous_name"
+
+                        # B-R23-01: 同名两料（料 A 有活跃 M40、料 B 无规格），入库指定 variant='M4' 且 allow_new_variant=True
+                        # 绝不得让料 A 的活跃 M40 以 96.7 分替用户选定料 A 并覆盖新规格，必须报 ambiguous_name 且零写入。
+                        with eng.begin() as conn:
+                            conn.execute(_t_batches.update().where(
+                                _t_batches.c.material_id == m_dup_a, _t_batches.c.variant == "M40"
+                            ).values(quantity=5, is_exhausted=0))
+                        r_dup3 = admin_client.post("/api/materials/stock-in", json={
+                            "product_name": f"同名螺钉{tag}", "variant": "M4", "quantity": 3,
+                            "allow_new_variant": True,
+                            "reason_category": "purchase", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_dup3.status_code == 200
+                        body_d3 = r_dup3.json()
+                        assert body_d3["success"] is False and body_d3["error"] == "ambiguous_name"
                         with eng.connect() as conn:
                             assert conn.execute(
                                 sa.select(_t_records.c.id).where(_t_records.c.material_id.in_([m_dup_a, m_dup_b]))
