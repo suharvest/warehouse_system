@@ -3747,7 +3747,10 @@ class TestMCPDomainVocabulary:
             # 时，stock_out / stock_in / move_batch_location 均须保留 executed="unknown" 而非宣称"未执行"。
             import http.client as _http_client
             import requests as _req_exc
-            from urllib3.exceptions import ProtocolError as _Urllib3ProtocolError
+            from urllib3.exceptions import (
+                ProtocolError as _Urllib3ProtocolError,
+                ReadTimeoutError as _Urllib3ReadTimeoutError,
+            )
 
             class _InterruptedBodyResp:
                 def __init__(self, exc):
@@ -3761,6 +3764,10 @@ class TestMCPDomainVocabulary:
                 {"side_effect": _req_exc.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead")},
                 {"side_effect": _req_exc.exceptions.ConnectionError(
                     _Urllib3ProtocolError("Connection aborted.", _http_client.RemoteDisconnected("closed"))
+                )},
+                # M-R15-01: requests 在 post() 内部消费响应体时将 urllib3 ReadTimeoutError 包装为 ConnectionError
+                {"side_effect": _req_exc.exceptions.ConnectionError(
+                    _Urllib3ReadTimeoutError(None, "/api/materials/stock-out", "Read timed out.")
                 )},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ConnectionError("body drop"))},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ReadTimeout("body timeout"))},
@@ -3815,6 +3822,21 @@ class TestMCPDomainVocabulary:
                 {"success": True, "items": [{"productName": "轴承", "tenant_id": "T1", "warehouse_id": "W1"}], "total": 1}
             ).get_domain_vocabulary()
             assert renamed_field["success"] is False and renamed_field["error"] == "invalid_vocabulary_items"
+            # M-R15-02: 畸形记录与空白/超长记录混排时绝不得被空白/超长记录掩盖成空词表成功
+            mixed_blank = _ExtVocabDriftProvider(
+                {"success": True, "items": [
+                    {"productName": "轴承", "tenant_id": "T1", "warehouse_id": "W1"},
+                    {"name": "   ", "tenant_id": "T1", "warehouse_id": "W1"},
+                ], "total": 2}
+            ).get_domain_vocabulary()
+            assert mixed_blank["success"] is False and mixed_blank["error"] == "invalid_vocabulary_items"
+            mixed_overlong = _ExtVocabDriftProvider(
+                {"success": True, "items": [
+                    {"productName": "轴承", "tenant_id": "T1", "warehouse_id": "W1"},
+                    {"name": "长" * 200, "tenant_id": "T1", "warehouse_id": "W1"},
+                ], "total": 2}
+            ).get_domain_vocabulary()
+            assert mixed_overlong["success"] is False and mixed_overlong["error"] == "invalid_vocabulary_items"
             legit_empty = _ExtVocabDriftProvider(
                 {"success": True, "items": [], "total": 0}
             ).get_domain_vocabulary()
@@ -3823,6 +3845,30 @@ class TestMCPDomainVocabulary:
                 {"success": True, "items": [{"name": "停用料", "is_disabled": 1, "tenant_id": "T1", "warehouse_id": "W1"}], "total": 1}
             ).get_domain_vocabulary()
             assert all_inactive["success"] is True and all_inactive["terms"] == []
+
+            # m-R15-01: DefaultProvider /materials/all 瞬态返回畸形 [{}] 绝不写入 30s 缓存，恢复后立刻成功
+            transient_calls = {"n": 0}
+
+            class _TransientVocabProvider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    if path == "/auth/me":
+                        return {"id": 5, "tenant_id": 2, "warehouse_id": 7}
+                    if path == "/materials/all":
+                        transient_calls["n"] += 1
+                        if transient_calls["n"] == 1:
+                            return [{}]
+                        return [{"name": "恢复词条", "quantity": 5}]
+                    return {"error": "unexpected"}
+
+            tvp = _TransientVocabProvider()
+            r_bad_t = tvp.get_domain_vocabulary()
+            assert r_bad_t["success"] is False and r_bad_t["error"] == "invalid_vocabulary_items"
+            r_rec_t = tvp.get_domain_vocabulary()
+            assert r_rec_t["success"] is True and r_rec_t["terms"] == ["恢复词条"]
+            assert transient_calls["n"] == 2
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):

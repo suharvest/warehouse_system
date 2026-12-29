@@ -1477,13 +1477,26 @@ class DefaultProvider(BaseProvider):
                         }
                     cached_items = data
                     effective_fetch_cap = fetch_limit
-                    with self._vocab_lock:
-                        if self._vocab_cache_gen == fetch_gen:
-                            self._vocab_cache[cache_key] = (
-                                time.monotonic(),
-                                fetch_limit,
-                                cached_items,
-                            )
+                    result = self._build_vocabulary_result(
+                        cached_items,
+                        eff_limit,
+                        scope_id=scope_id,
+                        expected_tenant_id=tid,
+                        expected_warehouse_id=wh_id,
+                        strict_scope_fields=False,
+                    )
+                    # m-R15-01: 仅在词表校验通过后才写入缓存，避免瞬态畸形响应污染 30s 缓存
+                    if result.get("success") is True:
+                        with self._vocab_lock:
+                            if self._vocab_cache_gen == fetch_gen:
+                                self._vocab_cache[cache_key] = (
+                                    time.monotonic(),
+                                    fetch_limit,
+                                    cached_items,
+                                )
+                        if effective_fetch_cap is not None and len(cached_items) >= effective_fetch_cap:
+                            result["truncated"] = True
+                    return result
 
         result = self._build_vocabulary_result(
             cached_items,
@@ -1495,6 +1508,6 @@ class DefaultProvider(BaseProvider):
         )
         # m-R3-02: 若上游分页触及拉取上限（len >= cap），保守标记 truncated=True，
         # 避免“前 cap 条同名物料、第 cap+1 条以后还有新词条”时误报 truncated=False。
-        if effective_fetch_cap is not None and len(cached_items) >= effective_fetch_cap:
+        if result.get("success") is True and effective_fetch_cap is not None and len(cached_items) >= effective_fetch_cap:
             result["truncated"] = True
         return result

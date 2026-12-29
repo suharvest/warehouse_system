@@ -305,7 +305,12 @@ class BaseProvider(ABC):
             # 读取响应阶段触发 ProtocolError / RemoteDisconnected / IncompleteRead 时，
             # 写请求可能已在后端提交，绝不得按 unreachable 误宣称"未执行"。
             import http.client
-            from urllib3.exceptions import ProtocolError as _Urllib3ProtocolError
+            from urllib3.exceptions import (
+                DecodeError as _Urllib3DecodeError,
+                ProtocolError as _Urllib3ProtocolError,
+                ReadTimeoutError as _Urllib3ReadTimeoutError,
+                ResponseError as _Urllib3ResponseError,
+            )
             def _is_post_send_abort(exc) -> bool:
                 seen = set()
                 stack = [exc]
@@ -314,7 +319,17 @@ class BaseProvider(ABC):
                     if cur is None or id(cur) in seen:
                         continue
                     seen.add(id(cur))
-                    if isinstance(cur, (_Urllib3ProtocolError, http.client.HTTPException)):
+                    if isinstance(
+                        cur,
+                        (
+                            _Urllib3ProtocolError,
+                            _Urllib3ReadTimeoutError,
+                            _Urllib3DecodeError,
+                            _Urllib3ResponseError,
+                            http.client.HTTPException,
+                            TimeoutError,
+                        ),
+                    ):
                         return True
                     for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
                         if nxt is not None:
@@ -687,7 +702,6 @@ class BaseProvider(ABC):
             }
         stats: dict[str, list[int]] = {}  # term -> [occurrences, total_qty]
         malformed_count = 0
-        usable_record_count = 0
         for item in items:
             if not isinstance(item, dict):
                 malformed_count += 1
@@ -710,10 +724,9 @@ class BaseProvider(ABC):
                     continue
             raw_name = item.get("name") or item.get("material_name")
             if not isinstance(raw_name, str):
-                # M-R14-03: 处于作用域内且活跃的记录缺失有效字符串名称字段，记录为 schema 漂移/畸形
+                # M-R14-03 / M-R15-02: 处于作用域内且活跃的记录缺失有效字符串名称字段，记录为 schema 漂移/畸形
                 malformed_count += 1
                 continue
-            usable_record_count += 1
             term = raw_name.strip()
             if not term:
                 continue
@@ -733,9 +746,9 @@ class BaseProvider(ABC):
                 entry[0] += 1
                 entry[1] += qty
 
-        # M-R14-03: 非空输入中若全部活跃域内记录均缺有效名称字段（如 ERP 字段改名为 productName），
-        # 绝不得静默返回 success=True 空词表；合法空列表、全停用或全异仓过滤仍正常返回空词表。
-        if not stats and malformed_count > 0 and usable_record_count == 0:
+        # M-R14-03 / M-R15-02: 若未产出任何有效词条且存在畸形活跃域内记录，
+        # 绝不得因同批混入空白/超长记录而掩盖 schema 漂移；合法空列表、全停用或全异仓过滤仍正常返回空词表。
+        if not stats and malformed_count > 0:
             return {
                 "success": False,
                 "error": "invalid_vocabulary_items",
