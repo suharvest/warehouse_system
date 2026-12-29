@@ -358,6 +358,11 @@ class TestNormalizeQuery:
         ("M3 螺丝", "M3 螺丝"),
         ("1950110011073A", "1950110011073A"),
         ("100201", "100201"),
+        # m-R11-01: 非法中文数词序列绝不得在内部重启局部转换
+        ("十百瓦", "十百瓦"),
+        ("十十瓦", "十十瓦"),
+        ("百百瓦", "百百瓦"),
+        ("十百千瓦", "十百千瓦"),
     ])
     def test_normalize(self, src, want):
         assert normalize_query(src) == want

@@ -845,6 +845,54 @@ class TestSpokenSpecFuzzyResolution:
             assert qtys == {f"BR8A-{tag}": 6, f"BR8B-{tag}": 9}
             assert recs == []
             assert bcs == []
+
+            # m-R11-02: 另一仓库的孤立批次变体绝不得污染当前仓库的 _lookup_material_exact_with_itn_conflict 冲突校验
+            from metadata import warehouses as _t_warehouses
+            import app as app_mod
+            other_wh = None
+            m_iso1 = m_iso2 = None
+            try:
+                with eng.begin() as conn:
+                    other_wh = conn.execute(_t_warehouses.insert().values(
+                        slug=f"r11-wh-{tag}", name=f"异仓-{tag}",
+                        is_default=0, is_disabled=0, tenant_id=1,
+                    )).inserted_primary_key[0]
+                    m_iso1 = conn.execute(_t_materials.insert().values(
+                        name=f"隔离料{tag}M四", sku=f"ISO1-{tag}", category="T", quantity=0,
+                        unit="个", safe_stock=0, location="",
+                        warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+                    )).inserted_primary_key[0]
+                    m_iso2 = conn.execute(_t_materials.insert().values(
+                        name=f"隔离料{tag}", sku=f"ISO2-{tag}", category="T", quantity=0,
+                        unit="个", safe_stock=0, location="",
+                        warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+                    )).inserted_primary_key[0]
+                    # 仅在 other_wh 挂上 variant='M4' 的批次，当前仓 default_warehouse_id 不应将其算入冲突
+                    conn.execute(_t_batches.insert().values(
+                        batch_no=f"BISO-{tag}", material_id=m_iso2, variant="M4",
+                        quantity=3, initial_quantity=3, is_exhausted=0,
+                        warehouse_id=other_wh, location="OW1", tenant_id=1,
+                    ))
+                get_fuzzy_matcher().invalidate_cache(entity_type="material")
+                rows_iso, has_conf_iso = app_mod._lookup_material_exact_with_itn_conflict(
+                    f"隔离料{tag}M四",
+                    [_t_materials.c.warehouse_id == default_warehouse_id, _t_materials.c.tenant_id == 1],
+                    (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku),
+                    check_normalized_conflict=True,
+                    tenant_id=1,
+                    warehouse_id=default_warehouse_id,
+                )
+                assert [r.id for r in rows_iso] == [m_iso1]
+                assert has_conf_iso is False
+            finally:
+                with eng.begin() as conn:
+                    if m_iso2 is not None:
+                        conn.execute(_t_batches.delete().where(_t_batches.c.material_id == m_iso2))
+                    for del_id in (m_iso1, m_iso2):
+                        if del_id is not None:
+                            conn.execute(_t_materials.delete().where(_t_materials.c.id == del_id))
+                    if other_wh is not None:
+                        conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == other_wh))
         finally:
             if mid is not None:
                 with eng.begin() as conn:

@@ -872,6 +872,44 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         tell_body = json.loads(parsed_tell['result']['content'][0]['text'])
         assert tell_body['ok'] is True and tell_body['data']['sku'] == 'SRV-CN5'
         assert tell_body['data']['variants_truncated'] is True
+
+        # M-R11-03: 超大搜索结果（5 条各 450 汉字名称）在 _enforce_ws_frame_budget 下必须保留 total 与紧凑 items，
+        # 绝不得丢弃全部条目仅返回 {"truncated": true}。
+        ov_search = {
+            'ok': True,
+            'executed': False,
+            'say': '找到5条匹配，已返回5条。',
+            'say_kind': 'tell',
+            'data': {
+                'total': 5,
+                'items': [
+                    {'name': ('超长物料名' * 90) + str(i), 'sku': f'SK-{i}', 'stock': 10 + i, 'unit': '个'}
+                    for i in range(5)
+                ],
+            },
+            'awaiting_confirm': None,
+        }
+        raw_ov_search = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 96,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(ov_search, ensure_ascii=False)}],
+                'structuredContent': ov_search,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_ov_search.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_search = mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_search)
+        assert len(bounded_search.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        parsed_search = json.loads(bounded_search)
+        assert 'error' not in parsed_search and parsed_search['id'] == 96
+        search_body = json.loads(parsed_search['result']['content'][0]['text'])
+        assert search_body['ok'] is True
+        assert search_body['data']['total'] == 5
+        assert search_body['data']['truncated'] is True
+        assert len(search_body['data']['items']) >= 1
+        assert search_body['data']['items'][0]['sku'] == 'SK-0'
+        assert search_body['data']['items'][0]['stock'] == 10
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

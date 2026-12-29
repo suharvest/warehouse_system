@@ -3588,8 +3588,10 @@ class TestMCPDomainVocabulary:
 
             for bad_stats in (
                 {"name": "轴承", "material_id": {"id": 1}, "sku": "BR-1"},
-                {"success": False},  # B-R10-01: 无 error 键的显式失败包络
-                {},                  # 缺身份空包
+                {"success": False},    # B-R10-01: 无 error 键的显式失败包络
+                {},                    # 缺身份空包
+                {"material_id": ""},   # B-R11-01: 空字符串 ID
+                {"material_id": "  "}, # B-R11-01: 空白字符串 ID
             ):
                 bsp = _BadStatsProvider(bad_stats)
                 q_bs = bsp.query_stock("丝通")
@@ -3599,7 +3601,83 @@ class TestMCPDomainVocabulary:
                 assert w_out_bs["success"] is False
                 assert w_in_bs["success"] is False
             assert bad_stats_posts == []
+
+            # B-R11-02: 字面查询返回非 JSON HTTP 404（如反代 HTML 404）绝不得授权同音词改写提交写操作
+            non_json_posts = []
+
+            class _NonJson404Provider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    params = params or {}
+                    if path == "/materials/product-stats":
+                        if params.get("name") == "丝通":
+                            return {
+                                "success": False,
+                                "status_code": 404,
+                                "error": "invalid_json_response:Expecting value",
+                                "message": "API 返回非 JSON 响应 (404)",
+                            }
+                        return {"name": "四通", "sku": "ST", "material_id": 9, "current_stock": 5, "unit": "个"}
+                    return {"confident": False, "best_match": None, "candidates": []}
+
+                def http_post(self, path, data=None):
+                    non_json_posts.append((path, data))
+                    return {"success": True}
+
+            njp = _NonJson404Provider()
+            assert njp.stock_out("丝通", 1, "consume", "", "op", True)["success"] is False
+            assert njp.stock_in("丝通", 1, "purchase", "", "op", True)["success"] is False
+            assert njp.query_stock("丝通")["success"] is False
+            assert non_json_posts == []
             configure_synonyms({})
+
+            # M-R11-01: 模糊回查 product-stats 缺必填字段（{}）或返回与 resolved material_id 不一致的 ID 必须 fail-closed
+            class _PostFuzzyBadStatsProvider(DefaultProvider):
+                def __init__(self, final_stats):
+                    super().__init__({})
+                    self._final_stats = final_stats
+
+                def http_get(self, path, params=None):
+                    params = params or {}
+                    if path == "/materials/product-stats":
+                        if params.get("material_id") == 5:
+                            return self._final_stats
+                        return {"success": False, "status_code": 404, "error": "not_found"}
+                    if path == "/fuzzy-match":
+                        c = {"name": "轴承", "entity_id": 5, "score": 96.0,
+                             "extra": {"canonical_name": "轴承", "sku": "BRG"}}
+                        return {"confident": True, "best_match": c, "candidates": [c]}
+                    return {"batches": []}
+
+            for bad_final in (
+                {},
+                {"name": "轴承", "material_id": 5},  # 缺少 unit / current_stock
+                {"name": "错料", "material_id": 6, "unit": "个", "current_stock": 9},  # material_id 与 5 不一致
+            ):
+                r_pf = _PostFuzzyBadStatsProvider(bad_final).query_stock("轴承")
+                assert r_pf["success"] is False and r_pf["error"] == "invalid_lookup_response"
+
+            # M-R11-02: HTTP 200 返回非 JSON 响应体时，stock_out / stock_in 必须报告 executed="unknown" 而非"未扣库"
+            from unittest.mock import patch
+
+            class _FakeResp:
+                status_code = 200
+
+                def json(self):
+                    raise ValueError("Expecting value")
+
+            bp_post = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
+            with patch("providers.base.requests.post", return_value=_FakeResp()):
+                raw_post_err = bp_post.http_post("/materials/stock-out", {"product_name": "螺母", "quantity": 1})
+            assert raw_post_err["success"] is False and raw_post_err.get("executed") == "unknown"
+            for op_name in ("stock_out", "stock_in"):
+                wrapped_u = warehouse_mcp._wrap_response(op_name, raw_post_err)
+                assert wrapped_u["ok"] is False and wrapped_u["executed"] == "unknown"
+                assert "没有扣任何库存" not in wrapped_u["say"]
+                assert "没有入库" not in wrapped_u["say"]
+                assert "执行结果未知" in wrapped_u["say"]
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):

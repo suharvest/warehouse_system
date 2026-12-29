@@ -246,12 +246,20 @@ class BaseProvider(ABC):
             try:
                 resp_data = response.json()
             except ValueError as e:
-                return {
+                err_resp = {
                     "success": False,
                     "status_code": status_code,
                     "error": f"invalid_json_response:{e}",
                     "message": f"API 返回非 JSON 响应 ({status_code})",
                 }
+                # M-R11-02: 写请求收到 2xx 但响应体非有效 JSON 时，无法证实未执行，
+                # 必须标记 executed="unknown" 防止调用方误播报"未扣库"并重复重试。
+                if 200 <= status_code < 300:
+                    err_resp["executed"] = "unknown"
+                    err_resp["message"] = (
+                        f"API 返回 {status_code} 但响应体非有效 JSON，执行结果未知，请到系统核对后再决定是否重试"
+                    )
+                return err_resp
             if status_code >= 400:
                 detail = resp_data.get("detail", str(resp_data)) if isinstance(resp_data, dict) else str(resp_data)
                 return {

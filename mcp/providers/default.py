@@ -451,6 +451,12 @@ class DefaultProvider(BaseProvider):
                         "error": (data.get("error") if isinstance(data, dict) else None) or "lookup_failed",
                         "message": f"产品 '{resolved_name}' 查询失败",
                     })
+                # M-R11-01: 模糊回查 product-stats 同样必须通过完整载荷校验与已解析 material_id 一致性核验
+                post_stats_err = self._validate_stats_payload(
+                    data, require_stock_fields=True, expected_material_id=resolved_material_id
+                )
+                if post_stats_err is not None:
+                    return post_stats_err
                 # 标记名称经过了模糊解析
                 data["resolved_from"] = product_name
                 if resolved_variant:
@@ -481,6 +487,13 @@ class DefaultProvider(BaseProvider):
                     "error": f"未找到与 '{product_name}' 匹配的产品",
                     "message": f"系统中没有与 '{product_name}' 相似的产品",
                 })
+
+        # M-R11-01: 统一校验最终 product-stats 必需库存字段与 ID 一致性，防 KeyError 或跨料混拼
+        final_stats_err = self._validate_stats_payload(
+            data, require_stock_fields=True, expected_material_id=resolved_material_id
+        )
+        if final_stats_err is not None:
+            return final_stats_err
 
         unit = data["unit"]
         quantity = data["current_stock"]
@@ -576,16 +589,23 @@ class DefaultProvider(BaseProvider):
 
     @staticmethod
     def _is_confirmed_not_found(resp) -> bool:
-        """仅把明确 404（或测试桩显式产品不存在/批次不存在）判为不存在；
-        绝不把 5xx、401/403、连接失败或超时误判为“字面物料不存在”。"""
+        """仅把后端明确返回的产品/批次不存在 404（非非JSON网关错误/连接错误）判为不存在；
+        绝不把 5xx、401/403、HTML/非JSON 404（B-R11-02）、连接失败或超时误判为“字面物料不存在”。"""
         if not isinstance(resp, dict):
             return False
         if "error" not in resp and resp.get("success", True):
             return False
+        err = str(resp.get("error") or "")
+        # B-R11-02: 非 JSON 响应（如反代 HTML 404 页）或传输异常绝不视作权威产品不存在
+        if (
+            err.startswith("invalid_json_response")
+            or err == "backend_unreachable"
+            or "timeout" in err.lower()
+        ):
+            return False
         sc = resp.get("status_code")
         if sc is not None:
-            return sc == 404
-        err = str(resp.get("error") or "")
+            return sc == 404 and bool(err.strip())
         return (
             "产品不存在" in err
             or "批次不存在" in err
@@ -645,8 +665,14 @@ class DefaultProvider(BaseProvider):
         )
 
     @staticmethod
-    def _validate_stats_payload(stats_data) -> dict | None:
-        """m-R9-02 / B-R10-01: 校验 /materials/product-stats 响应合法性，拒绝失败包络、缺身份包及不可哈希 ID。"""
+    def _validate_stats_payload(
+        stats_data,
+        *,
+        require_stock_fields: bool = False,
+        expected_material_id=None,
+    ) -> dict | None:
+        """m-R9-02 / B-R10-01 / B-R11-01 / M-R11-01: 校验 /materials/product-stats 响应合法性，
+        拒绝失败包络、空白或不可哈希 ID、缺身份包，以及可选的必需库存字段与目标 ID 一致性校验。"""
         if not isinstance(stats_data, dict) or stats_data.get("success") is False:
             return {
                 "success": False,
@@ -656,12 +682,20 @@ class DefaultProvider(BaseProvider):
                 or "物料查询返回失败或格式异常，已中止操作",
             }
         mid = stats_data.get("material_id")
-        if mid is not None and (isinstance(mid, bool) or not isinstance(mid, (int, str))):
-            return {
-                "success": False,
-                "error": "invalid_lookup_response",
-                "message": "物料查询返回 ID 格式异常，已中止操作",
-            }
+        if mid is not None:
+            if isinstance(mid, bool) or not isinstance(mid, (int, str)):
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料查询返回 ID 格式异常，已中止操作",
+                }
+            # B-R11-01: 空白字符串 material_id 视为非法
+            if isinstance(mid, str) and not mid.strip():
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料查询返回空白 ID，已中止操作",
+                }
         for field in ("name", "sku"):
             val = stats_data.get(field)
             if val is not None and not isinstance(val, str):
@@ -671,12 +705,36 @@ class DefaultProvider(BaseProvider):
                     "message": "物料查询返回字段格式异常，已中止操作",
                 }
         raw_name = stats_data.get("name")
-        if mid is None and not (isinstance(raw_name, str) and raw_name.strip()):
+        has_valid_mid = (isinstance(mid, int) and not isinstance(mid, bool)) or (
+            isinstance(mid, str) and bool(mid.strip())
+        )
+        has_valid_name = isinstance(raw_name, str) and bool(raw_name.strip())
+        if not has_valid_mid and not has_valid_name:
             return {
                 "success": False,
                 "error": "invalid_lookup_response",
                 "message": "物料查询响应缺少有效物料标识，已中止操作",
             }
+        if expected_material_id is not None and mid is not None and mid != expected_material_id:
+            return {
+                "success": False,
+                "error": "invalid_lookup_response",
+                "message": "物料查询响应与目标物料 ID 不一致，已中止操作",
+            }
+        if require_stock_fields:
+            unit = stats_data.get("unit")
+            stock = stats_data.get("current_stock")
+            if (
+                not isinstance(unit, str)
+                or isinstance(stock, bool)
+                or not isinstance(stock, (int, float))
+                or not math.isfinite(stock)
+            ):
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料库存响应缺少有效库存或单位字段，已中止查询",
+                }
         return None
 
     @classmethod

@@ -4963,15 +4963,19 @@ def _lookup_material_exact_with_itn_conflict(
                 )
             )
         ).fetchall()
+        # m-R11-02: 变体校验同样施加租户与仓库作用域过滤，与物料主表 m_scope 严格对齐
+        v_preds = [
+            _t_batches.c.material_id.in_(candidate_ids),
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if tenant_id is not None:
+            v_preds.append(_t_batches.c.tenant_id == tenant_id)
+        if warehouse_id is not None:
+            v_preds.append(_t_batches.c.warehouse_id == warehouse_id)
         v_rows = sa_conn.execute(
             select(_t_batches.c.material_id, _t_batches.c.variant)
-            .where(
-                and_(
-                    _t_batches.c.material_id.in_(candidate_ids),
-                    _t_batches.c.variant.is_not(None),
-                    _t_batches.c.variant != "",
-                )
-            )
+            .where(and_(*v_preds))
             .distinct()
         ).fetchall()
 

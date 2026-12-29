@@ -303,8 +303,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False},
         })
 
-    # Case 3c (M-R10-01): Oversized successful read/resolution (ok=True, executed=False, say_kind='tell').
-    # Preserve material identity, SKU, ok=True, and truncation metadata instead of degrading to -32002.
+    # Case 3c (M-R10-01 / M-R11-03): Operation-aware compaction for oversized successful
+    # read/resolution/search responses (ok=True, executed=False, say_kind='tell').
     if (
         isinstance(payload_obj, dict)
         and payload_obj.get('ok') is True
@@ -313,37 +313,81 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
     ):
         safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
         raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
-        compact_data = {}
-        for k, limit in (('name', 120), ('sku', 64), ('spec', 120)):
-            val = raw_data.get(k)
-            if isinstance(val, str) and val:
-                compact_data[k] = val[:limit] + ('…' if len(val) > limit else '')
-        if raw_data.get('entity_id') is not None:
-            compact_data['entity_id'] = raw_data.get('entity_id')
-        compact_data['truncated'] = True
-        if isinstance(raw_data.get('variants'), list):
-            compact_data['variants_truncated'] = True
-            compact_data['variants_total'] = raw_data.get('variants_total') or len(raw_data['variants'])
         raw_say = str(payload_obj.get('say') or '')
         compact_say = (raw_say[:240] + '…') if len(raw_say) > 240 else raw_say
-        compact_tell = {
-            'ok': True,
-            'executed': False,
-            'say': compact_say,
-            'say_kind': 'tell',
-            'data': compact_data,
-            'awaiting_confirm': None,
-        }
-        for include_sc in (True, False):
-            tell_res = {
-                'content': [{'type': 'text', 'text': _dump_compact(compact_tell)}],
-                'isError': False,
+
+        if isinstance(raw_data.get('items'), list):
+            # M-R11-03: 搜索结果感知压缩——保留 total 与尽可能多的紧凑条目（name/sku/stock/unit/location），
+            # 绝不丢弃全部 items 仅返回 {"truncated": true}。
+            total_val = raw_data.get('total')
+            if not isinstance(total_val, int):
+                total_val = len(raw_data['items'])
+            compact_items = []
+            for it in raw_data['items']:
+                if not isinstance(it, dict):
+                    continue
+                c_it = {}
+                for k, lim in (('name', 80), ('sku', 48), ('unit', 16), ('location', 48), ('type', 24)):
+                    v = it.get(k)
+                    if isinstance(v, str) and v:
+                        c_it[k] = (v[:lim] + '…') if len(v) > lim else v
+                for k in ('stock', 'qty', 'quantity', 'entity_id', 'id'):
+                    if it.get(k) is not None and not isinstance(it.get(k), (dict, list)):
+                        c_it[k] = it.get(k)
+                if c_it:
+                    compact_items.append(c_it)
+            for keep_n in range(len(compact_items), 0, -1):
+                sub_items = compact_items[:keep_n]
+                search_payload = {
+                    'ok': True,
+                    'executed': False,
+                    'say': f'找到{total_val}条匹配，已返回{len(sub_items)}条（结果过长已裁剪）。',
+                    'say_kind': 'tell',
+                    'data': {'total': total_val, 'items': sub_items, 'truncated': True},
+                    'awaiting_confirm': None,
+                }
+                for include_sc in (True, False):
+                    s_res = {
+                        'content': [{'type': 'text', 'text': _dump_compact(search_payload)}],
+                        'isError': False,
+                    }
+                    if include_sc:
+                        s_res['structuredContent'] = search_payload
+                    s_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': s_res})
+                    if len(s_frame.encode('utf-8')) <= max_bytes:
+                        return s_frame
+        elif isinstance(raw_data.get('name'), str) and raw_data.get('name'):
+            # 单物料解析 / 单物料库存查询：保留物料身份、SKU、数量/单位及截断标记
+            compact_data = {}
+            for k, limit in (('name', 120), ('sku', 64), ('spec', 120), ('unit', 16), ('location', 64)):
+                val = raw_data.get(k)
+                if isinstance(val, str) and val:
+                    compact_data[k] = val[:limit] + ('…' if len(val) > limit else '')
+            for k in ('entity_id', 'qty', 'stock', 'current_stock', 'batch_count', 'low_stock'):
+                if raw_data.get(k) is not None and not isinstance(raw_data.get(k), (dict, list)):
+                    compact_data[k] = raw_data.get(k)
+            compact_data['truncated'] = True
+            if isinstance(raw_data.get('variants'), list):
+                compact_data['variants_truncated'] = True
+                compact_data['variants_total'] = raw_data.get('variants_total') or len(raw_data['variants'])
+            compact_tell = {
+                'ok': True,
+                'executed': False,
+                'say': compact_say,
+                'say_kind': 'tell',
+                'data': compact_data,
+                'awaiting_confirm': None,
             }
-            if include_sc:
-                tell_res['structuredContent'] = compact_tell
-            tell_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': tell_res})
-            if len(tell_frame.encode('utf-8')) <= max_bytes:
-                return tell_frame
+            for include_sc in (True, False):
+                tell_res = {
+                    'content': [{'type': 'text', 'text': _dump_compact(compact_tell)}],
+                    'isError': False,
+                }
+                if include_sc:
+                    tell_res['structuredContent'] = compact_tell
+                tell_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': tell_res})
+                if len(tell_frame.encode('utf-8')) <= max_bytes:
+                    return tell_frame
 
     # Case 4: Any other oversized result frame (e.g. non-vocab read failure or huge id)
     if 'structuredContent' in res:
