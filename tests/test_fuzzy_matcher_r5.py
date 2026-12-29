@@ -1049,6 +1049,30 @@ class TestSpokenSpecFuzzyResolution:
                     assert body_tv["batch"]["variant"] == "M4"
                     with eng.begin() as conn:
                         conn.execute(_t_records.delete().where(_t_records.c.material_id == m_iso2))
+
+                    # B-R21-01: 仅有已耗尽历史规格 M40（无活跃规格、无历史 M4）时，
+                    # 显式入库新规格 variant='M4'（allow_new_variant=False 与 True 两种取值）
+                    # 绝不得被已耗尽的 M40 以 96.7 分静默替换。
+                    for allow_new in (False, True):
+                        with eng.begin() as conn:
+                            conn.execute(_t_batches.delete().where(_t_batches.c.material_id == m_iso2))
+                            conn.execute(_t_batches.insert().values(
+                                batch_no=f"BISO-EXM40-{tag}", material_id=m_iso2, variant="M40",
+                                quantity=0, initial_quantity=5, is_exhausted=1,
+                                warehouse_id=default_warehouse_id, location="EX40", tenant_id=1,
+                            ))
+                        r_new_v = admin_client.post("/api/materials/stock-in", json={
+                            "product_name": f"隔离料{tag}", "variant": "M4", "quantity": 2,
+                            "allow_new_variant": allow_new,
+                            "reason_category": "purchase", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_new_v.status_code == 200
+                        body_nv = r_new_v.json()
+                        assert body_nv["success"] is True
+                        assert body_nv["batch"]["variant"] == "M4"
+                        with eng.begin() as conn:
+                            conn.execute(_t_records.delete().where(_t_records.c.material_id == m_iso2))
                 finally:
                     with eng.begin() as conn:
                         conn.execute(_t_batches.delete().where(_t_batches.c.material_id == m_iso2))

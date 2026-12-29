@@ -196,8 +196,12 @@ class DefaultProvider(BaseProvider):
             if _routing_fallback or not _BATCH_NO_RE.fullmatch(str(product_name or "").strip()):
                 return original_resp
             batch_resp = self.query_batch(product_name, _routing_fallback=True)
-            if isinstance(batch_resp, dict) and batch_resp.get("success"):
-                return batch_resp
+            if isinstance(batch_resp, dict):
+                if batch_resp.get("success"):
+                    return batch_resp
+                # M-R21-01: 路由回退查询到畸形 200 成功包络时，透传结构化校验失败
+                if batch_resp.get("error") == "invalid_batch_response":
+                    return batch_resp
             return original_resp
 
         # 先尝试精确查询，同时做多义检测
@@ -1265,8 +1269,7 @@ class DefaultProvider(BaseProvider):
             "/batches/by-no",
             params={"batch_no": raw_bn, "include_exhausted": True},
         )
-        if _routing_fallback:
-            return resp
+        # M-R20-01 / M-R21-01: 在 _routing_fallback 提前返回前即校验主路径成功批次包络
         if isinstance(resp, dict) and resp.get("success") is True:
             if not self._is_valid_batch_hit(resp):
                 return {
@@ -1274,6 +1277,8 @@ class DefaultProvider(BaseProvider):
                     "error": "invalid_batch_response",
                     "message": "批次查询响应格式异常，缺少有效批次信息",
                 }
+            return resp
+        if _routing_fallback:
             return resp
         # 仅在字面未命中（明确不存在）时做只读归一化回退，且仅当唯一命中时才返回
         if self._is_confirmed_not_found(resp):

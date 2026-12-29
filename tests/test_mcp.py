@@ -3998,6 +3998,24 @@ class TestMCPDomainVocabulary:
             qb_bad = _BatchMalformed200Provider().query_batch("b123")
             assert qb_bad["success"] is False and qb_bad["error"] == "invalid_batch_response"
 
+            # M-R21-01: query_stock("20250101-1") 路由回退到 /batches/by-no 返回畸形 {"success": True}
+            # 同样必须返回 invalid_batch_response，绝不得透传空 success=True。
+            class _RoutedBatchMalformed200Provider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    if path == "/materials/product-stats":
+                        return {"success": False, "status_code": 404, "error": "产品不存在"}
+                    if path == "/fuzzy-match":
+                        return {"confident": False, "best_match": None, "candidates": []}
+                    if path == "/batches/by-no":
+                        return {"success": True}
+                    return {"error": "unexpected"}
+
+            qs_bad_batch = _RoutedBatchMalformed200Provider().query_stock("20250101-1")
+            assert qs_bad_batch["success"] is False and qs_bad_batch["error"] == "invalid_batch_response"
+
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):
                 def __init__(self, fm_resp):

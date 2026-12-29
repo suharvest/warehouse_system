@@ -5307,18 +5307,20 @@ async def stock_in(
             # B-R20-01: 显式传入归一化等价的历史规格（如 'M Four' / 'm4' / 'Ｍ４' -> 已耗尽 'M4'）
             # 须在调用模糊匹配前直接保留唯一历史规格，避免被活跃 'M40' 以 96.7 分替换。
             effective_variant = hist_norm_matches[0]
-        else:
-            # B-R20-03: 强制按当前租户与仓库隔离，并包含已耗尽历史变体
+        elif not request.allow_new_variant:
+            # B-R20-03 / B-R21-01: 仅模糊相似回退保持 active-only（include_exhausted=False）
+            # 且按当前租户与仓库隔离，防止已耗尽近似规格（如 M40）静默覆盖用户显式新规格（如 M4）；
+            # allow_new_variant=True 时直接保留新规格。
             vres = get_fuzzy_matcher().resolve_variant_in_scope(
                 material_id,
                 wh_id,
                 candidate_variant,
                 tenant_id=current_user.tenant_id,
-                include_exhausted=True,
+                include_exhausted=False,
             )
             if vres['confident'] and vres['best_match']:
                 effective_variant = vres['best_match']['name']
-            elif vres['candidates'] and not request.allow_new_variant:
+            elif vres['candidates']:
                 v_names = [c['name'] for c in vres['candidates'][:5]]
                 return StockInResponse(
                     success=False, error="variant_ambiguous",
