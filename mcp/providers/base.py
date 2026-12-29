@@ -312,13 +312,18 @@ class BaseProvider(ABC):
             return short
         got_response = False
         status_code = None
+        response = None
         try:
             headers = self.get_auth_headers()
+            # M-R18-01: 使用 stream=True 先确认收到响应头（got_response=True）再消费响应体，
+            # 从而把 TLS 建连握手失败（got_response=False）与响应体读取期 TLS/断连失败
+            # （got_response=True -> executed="unknown"）彻底解耦，并在 finally 中可靠关闭连接。
             response = requests.post(
                 f"{self.base_url}{endpoint}",
                 json=data,
                 headers=headers,
                 timeout=self.timeout,
+                stream=True,
             )
             status_code = response.status_code
             got_response = True
@@ -377,8 +382,9 @@ class BaseProvider(ABC):
         except (requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout) as e:
             err_resp = self._trip_backend_down(endpoint, e)
-            # M-R14-01 / M-R15-01 / m-R16-01: 仅在响应头已到达后失败或确认属发包后响应/读体异常时
-            # 标记 executed="unknown"；TCP 建连超时（ConnectTimeout）严格保持 backend_unreachable。
+            # M-R14-01 / M-R15-01 / M-R18-01 / m-R16-01:
+            # 响应头已到达后在读体期发生的任意断连/TLS/超时（got_response=True）或确认属发包后异常，
+            # 一律标记 executed="unknown"；建连超时与 TLS 握手失败保持 backend_unreachable。
             if (
                 got_response
                 and (status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504))
@@ -393,15 +399,22 @@ class BaseProvider(ABC):
                 "error": str(e),
                 "message": f"API 请求失败: {e}",
             }
-            # M-R16-01: 发包后响应头解析失败（如 urllib3 InvalidHeader: 重复 Content-Length）
-            # 同样无法证实未执行，必须标记 executed="unknown"
+            # M-R16-01 / M-R18-01: 发包后响应头解析失败或读体期异常（含 ssl.SSLError）均须标 executed="unknown"
             if (
                 got_response
                 and (status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504))
             ) or self._is_post_send_response_error(e):
                 err_resp["executed"] = "unknown"
-                err_resp["message"] = f"响应解析异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+                err_resp["message"] = f"响应解析或读取异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
             return err_resp
+        finally:
+            if response is not None:
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     # ── 6 个业务方法（子类必须实现） ──
 

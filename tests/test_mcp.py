@@ -3813,12 +3813,68 @@ class TestMCPDomainVocabulary:
             wrapped_ct = warehouse_mcp._wrap_response("stock_out", raw_ct)
             assert wrapped_ct["ok"] is False and wrapped_ct["executed"] is False
 
-            # M-R17-01 负向对照：纯客户端出站非法请求头（不包裹 urllib3 响应异常）请求未发出，仍保持 executed=False
-            with patch("providers.base.requests.post", side_effect=_req_exc.exceptions.InvalidHeader("Bad client header")):
-                raw_client_hdr = bp_ct.stock_out("螺母", 1, "consume", "", "op", False)
-            assert raw_client_hdr["success"] is False and raw_client_hdr.get("executed") != "unknown"
-            wrapped_ch = warehouse_mcp._wrap_response("stock_out", raw_client_hdr)
-            assert wrapped_ch["ok"] is False and wrapped_ch["executed"] is False
+            # M-R17-01 / m-R18-01 负向对照：使用全新 Provider 实例并断言 mock_post 被实际调用一次，
+            # 验证纯客户端出站非法请求头与 TLS 握手失败均保持 executed=False。
+            import ssl as _ssl
+            for pre_exc in (
+                _req_exc.exceptions.InvalidHeader("Bad client header"),
+                _req_exc.exceptions.SSLError("TLS handshake failed"),
+            ):
+                bp_pre = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
+                with patch("providers.base.requests.post", side_effect=pre_exc) as mock_pre_post:
+                    raw_pre = bp_pre.stock_out("螺母", 1, "consume", "", "op", False)
+                mock_pre_post.assert_called_once()
+                assert raw_pre["success"] is False and raw_pre.get("executed") != "unknown"
+                wrapped_pre = warehouse_mcp._wrap_response("stock_out", raw_pre)
+                assert wrapped_pre["ok"] is False and wrapped_pre["executed"] is False
+
+            # M-R18-01: HTTPS 响应头 200 已到达但在消费响应体阶段触发 ssl.SSLError（流式读取中断），
+            # stock_out / stock_in / move_batch_location 均须保留 executed="unknown" 并关闭响应对象。
+            class _TlsInterruptedRaw:
+                def __init__(self):
+                    self.closed = False
+
+                def stream(self, chunk_size, decode_content=True):
+                    yield b'{"success":'
+                    raise _ssl.SSLError("DECRYPTION_FAILED_OR_BAD_RECORD_MAC")
+
+                def read(self, *a, **k):
+                    raise _ssl.SSLError("DECRYPTION_FAILED_OR_BAD_RECORD_MAC")
+
+                def release_conn(self):
+                    self.closed = True
+
+                def close(self):
+                    self.closed = True
+
+            def _make_tls_body_response(*a, **k):
+                assert k.get("stream") is True
+                r = _req_exc.Response()
+                r.status_code = 200
+                r.raw = _TlsInterruptedRaw()
+                return r
+
+            for op_name, call_fn_factory in (
+                ("stock_out", lambda p: p.stock_out("螺母", 1, "consume", "", "op", False)),
+                ("stock_in", lambda p: p.stock_in("螺母", 1, "purchase", "", "op", False)),
+                ("move_batch_location", lambda p: p.move_batch_location("B1", "A1")),
+            ):
+                bp_tls = DefaultProvider({"api_base_url": "https://127.0.0.1:1"})
+                created_resps = []
+
+                def _side_tls(*a, **k):
+                    r = _make_tls_body_response(*a, **k)
+                    created_resps.append(r)
+                    return r
+
+                with patch("providers.base.requests.post", side_effect=_side_tls) as mock_tls_post:
+                    raw_tls = call_fn_factory(bp_tls)
+                mock_tls_post.assert_called_once()
+                assert created_resps and created_resps[0].raw.closed is True
+                assert raw_tls["success"] is False and raw_tls.get("executed") == "unknown"
+                wrapped_tls = warehouse_mcp._wrap_response(op_name, raw_tls)
+                assert wrapped_tls["ok"] is False and wrapped_tls["executed"] == "unknown"
+                assert "执行结果未知" in wrapped_tls["say"]
 
             # M-R13-02 / M-R14-02 / M-R14-03: 外部 ERP 词表 schema 漂移（非 list items、
             # 非布尔 success="false"、记录级改名 productName）必须返回结构化失败；
