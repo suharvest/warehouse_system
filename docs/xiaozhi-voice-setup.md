@@ -10,11 +10,13 @@
    - 按当前 API Key 绑定的租户/授权仓库提取去重后的启用物料名，活跃库存优先排序，返回 `scope_id` 供客户端分桶缓存，并按 FastMCP `content` + `structuredContent` 双份 JSON-RPC 帧 `<= 10240 B` 严格截断；**不耦合任何特定语音服务端（零 OVS 依赖）**。
 2. **多候选歧义选单：`say_kind="ask"` + `data.candidates`**
    - 当名称或短型号（如 `M4`）命中多个相近物料且分差不足时，返回 `ok: false`、`executed: false`、`say_kind: "ask"`，绝不盲目扣减库存。
-   - `data.candidates` 返回最多前 3 项，字段为 `name`（优先取真实物料名 `canonical_name`，避免把 SKU 重复当名字展示）、`sku`、`spec`、`score`、`stock`，供 Watcher 触屏/旋钮直接展示选单，用户选中后按确定名称/编码重试即可确定性执行。
+   - `data.candidates` 返回最多前 3 项，字段为 `name`（优先取真实物料名 `canonical_name`，避免把 SKU 重复当名字展示）、`sku`、`spec`、`score`、`stock`（`stock=0` 精确保留，不丢为 `None`；`(name, spec)` 撞名时播报自动附带 SKU），供 Watcher 触屏/旋钮直接展示选单，用户选中后按确定名称/编码重试即可确定性执行。
 3. **执行态契约 + 默认出库类型 + 中/英文口语规格 ITN**
    - 所有响应统一返回 `ok`、`executed`、`say`、`say_kind`、`data`、`awaiting_confirm`；写操作失败（`say_kind: "fail"`）额外注入 `notice` 反幻觉提示，且 `say` 以 `【操作失败，未执行】` 或 `【执行结果未知】` 开头。
    - `stock_out` 默认 `reason_category="consume"`（领用），对齐 `stock_in` 默认 `"purchase"`，用户未说明用途时无需追问即可调用。
-   - 中/英文口语规格 ITN 在 MCP 入口（`mcp/providers/normalize.py`）与模糊匹配层（`backend/fuzzy_match.py`）对称生效，常见转换示例：`M四` / `M Four` / `M-four` → `M4`、`CM Four` → `CM4`、`M Four by Twelve` → `M4x12`、`四百瓦` / `four hundred watts` → `400W`、`二十四伏五安` / `twenty four volts five amps` → `24V 5A`、`四x零七十五` → `4x0.75`。
+   - 中/英文口语规格 ITN 已收拢为**唯一共享模块 `backend/spoken_itn.py`**（由 `mcp/providers/normalize.py` 与 `backend/fuzzy_match.py` 共同加载，零复制漂移）。
+   - 匹配策略为**非破坏性**：MCP 入口仅做安全字面清洗（保留原始输入优先字面精确匹配），ITN 仅用于非破坏性候选召回；若字面命中与 ITN 归一化命中不同物料，强制返回 `ambiguous_name`（含全部候选），绝不静默错扣。
+   - 具严格词边界与复合数词语法保护：`M四` / `M Four` / `M-four` → `M4`、`CM Four` → `CM4`、`M Four by Twelve` → `M4x12`、`四百瓦` / `four hundred watts` → `400W`、`十千瓦` → `10kW`、`二十四伏五安` / `twenty four volts five amps` → `24V 5A`、`四x零七十五` → `4x0.75`；`三安光电`、`五瓦楞纸箱`、`nut four`、`one by one` 等普通词/品牌名不受误改。
 
 ## 2. `xiaozhi-server` 仓管配置示例（即拷即用）
 
