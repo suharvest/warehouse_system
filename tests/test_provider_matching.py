@@ -979,3 +979,31 @@ class TestReviewFindings:
         # 3) 查字面精确存在的 M4 仍可安全命中缓存
         hit_lit, err_lit = p._locate("M4", fuzzy=True)
         assert err_lit is None and hit_lit["code"] == "M4"
+
+        # 4) B-R9-01: 强制刷新受防抖/策略抑制（_may_force_refresh() 为 False）时，
+        # 绝不得回退旧缓存授权依赖归一化/同音词的 M4 目标。
+        self._fresh()
+        live = [{"name": "螺母", "code": "M4", "spec": ""}]
+
+        class SuppressedP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TSUPP"}
+
+            def _fetch_items(self):
+                return list(live), None
+
+        sp = SuppressedP()
+        assert sp._locate("M4", fuzzy=True)[0]["code"] == "M4"
+        # 先触发一次 miss 强制刷新进入防抖窗口（真实抑制），随后上游新增 M四
+        assert sp._locate("绝不存在的料", fuzzy=True)[0] is None
+        assert sp._may_force_refresh() is False
+        live.append({"name": "螺母B", "code": "M四", "spec": ""})
+        hit_sup, err_sup = sp._locate("M四", fuzzy=True)
+        assert hit_sup is None
+        assert err_sup is not None and err_sup["success"] is False
+        assert err_sup["error"] == "catalog_refresh_suppressed"
+        # 字面精确命中的 M4 在防抖期内仍可安全返回
+        assert sp._locate("M4", fuzzy=True)[0]["code"] == "M4"

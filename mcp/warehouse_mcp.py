@@ -637,30 +637,36 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         """Provider 实际给了多少候选（可能已被它自己截断，见 _clarify_tail）。"""
         return len(resp.get("candidates") or [])
 
+    def _bounded_spec_and_variants(extra: dict, max_variants: int = 5, max_spec_chars: int = 120):
+        """M-R8-03 / M-R9-02: 统一限制规格串与 variants 列表尺寸，防超 WS 12KB 帧限。"""
+        variants_list = extra.get("variants")
+        str_variants = (
+            [str(v) for v in variants_list if v]
+            if isinstance(variants_list, list) and variants_list
+            else []
+        )
+        total_v = len(str_variants)
+        capped_variants = str_variants[:max_variants] if str_variants else None
+        truncated = total_v > max_variants
+        raw_var = extra.get("variant")
+        if raw_var:
+            spec = str(raw_var)
+        elif capped_variants:
+            spec = "/".join(capped_variants)
+            if truncated:
+                spec = f"{spec} 等{total_v}种"
+        else:
+            spec = ""
+        if len(spec) > max_spec_chars:
+            spec = spec[: max_spec_chars - 1] + "…"
+            truncated = True
+        return spec, capped_variants, truncated, total_v
+
     def _candidates(limit=3):
         out = []
-        max_variants = 5
-        max_spec_chars = 120
         for c in (resp.get("candidates") or [])[:limit]:
             extra = c.get("extra") or {}
-            variants_list = extra.get("variants")
-            capped_variants = None
-            if isinstance(variants_list, list) and variants_list:
-                str_variants = [str(v) for v in variants_list if v]
-                if str_variants:
-                    capped_variants = str_variants[:max_variants]
-            raw_var = extra.get("variant")
-            if raw_var:
-                spec = str(raw_var)
-            elif capped_variants:
-                total_v = len(variants_list)
-                spec = "/".join(capped_variants)
-                if total_v > max_variants:
-                    spec = f"{spec} 等{total_v}种"
-            else:
-                spec = ""
-            if len(spec) > max_spec_chars:
-                spec = spec[: max_spec_chars - 1] + "…"
+            spec, capped_variants, _trunc, _tot = _bounded_spec_and_variants(extra)
             # SKU / name+variant 组合索引条目的 c["name"] 可能是纯 SKU（如 "ELC-CM4"），
             # 优先取 extra.canonical_name 展示真实物料名，避免播报成 "ELC-CM4（ELC-CM4）"。
             name = extra.get("canonical_name") or c.get("name", "")
@@ -933,7 +939,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             extra = best.get("extra") or {}
             best_name = extra.get("canonical_name") or best.get("name", "")
             best_sku = extra.get("sku") or best.get("sku") or ""
-            best_spec = extra.get("variant") or "/".join(extra.get("variants") or [])
+            best_spec, capped_variants, var_trunc, var_total = _bounded_spec_and_variants(extra)
             say = f"我识别为{best_name}。"
             data = {"name": best_name}
             if best.get("entity_id") is not None:
@@ -942,9 +948,11 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 data["sku"] = best_sku
             if best_spec:
                 data["spec"] = best_spec
-            variants_list = extra.get("variants")
-            if isinstance(variants_list, list) and variants_list:
-                data["variants"] = list(variants_list)
+            if capped_variants:
+                data["variants"] = capped_variants
+            if var_trunc:
+                data["variants_truncated"] = True
+                data["variants_total"] = var_total
         elif resp.get("candidates"):
             candidates = _candidates()
             data["candidates"] = candidates

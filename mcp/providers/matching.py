@@ -678,26 +678,35 @@ class LocalMatchMixin:
 
         ranked = self._dedupe(self._rank(query, indexed) if indexed else [])
 
-        # 缓存里没有**字面精确**命中 → 强制权威刷新一次再判（M-R3-05 / M-R4-01 / M-R7-02）。
+        # 缓存里没有**字面精确**命中 → 强制权威刷新一次再判（M-R3-05 / M-R4-01 / M-R7-02 / B-R9-01）。
         # 无论是否覆写 _score()，仅靠 ITN/归一化得到 1.0 分不算字面命中；
-        # 刷新返回空目录时也必须替换旧排序；刷新失败时绝不可回退旧缓存授权归一化匹配。
+        # 刷新返回空目录时也必须替换旧排序；刷新失败或受防抖/策略抑制时，
+        # 绝不可回退旧缓存授权非字面匹配目标（空命中允许走防抖直接返回 not_found）。
         has_literal_top = (
             bool(ranked)
             and ranked[0][0] >= 0.999
             and bool(self._literal_matches(query, [ranked[0][1]]))
         )
-        if from_cache and not has_literal_top and self._may_force_refresh():
-            logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
-            fresh, err2, _ = self._load_items(force=True, allow_stale=False)
-            if err2 is not None:
+        if from_cache and not has_literal_top:
+            if self._may_force_refresh():
+                logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
+                fresh, err2, _ = self._load_items(force=True, allow_stale=False)
+                if err2 is not None:
+                    return None, {
+                        "success": False,
+                        "error": (err2.get("error") if isinstance(err2, dict) else None)
+                        or "catalog_refresh_failed",
+                        "message": (err2.get("message") if isinstance(err2, dict) else None)
+                        or "ERP 物料目录刷新失败，无法确认是否存在新增字面同名物料，已中止匹配",
+                    }
+                ranked = self._dedupe(self._rank(query, fresh) if fresh else [])
+            elif ranked:
+                # B-R9-01: 强制刷新被防抖或策略抑制时，绝不得授权依赖归一化/同音词的旧缓存目标
                 return None, {
                     "success": False,
-                    "error": (err2.get("error") if isinstance(err2, dict) else None)
-                    or "catalog_refresh_failed",
-                    "message": (err2.get("message") if isinstance(err2, dict) else None)
-                    or "ERP 物料目录刷新失败，无法确认是否存在新增字面同名物料，已中止匹配",
+                    "error": "catalog_refresh_suppressed",
+                    "message": "ERP 物料目录刷新暂受限，无法确认是否存在新增字面同名物料，请稍后重试或提供准确编码",
                 }
-            ranked = self._dedupe(self._rank(query, fresh) if fresh else [])
 
         if not ranked:
             return None, self._not_found(query)

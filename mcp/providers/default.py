@@ -259,6 +259,9 @@ class DefaultProvider(BaseProvider):
                 for syn_name in self._synonym_variants(lookup_name):
                     syn_data = self.http_get("/materials/product-stats", params={"name": syn_name})
                     if isinstance(syn_data, dict) and "error" not in syn_data:
+                        stats_err = self._validate_stats_payload(syn_data)
+                        if stats_err is not None:
+                            return stats_err
                         syn_entry = {
                             "name": syn_data.get("name", syn_name),
                             "score": 100.0,
@@ -289,9 +292,8 @@ class DefaultProvider(BaseProvider):
                             syn_hit_conflict = True
 
             exact_same = self._merge_distinct_candidates(exact_raw)
-            if (not resolve_result.get("confident") and len(exact_same) > 1) or (
-                syn_hit_conflict and len(exact_same) > 1
-            ):
+            # m-R9-03: 只要去重后存在多个不同具体精确/满分等价目标，无论上游 confident 标记如何均须澄清
+            if len(exact_same) > 1:
                 items = "、".join(_fmt(c) for c in exact_same[:6])
                 return {
                     "success": False,
@@ -306,6 +308,9 @@ class DefaultProvider(BaseProvider):
 
         # 精确查询成功时，仍需检查是否存在同名多条或字面/ITN/同音词冲突（精确匹配只返回第一条）
         if "error" not in data:
+            stats_err = self._validate_stats_payload(data)
+            if stats_err is not None:
+                return stats_err
             resolved_material_id = data.get("material_id")
             ambig = _check_exact_ambiguity(product_name, data, check_synonym=True)
             if ambig is not None:
@@ -328,7 +333,11 @@ class DefaultProvider(BaseProvider):
                 for syn_name in syn_variants:
                     syn_data = self.http_get("/materials/product-stats", params={"name": syn_name})
                     syn_exact_ok = isinstance(syn_data, dict) and "error" not in syn_data
-                    if not syn_exact_ok and isinstance(syn_data, dict) and not self._is_confirmed_not_found(syn_data):
+                    if syn_exact_ok:
+                        stats_err = self._validate_stats_payload(syn_data)
+                        if stats_err is not None:
+                            return stats_err
+                    elif isinstance(syn_data, dict) and not self._is_confirmed_not_found(syn_data):
                         return {
                             "success": False,
                             "error": syn_data.get("error", "lookup_failed"),
@@ -620,6 +629,47 @@ class DefaultProvider(BaseProvider):
         )
 
     @staticmethod
+    def _validate_stats_payload(stats_data) -> dict | None:
+        """m-R9-02: 校验 /materials/product-stats 响应中的 material_id/name/sku 合法性，防不可哈希 ID 泄漏 TypeError。"""
+        if not isinstance(stats_data, dict):
+            return {
+                "success": False,
+                "error": "invalid_lookup_response",
+                "message": "物料查询返回格式异常，已中止操作",
+            }
+        mid = stats_data.get("material_id")
+        if mid is not None and (isinstance(mid, bool) or not isinstance(mid, (int, str))):
+            return {
+                "success": False,
+                "error": "invalid_lookup_response",
+                "message": "物料查询返回 ID 格式异常，已中止操作",
+            }
+        for field in ("name", "sku"):
+            val = stats_data.get(field)
+            if val is not None and not isinstance(val, str):
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料查询返回字段格式异常，已中止操作",
+                }
+        return None
+
+    @classmethod
+    def _candidate_sort_key(cls, item: dict) -> tuple:
+        """m-R9-01: 确定性排序键（分数降序 + 具体目标身份升序），保证多解释同分截断顺序无关。"""
+        extra = item.get("extra") or {}
+        eid = item.get("entity_id")
+        return (
+            -float(item.get("score") or 0.0),
+            0 if eid is not None else 1,
+            str(eid) if eid is not None else "",
+            str(extra.get("canonical_name") or item.get("name") or ""),
+            str(extra.get("variant") or "").strip(),
+            str(extra.get("sku") or "").strip(),
+            str(item.get("name") or ""),
+        )
+
+    @staticmethod
     def _is_valid_candidate_item(item) -> bool:
         if not isinstance(item, dict):
             return False
@@ -704,6 +754,20 @@ class DefaultProvider(BaseProvider):
                     "error": "invalid_ambiguity_response",
                     "message": "物料歧义校验返回自相矛盾，已中止操作",
                 }
+            # m-R9-03: confident=True 时 candidates 中不得存在多个同最高分（或 >=100）的不同具体目标
+            if confident and len(cands) >= 2:
+                best_score = float(best["score"])
+                top_keys = {
+                    self._candidate_key(c)
+                    for c in cands
+                    if float(c["score"]) >= best_score or float(c["score"]) >= 100.0
+                }
+                if len(top_keys) > 1:
+                    return None, {
+                        "success": False,
+                        "error": "invalid_ambiguity_response",
+                        "message": "物料歧义校验返回自相矛盾，已中止操作",
+                    }
         return res, None
 
     @staticmethod
@@ -732,21 +796,31 @@ class DefaultProvider(BaseProvider):
 
     @classmethod
     def _pick_better_fuzzy_result(cls, cur: dict | None, nxt: dict | None) -> dict | None:
-        """M-R8-01: 顺序无关地合并多个解释的模糊匹配结果。
+        """M-R8-01 / M-R9-01 / m-R9-01: 顺序无关地合并多个解释的模糊匹配结果。
 
-        - 若其中之一 confident，优先保留 confident（两方各自强命中冲突已由上层 merged 拦截）；
-        - 若均非 confident，合并全部非空候选按分降序去重，避免先出现的空结果遮蔽后续澄清候选。
+        - 若一方 confident 另一方非 confident，保留 confident 方；
+        - 若双方均 confident 且指向同一具体目标（entity_id + variant 一致），保留 confident=True（M-R9-01）；
+        - 其余情形（双方均非 confident 或双方 confident 但指向不同目标），按确定性身份次序合并去重（m-R9-01）。
         """
         if cur is None:
             return nxt
         if nxt is None:
             return cur
-        if cur.get("confident") and not nxt.get("confident"):
+        cur_conf = bool(cur.get("confident") and cur.get("best_match"))
+        nxt_conf = bool(nxt.get("confident") and nxt.get("best_match"))
+        if cur_conf and not nxt_conf:
             return cur
-        if nxt.get("confident") and not cur.get("confident"):
+        if nxt_conf and not cur_conf:
             return nxt
+        if cur_conf and nxt_conf:
+            if cls._candidate_key(cur["best_match"]) == cls._candidate_key(nxt["best_match"]):
+                return cur if cls._candidate_sort_key(cur["best_match"]) <= cls._candidate_sort_key(nxt["best_match"]) else nxt
         combined = list(cur.get("candidates") or []) + list(nxt.get("candidates") or [])
-        combined.sort(key=lambda c: float(c.get("score") or 0.0), reverse=True)
+        if cur_conf and cur.get("best_match"):
+            combined.append(cur["best_match"])
+        if nxt_conf and nxt.get("best_match"):
+            combined.append(nxt["best_match"])
+        combined.sort(key=cls._candidate_sort_key)
         merged = cls._merge_distinct_candidates(combined)[:5]
         return {
             "confident": False,
@@ -770,7 +844,11 @@ class DefaultProvider(BaseProvider):
 
         lit = self.http_get("/materials/product-stats", params={"name": product_name})
         lit_ok = isinstance(lit, dict) and "error" not in lit
-        if not lit_ok and not self._is_confirmed_not_found(lit):
+        if lit_ok:
+            stats_err = self._validate_stats_payload(lit)
+            if stats_err is not None:
+                return product_name, stats_err
+        elif not self._is_confirmed_not_found(lit):
             return product_name, {
                 "success": False,
                 "error": (lit.get("error") if isinstance(lit, dict) else None) or "lookup_failed",
@@ -800,7 +878,11 @@ class DefaultProvider(BaseProvider):
         for syn_name in syn_variants:
             syn = self.http_get("/materials/product-stats", params={"name": syn_name})
             syn_ok = isinstance(syn, dict) and "error" not in syn
-            if not syn_ok and not self._is_confirmed_not_found(syn):
+            if syn_ok:
+                stats_err = self._validate_stats_payload(syn)
+                if stats_err is not None:
+                    return product_name, stats_err
+            elif not self._is_confirmed_not_found(syn):
                 return product_name, {
                     "success": False,
                     "error": (syn.get("error") if isinstance(syn, dict) else None) or "lookup_failed",

@@ -770,6 +770,42 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         assert ask_body['ok'] is False and ask_body['executed'] is False
         assert ask_body['say_kind'] == 'ask'
         assert {c['sku'] for c in ask_body['data']['candidates']} == {'MTR-000', 'MTR-001', 'MTR-002'}
+
+        # M-R9-02: confident resolve_name 含 400 个规格时，_wrap_response 须限制 spec/variants 尺寸
+        # 并保留物料身份、SKU、ok=True 及截断元数据，整帧严格 <= MAX_WS_FRAME_BYTES。
+        many_400 = [f'MOD-{i:04d}' for i in range(400)]
+        raw_resolve_400 = {
+            'confident': True,
+            'best_match': {
+                'name': '精密伺服电机',
+                'entity_id': 99,
+                'score': 100.0,
+                'extra': {
+                    'canonical_name': '精密伺服电机',
+                    'sku': 'SRV-400',
+                    'variants': many_400,
+                },
+            },
+            'candidates': [],
+        }
+        wrapped_res = warehouse_mcp._wrap_response('resolve_name', raw_resolve_400)
+        assert wrapped_res['ok'] is True and wrapped_res['say_kind'] == 'tell'
+        assert wrapped_res['data']['name'] == '精密伺服电机'
+        assert wrapped_res['data']['sku'] == 'SRV-400'
+        assert wrapped_res['data']['entity_id'] == 99
+        assert len(wrapped_res['data']['variants']) == 5
+        assert wrapped_res['data']['variants_truncated'] is True
+        assert wrapped_res['data']['variants_total'] == 400
+        res_frame = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 93,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(wrapped_res, ensure_ascii=False)}],
+                'structuredContent': wrapped_res,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(res_frame.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

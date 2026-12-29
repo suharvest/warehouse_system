@@ -3336,6 +3336,15 @@ class TestMCPDomainVocabulary:
                     "best_match": {"name": "四通", "entity_id": True, "score": 100},
                     "candidates": [{"name": "四通", "entity_id": True, "score": 100}],
                 },
+                # m-R9-03: confident=True 但 candidates 存在多个同分（100）不同具体目标，自相矛盾必须拒绝
+                {
+                    "confident": True,
+                    "best_match": {"name": "四通A", "entity_id": 1, "score": 100},
+                    "candidates": [
+                        {"name": "四通A", "entity_id": 1, "score": 100},
+                        {"name": "四通B", "entity_id": 2, "score": 100},
+                    ],
+                },
             ]
             for bad_fm in bad_payloads:
                 posted = []
@@ -3482,6 +3491,85 @@ class TestMCPDomainVocabulary:
                 wrapped_q = warehouse_mcp._wrap_response("query_stock", raw_q)
                 assert wrapped_q["ok"] is False and wrapped_q["say_kind"] == "ask"
                 assert {c["entity_id"] for c in wrapped_q["data"]["candidates"]} == {11, 12}
+            configure_synonyms({})
+
+            # 3e) M-R9-01: 两个同音解释均 confident 且命中同一具体目标 (entity_id=42, variant='M4') -> 保留 confident=True
+            class _AgreedConfProvider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    params = params or {}
+                    if path == "/materials/product-stats":
+                        if params.get("material_id") == 42:
+                            return {"name": "轴承", "sku": "BRG", "material_id": 42, "current_stock": 10, "unit": "个"}
+                        return {"success": False, "status_code": 404, "error": "not_found"}
+                    if path == "/materials/batches":
+                        return {"batches": [{"batch_no": "B42", "quantity": 10, "variant": "M4", "location": "A1"}]}
+                    if path == "/fuzzy-match":
+                        q = params.get("q")
+                        if q in ("轴承 M4", "轴承M四"):
+                            c = {"name": "轴承 M4", "entity_id": 42, "score": 96.0,
+                                 "extra": {"canonical_name": "轴承", "variant": "M4", "sku": "BRG"}}
+                            return {"confident": True, "best_match": c, "candidates": [c]}
+                        return {"confident": False, "best_match": None, "candidates": []}
+                    return {"error": "unexpected"}
+
+            for syn_cfg in (
+                {"丝通M四": "轴承 M4", "丝通M4": "轴承M四"},
+                {"丝通M四": "轴承M四", "丝通M4": "轴承 M4"},
+            ):
+                configure_synonyms(syn_cfg)
+                q_ok = _AgreedConfProvider().query_stock("丝通M四")
+                assert q_ok["success"] is True
+                assert q_ok["product"]["name"] == "轴承" and q_ok["product"]["variant"] == "M4"
+            configure_synonyms({})
+
+            # 3f) m-R9-01: 超过 5 个同分（95 分）候选跨多同音结果合并时，正反顺序产出完全一致的 Top-5
+            c_a = [
+                {"name": f"A{i}", "entity_id": 100 + i, "score": 95.0,
+                 "extra": {"canonical_name": f"A{i}", "sku": f"SA{i}"}}
+                for i in (1, 2, 3)
+            ]
+            c_b = [
+                {"name": f"B{i}", "entity_id": 200 + i, "score": 95.0,
+                 "extra": {"canonical_name": f"B{i}", "sku": f"SB{i}"}}
+                for i in (1, 2, 3)
+            ]
+            r_ab = DefaultProvider._pick_better_fuzzy_result(
+                {"confident": False, "best_match": c_a[0], "candidates": c_a},
+                {"confident": False, "best_match": c_b[0], "candidates": c_b},
+            )
+            r_ba = DefaultProvider._pick_better_fuzzy_result(
+                {"confident": False, "best_match": c_b[0], "candidates": c_b},
+                {"confident": False, "best_match": c_a[0], "candidates": c_a},
+            )
+            assert [c["entity_id"] for c in r_ab["candidates"]] == [c["entity_id"] for c in r_ba["candidates"]]
+            assert len(r_ab["candidates"]) == 5
+
+            # 3g) m-R9-02: /materials/product-stats 返回不可哈希 material_id（如 dict）必须返回结构化错误且零写入
+            configure_synonyms({"丝通": "四通"})
+            bad_stats_posts = []
+
+            class _BadStatsProvider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    if path == "/materials/product-stats":
+                        return {"name": "轴承", "material_id": {"id": 1}, "sku": "BR-1"}
+                    return {"confident": False, "best_match": None, "candidates": []}
+
+                def http_post(self, path, data=None):
+                    bad_stats_posts.append((path, data))
+                    return {"success": True}
+
+            bsp = _BadStatsProvider()
+            q_bs = bsp.query_stock("丝通")
+            w_bs = bsp.stock_out("丝通", 1, "consume", "", "op", True)
+            assert q_bs["success"] is False and q_bs["error"] == "invalid_lookup_response"
+            assert w_bs["success"] is False and w_bs["error"] == "invalid_lookup_response"
+            assert bad_stats_posts == []
             configure_synonyms({})
 
             # 4) M-R5-03: 每次调用实时重校验 /auth/me，改绑与吊销立即生效并清空词表缓存
