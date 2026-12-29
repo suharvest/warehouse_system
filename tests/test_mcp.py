@@ -3772,7 +3772,11 @@ class TestMCPDomainVocabulary:
                 {"side_effect": _req_exc.exceptions.ConnectionError(
                     _Urllib3ReadTimeoutError(None, "/api/materials/stock-out", "Read timed out.")
                 )},
-                # M-R16-01: 响应头畸形（如重复 Content-Length）在 requests.post() 内抛 urllib3 InvalidHeader
+                # M-R16-01 / M-R17-01: 响应头畸形（重复 Content-Length）经 requests.HTTPAdapter 包装成
+                # requests.exceptions.InvalidHeader(urllib3.exceptions.InvalidHeader(...)) 后仍须标 executed="unknown"
+                {"side_effect": _req_exc.exceptions.InvalidHeader(
+                    _Urllib3InvalidHeader("Content-Length contained multiple unmatching values (16, 17)")
+                )},
                 {"side_effect": _Urllib3InvalidHeader("Content-Length contained multiple unmatching values (16, 17)")},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ConnectionError("body drop"))},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ReadTimeout("body timeout"))},
@@ -3808,6 +3812,13 @@ class TestMCPDomainVocabulary:
             assert raw_ct.get("executed") is not True and raw_ct.get("executed") != "unknown"
             wrapped_ct = warehouse_mcp._wrap_response("stock_out", raw_ct)
             assert wrapped_ct["ok"] is False and wrapped_ct["executed"] is False
+
+            # M-R17-01 负向对照：纯客户端出站非法请求头（不包裹 urllib3 响应异常）请求未发出，仍保持 executed=False
+            with patch("providers.base.requests.post", side_effect=_req_exc.exceptions.InvalidHeader("Bad client header")):
+                raw_client_hdr = bp_ct.stock_out("螺母", 1, "consume", "", "op", False)
+            assert raw_client_hdr["success"] is False and raw_client_hdr.get("executed") != "unknown"
+            wrapped_ch = warehouse_mcp._wrap_response("stock_out", raw_client_hdr)
+            assert wrapped_ch["ok"] is False and wrapped_ch["executed"] is False
 
             # M-R13-02 / M-R14-02 / M-R14-03: 外部 ERP 词表 schema 漂移（非 list items、
             # 非布尔 success="false"、记录级改名 productName）必须返回结构化失败；

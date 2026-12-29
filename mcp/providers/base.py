@@ -276,7 +276,6 @@ class BaseProvider(ABC):
             requests.exceptions.InvalidURL,
             requests.exceptions.MissingSchema,
             requests.exceptions.InvalidSchema,
-            requests.exceptions.InvalidHeader,
             _U3ConnectTimeout,
             _U3NewConnectionError,
             _U3NameResolutionError,
@@ -286,6 +285,9 @@ class BaseProvider(ABC):
         if any(isinstance(n, pre_send_types) for n in nodes):
             return False
 
+        # 注意：requests.exceptions.InvalidHeader 既可由客户端出站非法头触发（不包裹 urllib3 异常，
+        # 不命中 post_send_types → 返回 False），也可由 requests.HTTPAdapter 包装服务端畸形响应头
+        # urllib3.exceptions.InvalidHeader 触发（命中 post_send_types → 返回 True，M-R17-01）。
         post_send_types = (
             requests.exceptions.ReadTimeout,
             requests.exceptions.ChunkedEncodingError,
