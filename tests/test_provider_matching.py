@@ -1007,3 +1007,57 @@ class TestReviewFindings:
         assert err_sup["error"] == "catalog_refresh_suppressed"
         # 字面精确命中的 M4 在防抖期内仍可安全返回
         assert sp._locate("M4", fuzzy=True)[0]["code"] == "M4"
+
+    def test_case_folded_cache_hit_refreshes_for_distinct_case_item(self):
+        """M-R30-01: 缓存含 'M4' 后上游新增精确大小写不同的 'm4'，查 'm4' 不得跳过刷新：
+        - fuzzy=True 刷新后检出双命中并返回 ambiguous_name；
+        - fuzzy=False 刷新后精确命中 'm4'；
+        - 刷新受防抖抑制时 fuzzy=False 亦不得静默授权旧缓存的 'M4'。"""
+        from providers.matching import LocalMatchMixin, MatchConfig, _item_cache
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self, tenant, items_ref):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+                self._items_ref = items_ref
+
+            def _fetch_items(self):
+                return list(self._items_ref), None
+
+        # 1) fuzzy=True: 温缓存仅含 M4，新增 m4 后查 m4 -> 触发刷新并报歧义
+        self._fresh()
+        live1 = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p1 = P("TCASE-FUZZY", live1)
+        assert p1._locate("M4", fuzzy=True)[0]["code"] == "M4"
+        live1.append({"name": "螺母B", "code": "m4", "spec": ""})
+        hit1, err1 = p1._locate("m4", fuzzy=True)
+        assert hit1 is None and err1 is not None and err1["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err1["candidates"]} == {"M4", "m4"}
+
+        # 2) fuzzy=False: 温缓存仅含 M4，新增 m4 后查 m4 -> 触发刷新并精确命中 m4
+        self._fresh()
+        live2 = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p2 = P("TCASE-EXACT", live2)
+        assert p2._locate("M4", fuzzy=False)[0]["code"] == "M4"
+        live2.append({"name": "螺母B", "code": "m4", "spec": ""})
+        hit2, err2 = p2._locate("m4", fuzzy=False)
+        assert err2 is None and hit2["code"] == "m4"
+
+        # 3) 防抖期内 fuzzy=False 查 'm4'（缓存仅有 'M4'）须返回 catalog_refresh_suppressed
+        self._fresh()
+        live3 = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p3 = P("TCASE-SUPP", live3)
+        assert p3._locate("M4", fuzzy=False)[0]["code"] == "M4"
+        assert p3._locate("不存在", fuzzy=False)[0] is None
+        assert p3._may_force_refresh() is False
+        live3.append({"name": "螺母B", "code": "m4", "spec": ""})
+        hit3, err3 = p3._locate("m4", fuzzy=False)
+        assert hit3 is None and err3 is not None and err3["error"] == "catalog_refresh_suppressed"
+        # 防抖期内大小写完全一致的 'M4' 仍可走缓存快路径
+        assert p3._locate("M4", fuzzy=False)[0]["code"] == "M4"
+        # 防抖期过后可刷新并命中 'm4'
+        _item_cache.get(p3._cache_key()).last_refresh_attempt -= 60.0
+        hit3b, err3b = p3._locate("m4", fuzzy=False)
+        assert err3b is None and hit3b["code"] == "m4"

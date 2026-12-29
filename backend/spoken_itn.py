@@ -402,11 +402,11 @@ _EN_UNIT_MAP = {
     "g": "G", "a": "A",
 }
 _EN_UNIT_ALT = "|".join(sorted(_EN_UNIT_MAP, key=len, reverse=True))
-_EN_FULL_UNIT_LOOKAHEAD = (
-    r"(?!\s*(?:watts?|kilowatts?|volts?|millivolts?|amps?|amperes?|milliamps?|"
+_EN_FULL_UNIT_PAT = (
+    r"watts?|kilowatts?|volts?|millivolts?|amps?|amperes?|milliamps?|"
     r"milliamperes?|meters?|metres?|millimeters?|millimetres?|centimeters?|"
     r"centimetres?|gigabytes?|megabytes?|terabytes?|kilobytes?|"
-    r"kw|mv|ma|mm|cm|gb|mb|tb|kb)(?![A-Za-z0-9]))"
+    r"kw|mv|ma|mm|cm|gb|mb|tb|kb"
 )
 
 _EN_DASH_RE = re.compile(
@@ -418,7 +418,8 @@ _EN_X_RE = re.compile(
     rf"(?:(?P<prefix_ar>[A-Za-z]{{1,4}})[\s\-]*(?=(?P<a_ar_la>\d))|"
     rf"(?P<prefix>[A-Za-z]{{1,4}})(?P<psep>[\s\-]+))?"
     rf"(?P<a>{_EN_NUM_OR_ARABIC_PAT})\s*(?P<op>by|[xX×])\s*(?P<b>{_EN_NUM_OR_ARABIC_PAT})"
-    rf"(?![A-Za-z0-9]){_EN_FULL_UNIT_LOOKAHEAD}",
+    rf"(?:(?P<unit_sep>\s*)(?P<unit>{_EN_FULL_UNIT_PAT}))?"
+    rf"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _EN_UNIT_RE = re.compile(
@@ -603,8 +604,14 @@ def normalize_en_spoken_specs(text: str) -> str:
         a_raw = m.group("a")
         b_raw = m.group("b")
         op = m.group("op")
+        unit_raw = m.group("unit")
+        unit_sep = m.group("unit_sep") or ""
         prefix = m.group("prefix_ar") or m.group("prefix")
         valid_prefix = prefix is not None and _is_valid_en_prefix(prefix)
+
+        # 英文词数字后紧贴单位无空格（如 "onemm"）不视作合法维度+单位
+        if unit_raw and not unit_sep and not re.fullmatch(r"\d+(?:\.\d+)?", b_raw.strip()):
+            return m.group(0)
 
         a = _en_num_phrase_to_str(a_raw)
         b = _en_num_phrase_to_str(b_raw)
@@ -621,12 +628,13 @@ def normalize_en_spoken_specs(text: str) -> str:
             if not (valid_prefix or has_numeric_ctx):
                 return m.group(0)
 
+        unit_out = _EN_UNIT_MAP[unit_raw.lower()] if unit_raw else ""
         if prefix is not None:
             psep = m.group("psep") or ""
             if not valid_prefix:
-                return f"{prefix}{psep}{a}x{b}"
-            return f"{prefix}{a}x{b}"
-        return f"{a}x{b}"
+                return f"{prefix}{psep}{a}x{b}{unit_out}"
+            return f"{prefix}{a}x{b}{unit_out}"
+        return f"{a}x{b}{unit_out}"
 
     text = _EN_X_RE.sub(_x_sub, text)
 

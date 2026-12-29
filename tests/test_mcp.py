@@ -4251,6 +4251,56 @@ class TestMCPDomainVocabulary:
             v3 = p_dyn.get_domain_vocabulary()
             assert v3["success"] is False
             assert p_dyn._vocab_cache == {}
+
+            # 5) M-R30-02: HTTP 202 Accepted（异步非终态写响应）在 stock_out / stock_in / move_batch_location
+            # 下绝不得被包装成 ok=True / executed=True，必须保守标记 executed="unknown"。
+            from unittest.mock import patch as _patch
+            import requests as _requests
+            import warehouse_mcp as _wm
+
+            class _Resp202:
+                status_code = 202
+                def json(self):
+                    return {"success": True, "job_id": "J-202"}
+
+            def _fake_post_202(*args, **kwargs):
+                resp = _Resp202()
+                hook = (kwargs.get("hooks") or {}).get("response")
+                if callable(hook):
+                    hook(resp)
+                return resp
+
+            p_202 = DefaultProvider({"api_base_url": "http://127.0.0.1:9", "api_key": "k"})
+            # 绕过同音词查询，直接聚焦写请求 202 传输与包装契约
+            p_202._resolve_synonym_for_write = lambda name, fuzzy: (name, None)
+            with _patch.object(_requests, "post", side_effect=_fake_post_202):
+                for op_name, raw_res in (
+                    ("stock_out", p_202.stock_out("轴承", 1, "consume", "", "tester", False)),
+                    ("stock_in", p_202.stock_in("轴承", 1, "purchase", "", "tester", False)),
+                    ("move_batch_location", p_202.move_batch_location("B-01", "A1")),
+                ):
+                    assert raw_res["success"] is False
+                    assert raw_res["executed"] == "unknown"
+                    assert raw_res["status_code"] == 202
+                    wrapped_202 = _wm._wrap_response(op_name, raw_res)
+                    assert wrapped_202["ok"] is False
+                    assert wrapped_202["executed"] == "unknown"
+                    assert "已出库" not in wrapped_202["say"]
+                    assert "已入库" not in wrapped_202["say"]
+
+            # 6) M-R30-03: 写操作 HTTP 200 返回 success=True 但可选详情畸形（product="bad" /
+            # batch_consumptions=[None] / source_batch="bad"）时，_wrap_response 绝不得抛异常
+            # 破坏已提交确认，必须稳定返回 ok=True, executed=True。
+            for op_name, malformed_ok in (
+                ("stock_out", {"success": True, "product": "bad"}),
+                ("stock_out", {"success": True, "product": {"name": "轴承", "unit": "个"}, "batch_consumptions": [None]}),
+                ("stock_in", {"success": True, "product": "bad", "batch": "bad"}),
+                ("move_batch_location", {"success": True, "source_batch": "bad", "target_batch": 123, "to_location": None}),
+            ):
+                wrapped_ok = _wm._wrap_response(op_name, malformed_ok)
+                assert wrapped_ok["ok"] is True
+                assert wrapped_ok["executed"] is True
+                assert wrapped_ok["say_kind"] == "tell"
         finally:
             configure_synonyms(prev_syns)
             with eng.begin() as conn:

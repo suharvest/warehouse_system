@@ -473,11 +473,13 @@ class LocalMatchMixin:
             out.append((score, item))
         return out
 
-    def _literal_matches(self, query: str, items: list) -> list:
-        """严格字面匹配（供 ``fuzzy=False`` 使用，绝不套用 ITN 或去标点）。
+    def _literal_matches(self, query: str, items: list, *, case_sensitive_only: bool = False) -> list:
+        """严格字面匹配（供 ``fuzzy=False`` 与缓存权威性校验使用，绝不套用 ITN 或去标点）。
 
-        先检查精确相等（仅去首尾空白）；若无精确命中，再允许纯大小写差异
-        （casefold，不做任何中文数字/单位/标点改写，确保 ``M四`` 绝不命中 ``M4``）。
+        先检查大小写敏感的精确相等（仅去首尾空白）；若 ``case_sensitive_only=False``
+        且无精确命中，再允许纯大小写差异（casefold，不做任何中文数字/单位/标点改写，
+        确保 ``M四`` 绝不命中 ``M4``）。缓存快路径须传 ``case_sensitive_only=True``（M-R30-01），
+        防止旧缓存里的大小写回退遮蔽新增的精确大小写物料。
         """
         q_lit = str(query or "").strip()
         if not q_lit:
@@ -491,7 +493,7 @@ class LocalMatchMixin:
             vals = [str(it.get(k)).strip() for k in fields if k and it.get(k) is not None]
             if any(v == q_lit for v in vals if v):
                 exact.append((1.0, it))
-            elif any(v.casefold() == q_cf for v in vals if v):
+            elif not case_sensitive_only and any(v.casefold() == q_cf for v in vals if v):
                 ci.append((1.0, it))
         return self._dedupe(exact if exact else ci)
 
@@ -653,19 +655,29 @@ class LocalMatchMixin:
             return fb_item, fb_err
 
         if not fuzzy:
-            lit = self._literal_matches(query, indexed)
-            if not lit and from_cache and self._may_force_refresh():
-                logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
-                fresh, err2, _ = self._load_items(force=True, allow_stale=False)
-                if err2 is not None:
+            exact_lit = self._literal_matches(query, indexed, case_sensitive_only=True)
+            lit = exact_lit if exact_lit else self._literal_matches(query, indexed)
+            # M-R30-01: 缓存中若无大小写敏感的精确字面命中（包括未命中或仅靠 casefold 命中），
+            # 必须先强制权威刷新目录再判定，防止旧缓存的 'M4' 遮蔽新增的精确物料 'm4'。
+            if not exact_lit and from_cache:
+                if self._may_force_refresh():
+                    logger.info("缓存中无精确字面命中 %r，强制刷新后重试", query)
+                    fresh, err2, _ = self._load_items(force=True, allow_stale=False)
+                    if err2 is not None:
+                        return None, {
+                            "success": False,
+                            "error": (err2.get("error") if isinstance(err2, dict) else None)
+                            or "catalog_refresh_failed",
+                            "message": (err2.get("message") if isinstance(err2, dict) else None)
+                            or "ERP 物料目录刷新失败，无法精确校验物料",
+                        }
+                    lit = self._literal_matches(query, fresh)
+                elif lit:
                     return None, {
                         "success": False,
-                        "error": (err2.get("error") if isinstance(err2, dict) else None)
-                        or "catalog_refresh_failed",
-                        "message": (err2.get("message") if isinstance(err2, dict) else None)
-                        or "ERP 物料目录刷新失败，无法精确校验物料",
+                        "error": "catalog_refresh_suppressed",
+                        "message": "ERP 物料目录刷新暂受限，无法确认是否存在精确大小写同名物料，请稍后重试或提供准确编码",
                     }
-                lit = self._literal_matches(query, fresh)
             if not lit:
                 err = self._not_found(query)
                 err["message"] = err.get("message", "").replace("未找到", "未精确匹配到")
@@ -678,14 +690,14 @@ class LocalMatchMixin:
 
         ranked = self._dedupe(self._rank(query, indexed) if indexed else [])
 
-        # 缓存里没有**字面精确**命中 → 强制权威刷新一次再判（M-R3-05 / M-R4-01 / M-R7-02 / B-R9-01）。
-        # 无论是否覆写 _score()，仅靠 ITN/归一化得到 1.0 分不算字面命中；
+        # 缓存里没有**大小写敏感字面精确**命中 → 强制权威刷新一次再判（M-R3-05 / M-R4-01 / M-R7-02 / B-R9-01 / M-R30-01）。
+        # 无论是否覆写 _score()，仅靠 ITN/归一化/大小写折叠得到 1.0 分均不算精确字面命中；
         # 刷新返回空目录时也必须替换旧排序；刷新失败或受防抖/策略抑制时，
-        # 绝不可回退旧缓存授权非字面匹配目标（空命中允许走防抖直接返回 not_found）。
+        # 绝不可回退旧缓存授权非精确字面匹配目标（空命中允许走防抖直接返回 not_found）。
         has_literal_top = (
             bool(ranked)
             and ranked[0][0] >= 0.999
-            and bool(self._literal_matches(query, [ranked[0][1]]))
+            and bool(self._literal_matches(query, [ranked[0][1]], case_sensitive_only=True))
         )
         if from_cache and not has_literal_top:
             if self._may_force_refresh():

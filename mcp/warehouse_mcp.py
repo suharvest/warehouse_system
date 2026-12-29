@@ -607,6 +607,8 @@ def _low_stock_note(qty, safe_stock, unit: str) -> str:
     分档口径与后端 stock-out 的 warning 一致（低于 50% 算告急，否则偏低），
     但不带 emoji —— 这段文字会被 TTS 直接念出来。
     """
+    if isinstance(qty, bool) or isinstance(safe_stock, bool):
+        return ""
     if not isinstance(qty, int) or not isinstance(safe_stock, int):
         return ""
     if qty >= safe_stock:
@@ -736,21 +738,30 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     if operation == "stock_out":
         if success:
-            p = resp.get("product") or {}
-            bcs = resp.get("batch_consumptions") or []
-            unit = p.get("unit") or "个"
-            # M-R4-04: 播报文案最多展开前 3 个批次（与 data.batches[:3] 对齐），
-            # 防止消耗数百个批次时响应膨胀超 WS 12KB 上限。
+            raw_p = resp.get("product")
+            p = raw_p if isinstance(raw_p, dict) else {}
+            raw_bcs = resp.get("batch_consumptions")
+            bcs = (
+                [b for b in raw_bcs if isinstance(b, dict)]
+                if isinstance(raw_bcs, list)
+                else []
+            )
+            unit = p.get("unit") if isinstance(p.get("unit"), str) and p.get("unit") else "个"
+            # M-R4-04 / M-R30-03: 播报文案最多展开前 3 个批次（与 data.batches[:3] 对齐），
+            # 且对畸形可选字段容错，确保已提交写操作始终返回 ok=True, executed=True。
             details = "、".join(
                 f"批次{b.get('batch_no')}出{b.get('quantity')}{unit}" for b in bcs[:3]
             )
             if len(bcs) > 3:
                 details += f"等共{len(bcs)}个批次"
             tail = f"（{details}）" if details else ""
-            say = (
-                f"已出库{p.get('name', '')}共{p.get('out_quantity', '?')}{unit}{tail}，"
-                f"当前库存{p.get('new_quantity', '?')}{unit}。"
-            )
+            if p:
+                say = (
+                    f"已出库{p.get('name', '')}共{p.get('out_quantity', '?')}{unit}{tail}，"
+                    f"当前库存{p.get('new_quantity', '?')}{unit}。"
+                )
+            else:
+                say = f"出库操作已完成{tail}（部分详情缺失，请到系统核对）。"
             data = {
                 "name": p.get("name"),
                 "out_qty": p.get("out_quantity"),
@@ -808,14 +819,19 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     elif operation == "stock_in":
         if success:
-            p = resp.get("product") or {}
-            b = resp.get("batch") or {}
-            unit = p.get("unit") or "个"
+            raw_p = resp.get("product")
+            p = raw_p if isinstance(raw_p, dict) else {}
+            raw_b = resp.get("batch")
+            b = raw_b if isinstance(raw_b, dict) else {}
+            unit = p.get("unit") if isinstance(p.get("unit"), str) and p.get("unit") else "个"
             bn = b.get("batch_no") or "-"
-            say = (
-                f"已入库{p.get('name', '')}{p.get('in_quantity', '?')}{unit}，"
-                f"批次号{bn}，当前库存{p.get('new_quantity', '?')}{unit}。"
-            )
+            if p or b:
+                say = (
+                    f"已入库{p.get('name', '')}{p.get('in_quantity', '?')}{unit}，"
+                    f"批次号{bn}，当前库存{p.get('new_quantity', '?')}{unit}。"
+                )
+            else:
+                say = "入库操作已完成（部分详情缺失，请到系统核对）。"
             data = {
                 "name": p.get("name"),
                 "in_qty": p.get("in_quantity"),
@@ -1054,22 +1070,28 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     elif operation == "move_batch_location":
         if success:
-            src = resp.get("source_batch") or {}
-            tgt = resp.get("target_batch") or {}
+            raw_src = resp.get("source_batch")
+            src = raw_src if isinstance(raw_src, dict) else {}
+            raw_tgt = resp.get("target_batch")
+            tgt = raw_tgt if isinstance(raw_tgt, dict) else {}
             moved = resp.get("moved_quantity", "?")
             full = bool(resp.get("full_move"))
-            to_loc = resp.get("to_location") or ""
-            if full:
-                say = (
-                    f"已把批次{src.get('batch_no', '')}整体挪到"
-                    f"{to_loc or '新库位'}，共{moved}件。"
-                )
+            raw_to_loc = resp.get("to_location")
+            to_loc = raw_to_loc if isinstance(raw_to_loc, str) else ""
+            if src or tgt:
+                if full:
+                    say = (
+                        f"已把批次{src.get('batch_no', '')}整体挪到"
+                        f"{to_loc or '新库位'}，共{moved}件。"
+                    )
+                else:
+                    say = (
+                        f"已从批次{src.get('batch_no', '')}拆出{moved}件到"
+                        f"{to_loc or '新库位'}，新批次{tgt.get('batch_no', '')}，"
+                        f"原批次还剩{src.get('quantity', '?')}件。"
+                    )
             else:
-                say = (
-                    f"已从批次{src.get('batch_no', '')}拆出{moved}件到"
-                    f"{to_loc or '新库位'}，新批次{tgt.get('batch_no', '')}，"
-                    f"原批次还剩{src.get('quantity', '?')}件。"
-                )
+                say = "批次移位操作已完成（部分详情缺失，请到系统核对）。"
             data = {
                 "batch_no": src.get("batch_no"),
                 "to_location": to_loc,

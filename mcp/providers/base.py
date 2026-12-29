@@ -384,14 +384,21 @@ class BaseProvider(ABC):
             )
             status_code = response.status_code
             got_response = True
-            # B-R26-01 / B-R28-01: 写请求收到 1xx 信息响应（如 102 Processing / 103 Early Hints）
-            # 或 3xx 重定向时均无法证实后端是否已完成写操作，保守标记 executed="unknown"。
-            if status_code < 200 or 300 <= status_code < 400:
+            # B-R26-01 / B-R28-01 / M-R30-02: 写请求收到 1xx（如 102/103）、
+            # 非同步终态 2xx（如 202 Accepted / 204 No Content）或 3xx 重定向时，
+            # 均无法证实后端已同步完成写操作，保守标记 executed="unknown"。
+            # 仅 200 OK / 201 Created 允许继续解析同步写确认载荷。
+            if status_code < 400 and status_code not in (200, 201):
+                err_code = (
+                    f"nonterminal_status:{status_code}"
+                    if 200 <= status_code < 300
+                    else f"unexpected_status:{status_code}"
+                )
                 return {
                     "success": False,
                     "status_code": status_code,
                     "executed": "unknown",
-                    "error": f"unexpected_status:{status_code}",
+                    "error": err_code,
                     "message": f"服务端或网关返回非终态响应 ({status_code})，写操作执行结果未知，请先到系统核对库存后再决定是否重试",
                 }
             try:

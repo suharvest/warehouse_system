@@ -944,6 +944,29 @@ class TestSpokenSpecFuzzyResolution:
                         conn.execute(_t_batches.update().where(
                             _t_batches.c.material_id == m_rep, _t_batches.c.variant == "M4"
                         ).values(quantity=0, is_exhausted=1))
+                    # B-R30-01: 同一库况（M4 已耗尽 qty=0，M40 活跃 qty=10）下，显式出库 variant='M Four'/'M4'
+                    # 必须识别历史规格 M4 并按库存不足拦截，绝不得由 active-only 模糊匹配误扣活跃 M40！
+                    with eng.begin() as conn:
+                        conn.execute(_t_records.delete().where(_t_records.c.material_id == m_rep))
+                    for out_v in ("M Four", "M4"):
+                        r_out_ex = admin_client.post("/api/materials/stock-out", json={
+                            "product_name": f"补货螺栓{tag}", "variant": out_v, "quantity": 1,
+                            "reason_category": "consume", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_out_ex.status_code == 200
+                        assert r_out_ex.json()["success"] is False
+                    with eng.connect() as conn:
+                        m40_qty = conn.execute(
+                            sa.select(_t_batches.c.quantity).where(
+                                _t_batches.c.material_id == m_rep, _t_batches.c.variant == "M40"
+                            )
+                        ).scalar_one()
+                        m_rep_recs = conn.execute(
+                            sa.select(_t_records.c.id).where(_t_records.c.material_id == m_rep)
+                        ).fetchall()
+                    assert m40_qty == 10
+                    assert m_rep_recs == []
                     for exp_v in ("M Four", "m4", "Ｍ４"):
                         r_ev = admin_client.post("/api/materials/stock-in", json={
                             "product_name": f"补货螺栓{tag}", "variant": exp_v, "quantity": 2,
@@ -991,6 +1014,22 @@ class TestSpokenSpecFuzzyResolution:
                         assert r_dup.status_code == 200
                         body_dup = r_dup.json()
                         assert body_dup["success"] is False and body_dup["error"] == "ambiguous_name"
+
+                        # B-R30-01 (多料同类入口): 同名两料（料 A 含已耗尽 M4、料 B 含活跃 M40），
+                        # 出库指定 variant='M Four' 绝不得越过料 A 误扣料 B 的活跃 M40！
+                        r_dup_out = admin_client.post("/api/materials/stock-out", json={
+                            "product_name": f"同名螺钉{tag}", "variant": "M Four", "quantity": 2,
+                            "reason_category": "consume", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_dup_out.status_code == 200
+                        body_dup_out = r_dup_out.json()
+                        assert body_dup_out["success"] is False and body_dup_out["error"] == "ambiguous_name"
+                        with eng.connect() as conn:
+                            db_qty = conn.execute(
+                                sa.select(_t_batches.c.quantity).where(_t_batches.c.material_id == m_dup_b)
+                            ).scalar_one()
+                            assert db_qty == 8
 
                         # B-R22-01: 同名两料（料 A 仅有已耗尽 M40、料 B 无任何规格），入库指定 variant='M4'
                         # 无论 allow_new_variant=False 或 True，均须返回 ambiguous_name 且零写入，

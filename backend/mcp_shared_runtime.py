@@ -119,10 +119,11 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
     if isinstance(sc, dict) and isinstance(sc.get('data'), dict) and isinstance(sc['data'].get('terms'), list):
         terms = list(sc['data']['terms'])
         total = int(sc['data'].get('total') or len(terms))
+        upstream_truncated = bool(sc['data'].get('truncated', False))
         while True:
             sc['data']['terms'] = terms
             sc['data']['count'] = len(terms)
-            sc['data']['truncated'] = len(terms) < total
+            sc['data']['truncated'] = upstream_truncated or (len(terms) < total)
             sc['say'] = f"已获取领域词表，共{total}条，返回{len(terms)}条。"
             content = res.get('content')
             if isinstance(content, list) and content and isinstance(content[0], dict):
@@ -137,7 +138,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                     return candidate
                 return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
             over = len(candidate.encode('utf-8')) - max_bytes
-            drop = max(1, min(len(terms), over // 40))
+            max_drop = len(terms) - 1 if len(terms) > 1 else 1
+            drop = max(1, min(max_drop, over // 40))
             del terms[-drop:]
 
     # Case 2: resources/read warehouse://vocabulary
@@ -150,10 +152,11 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
         if isinstance(body, dict) and isinstance(body.get('terms'), list):
             terms = list(body['terms'])
             total = int(body.get('total') or len(terms))
+            upstream_truncated = bool(body.get('truncated', False))
             while True:
                 body['terms'] = terms
                 body['count'] = len(terms)
-                body['truncated'] = len(terms) < total
+                body['truncated'] = upstream_truncated or (len(terms) < total)
                 contents[0]['text'] = _dump_compact(body)
                 candidate = _dump_compact(parsed)
                 if len(candidate.encode('utf-8')) <= max_bytes:
@@ -161,7 +164,8 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 if not terms:
                     return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
                 over = len(candidate.encode('utf-8')) - max_bytes
-                drop = max(1, min(len(terms), over // 40))
+                max_drop = len(terms) - 1 if len(terms) > 1 else 1
+                drop = max(1, min(max_drop, over // 40))
                 del terms[-drop:]
 
     # Case 3: Committed write acknowledgement (M-R4-04) — NEVER replace executed=True
@@ -321,13 +325,19 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
 
         def _build_ask_payload(cands_slice: list[dict], say_limit: int) -> dict:
             if cands_slice:
-                summary = '、'.join(
-                    f"{c['name']}" + (f"（SKU:{c['sku']}）" if c.get('sku') else '')
-                    for c in cands_slice
-                )
-                say_txt = f"存在多个候选：{summary}，请明确具体名称或 SKU。"
+                parts = []
+                for c in cands_slice:
+                    meta = []
+                    if c.get('spec'):
+                        meta.append(f"规格:{c['spec']}")
+                    if c.get('sku'):
+                        meta.append(f"SKU:{c['sku']}")
+                    suffix = f"（{'，'.join(meta)}）" if meta else ''
+                    parts.append(f"{c['name']}{suffix}")
+                summary = '、'.join(parts)
+                say_txt = f"存在多个候选：{summary}，请明确具体名称、规格或 SKU。"
             else:
-                say_txt = str(payload_obj.get('say') or '存在多个候选，请明确具体名称或 SKU。')
+                say_txt = str(payload_obj.get('say') or '存在多个候选，请明确具体名称、规格或 SKU。')
             if len(say_txt) > say_limit:
                 say_txt = say_txt[: max(16, say_limit - 1)] + '…'
             ask_data = {}

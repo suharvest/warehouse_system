@@ -5515,14 +5515,15 @@ async def stock_out(
     )
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
-        # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定
+        # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定；
+        # B-R30-01: 消歧须纳入历史（含已耗尽）变体，防止料 A 已耗尽 M4 时被料 B 活跃 M40 近似选中。
         if not itn_conflict and stock_data.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
                 exact_rows,
                 wh_id,
                 stock_data.variant,
                 tenant_id=current_user.tenant_id,
-                include_exhausted=False,
+                include_exhausted=True,
             )
         if not itn_conflict and row is None and stock_data.batch_no:
             # 带 batch_no 时批次已能唯一定位物料：批次归属恰是同名行之一 → 选定该行
@@ -5621,22 +5622,70 @@ async def stock_out(
 
     effective_variant = normalized_variant or stock_data.variant or resolved_variant
     # variant 归一：把语音表述（"黑色 10 毫米"）归一到库内实际值（"黑色 10mm"）。
-    # confident → 替换；不 confident 但有候选 → 返回失败请用户澄清；
-    # 无候选 → 保持原值（走既有的"库存不足/0"报错路径）。
+    # B-R30-01: 必须先校验当前租户/仓库下该物料的历史规格（含已耗尽批次），
+    # 防止请求的已耗尽规格（如 'M Four' -> 已耗尽 'M4'）被 active-only 模糊回退
+    # 静默覆盖成另一活跃规格（如 'M40'）而误扣库存。
     if effective_variant and not normalized_variant:
-        vres = get_fuzzy_matcher().resolve_variant_in_scope(
-            material_id, wh_id, effective_variant, tenant_id=current_user.tenant_id
-        )
-        if vres['confident'] and vres['best_match']:
-            effective_variant = vres['best_match']['name']
-        elif vres['candidates']:
-            v_names = [c['name'] for c in vres['candidates'][:5]]
+        hist_preds = [
+            _t_batches.c.material_id == material_id,
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if current_user.tenant_id is not None:
+            hist_preds.append(_t_batches.c.tenant_id == current_user.tenant_id)
+        if wh_id is not None:
+            hist_preds.append(_t_batches.c.warehouse_id == wh_id)
+        with get_engine().connect() as sa_conn:
+            hist_variants = sorted({
+                r.variant
+                for r in sa_conn.execute(
+                    select(_t_batches.c.variant).where(and_(*hist_preds)).distinct()
+                ).fetchall()
+                if r.variant
+            })
+
+        cand_norm = normalize_for_match(effective_variant)
+        hist_norm_matches = [
+            v for v in hist_variants if cand_norm and normalize_for_match(v) == cand_norm
+        ]
+        if len(hist_norm_matches) > 1 and effective_variant not in hist_variants:
             return StockOutResponse(
-                success=False, error="variant_ambiguous",
-                message=f"规格 '{effective_variant}' 匹配到多个：{'、'.join(v_names)}。"
+                success=False,
+                error="variant_ambiguous",
+                message=f"规格 '{effective_variant}' 匹配到多个历史规格：{'、'.join(hist_norm_matches)}。"
                         f"请明确是哪一种规格",
-                candidates=vres['candidates'],
+                candidates=[
+                    {
+                        "name": v,
+                        "score": 100.0,
+                        "entity_type": "variant",
+                        "entity_id": None,
+                        "extra": {"variant": v},
+                    }
+                    for v in hist_norm_matches[:5]
+                ],
             )
+        if effective_variant in hist_variants:
+            # 精确命中本仓历史规格（含已耗尽）：直接保留，走后续库存不足校验，绝不被活跃近似规格替换
+            pass
+        elif len(hist_norm_matches) == 1:
+            # B-R30-01: 唯一规范化等价历史规格（如 'M Four' -> 已耗尽 'M4'），保留该规格，
+            # 若已耗尽则后续如实报库存不足，绝不静默扣减其他活跃规格（如 'M40'）。
+            effective_variant = hist_norm_matches[0]
+        else:
+            vres = get_fuzzy_matcher().resolve_variant_in_scope(
+                material_id, wh_id, effective_variant, tenant_id=current_user.tenant_id
+            )
+            if vres['confident'] and vres['best_match']:
+                effective_variant = vres['best_match']['name']
+            elif vres['candidates']:
+                v_names = [c['name'] for c in vres['candidates'][:5]]
+                return StockOutResponse(
+                    success=False, error="variant_ambiguous",
+                    message=f"规格 '{effective_variant}' 匹配到多个：{'、'.join(v_names)}。"
+                            f"请明确是哪一种规格",
+                    candidates=vres['candidates'],
+                )
     effective_location = stock_data.location
 
     if stock_data.location_fuzzy and effective_location:

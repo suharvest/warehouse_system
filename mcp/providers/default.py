@@ -792,13 +792,16 @@ class DefaultProvider(BaseProvider):
         if resp.get("executed") == "unknown":
             return resp
         sc = resp.get("status_code")
-        if isinstance(sc, int):
+        if isinstance(sc, int) and not isinstance(sc, bool):
             if BaseProvider._is_definitive_rejection_status(sc):
                 return resp
-            if sc < 200 or sc >= 300:
+            # M-R30-02: 仅 200 / 201 为同步写终态；202 Accepted、204 等非终态 2xx 与 1xx/3xx/408/5xx 均标记 unknown
+            if sc not in (200, 201):
                 out = dict(resp)
                 out["success"] = False
                 out["executed"] = "unknown"
+                if 200 <= sc < 300 and not out.get("error"):
+                    out["error"] = f"nonterminal_status:{sc}"
                 out["message"] = (
                     f"服务端或网关返回 {sc}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
                 )

@@ -995,6 +995,94 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         unk_body = json.loads(parsed_unk['result']['content'][0]['text'])
         assert unk_body['ok'] is False and unk_body['executed'] == 'unknown'
         assert '执行结果未知' in unk_body['say']
+
+        # m-R30-01: 超预算词表压缩（tools/call 与 resources/read）必须保留上游 truncated=True，
+        # 即使 total==1 且返回 1 条也不得被改写成 False。
+        ov_vocab_tool = {
+            'ok': True,
+            'executed': False,
+            'say': '词表' + ('长' * 4500),
+            'say_kind': 'tell',
+            'data': {'terms': ['伺服电机'], 'count': 1, 'total': 1, 'limit': 80, 'truncated': True, 'scope_id': 't1:w1'},
+            'awaiting_confirm': None,
+        }
+        raw_ov_vt = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 99,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(ov_vocab_tool, ensure_ascii=False)}],
+                'structuredContent': ov_vocab_tool,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_ov_vt.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_vt = json.loads(mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_vt))
+        assert bounded_vt['result']['structuredContent']['data']['truncated'] is True
+        assert json.loads(bounded_vt['result']['content'][0]['text'])['data']['truncated'] is True
+
+        ov_vocab_res = {
+            'terms': ['伺服电机'],
+            'count': 1,
+            'total': 1,
+            'limit': 80,
+            'truncated': True,
+            'pad': 'P' * 13000,
+        }
+        raw_ov_vr = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 100,
+            'result': {'contents': [{'uri': 'warehouse://vocabulary', 'text': json.dumps(ov_vocab_res, ensure_ascii=False)}]},
+        }, ensure_ascii=False)
+        bounded_vr = json.loads(mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_vr))
+        # pad 字段过长会清词表至空，但即使缩为小 pad 保留 1 词也须维持 truncated=True
+        assert 'result' in bounded_vr or 'error' in bounded_vr
+        ov_vocab_res2 = {
+            'terms': ['伺服电机', '步进电机' + ('X' * 13000)],
+            'count': 2,
+            'total': 1,
+            'limit': 80,
+            'truncated': True,
+        }
+        raw_ov_vr2 = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 101,
+            'result': {'contents': [{'uri': 'warehouse://vocabulary', 'text': json.dumps(ov_vocab_res2, ensure_ascii=False)}]},
+        }, ensure_ascii=False)
+        assert len(raw_ov_vr2.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_vr2 = json.loads(mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_vr2))
+        vr2_body = json.loads(bounded_vr2['result']['contents'][0]['text'])
+        assert vr2_body['terms'] == ['伺服电机']
+        assert vr2_body['truncated'] is True
+
+        # m-R30-02: 同名同 SKU 不同规格（M4 vs M40）的超大澄清响应压缩后，
+        # 播报 say 必须携带可区分规格，不得重复播报相同名称与 SKU。
+        ov_ask_spec = {
+            'ok': False,
+            'executed': False,
+            'say': '候选过多：' + ('详' * 4500),
+            'say_kind': 'ask',
+            'data': {
+                'candidates': [
+                    {'name': '六角螺栓', 'sku': 'BOLT-1', 'spec': 'M4', 'entity_id': 1},
+                    {'name': '六角螺栓', 'sku': 'BOLT-1', 'spec': 'M40', 'entity_id': 1},
+                ],
+            },
+            'awaiting_confirm': None,
+        }
+        raw_ov_spec = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 102,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(ov_ask_spec, ensure_ascii=False)}],
+                'structuredContent': ov_ask_spec,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_ov_spec.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_spec = json.loads(mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_spec))
+        spec_body = json.loads(bounded_spec['result']['content'][0]['text'])
+        assert spec_body['say_kind'] == 'ask'
+        assert 'M4' in spec_body['say'] and 'M40' in spec_body['say']
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):
