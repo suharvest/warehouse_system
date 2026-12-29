@@ -4,6 +4,23 @@ function pad2(n) {
   return String(n).padStart(2, '0');
 }
 
+function pad4(n) {
+  return String(n).padStart(4, '0');
+}
+
+function isValidCalendarDate(y, m, d) {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const probe = new Date(0);
+  probe.setUTCFullYear(y, m - 1, d);
+  probe.setUTCHours(0, 0, 0, 0);
+  return (
+    probe.getUTCFullYear() === y &&
+    probe.getUTCMonth() === m - 1 &&
+    probe.getUTCDate() === d
+  );
+}
+
 /**
  * 获取浏览器当前 IANA 时区名（如 'Asia/Shanghai'），失败时回退 'UTC'。
  */
@@ -21,7 +38,7 @@ export function getBrowserTimeZone() {
 export function getLocalDateString(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
   if (Number.isNaN(d.getTime())) return '';
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  return `${pad4(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
 /**
@@ -37,10 +54,23 @@ export function parseUtcDate(value) {
   const raw = String(value).trim();
   if (!raw) return null;
 
-  // 若仅为 YYYY-MM-DD，按纯日期原样处理（不做时区偏移，避免日期跳变）
+  // 若仅为 YYYY-MM-DD，按纯日期原样处理（不做时区偏移，避免日期跳变，并校验日历溢出与两位数年份）
   if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
     const [y, m, d] = raw.split('-').map(Number);
-    return new Date(y, m - 1, d);
+    if (!isValidCalendarDate(y, m, d)) return null;
+    const dt = new Date(0);
+    dt.setFullYear(y, m - 1, d);
+    dt.setHours(0, 0, 0, 0);
+    return dt;
+  }
+
+  // 完整时间戳同样先校验 YYYY-MM-DD 合法性，防止 2026-02-30T04:00:00Z 被 Date 静默进位到 03-02
+  const datePrefix = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)/.exec(raw);
+  if (datePrefix) {
+    const [, yStr, mStr, dStr] = datePrefix;
+    if (!isValidCalendarDate(Number(yStr), Number(mStr), Number(dStr))) {
+      return null;
+    }
   }
 
   let normalized = raw.includes('T') ? raw : raw.replace(' ', 'T');
@@ -62,7 +92,7 @@ export function formatDateTime(value) {
   const d = parseUtcDate(value);
   if (!d) return String(value);
   return (
-    `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
+    `${pad4(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
     `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
   );
 }
@@ -74,5 +104,5 @@ export function formatDate(value) {
   if (value === null || value === undefined || value === '') return '-';
   const d = parseUtcDate(value);
   if (!d) return String(value);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  return `${pad4(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }

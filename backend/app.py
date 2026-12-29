@@ -11,8 +11,8 @@ from fastapi import FastAPI, Query, HTTPException, File, UploadFile, Request, Re
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
@@ -156,13 +156,16 @@ from deps import (
     get_request_timezone,
 )
 from time_utils import (
+    convert_to_utc_naive,
     datetime_bound,
     format_in_tz,
     format_utc_iso,
     local_day_utc_range,
     local_today_date,
     local_today_str,
+    parse_iana_timezone,
     resolve_timezone,
+    sqlite_ts_expr,
     utc_naive_to_db_str,
     utc_now,
 )
@@ -316,6 +319,19 @@ class DynamicCORSMiddleware(BaseHTTPMiddleware):
 
 # 使用自定义 CORS 中间件替代 FastAPI 的 CORSMiddleware
 app.add_middleware(DynamicCORSMiddleware)
+
+
+def _read_utc_marker() -> Optional[str]:
+    """Read ``system_settings.timestamps_utc_v1`` safely (returns None if unavailable)."""
+    try:
+        with get_engine().connect() as sa_conn:
+            return sa_conn.execute(
+                select(_t_system_settings.c.value).where(
+                    _t_system_settings.c.key == "timestamps_utc_v1"
+                )
+            ).scalar()
+    except Exception:
+        return None
 
 # Request 日志中间件 — 绕过 uvicorn.access 被吞的问题，每个请求都强制打一行
 if os.environ.get('REQUEST_LOG', '1') != '0':
@@ -1604,9 +1620,11 @@ async def list_users(current_user: CurrentUser = Depends(require_permission(Reso
         scope_preds = build_scope_predicates(_t_users, current_user.tenant_id, None)
         if scope_preds:
             user_stmt = user_stmt.where(*scope_preds)
-    user_stmt = user_stmt.order_by(_t_users.c.created_at.desc())
-
     with get_engine().connect() as sa_conn:
+        user_stmt = user_stmt.order_by(
+            sqlite_ts_expr(_t_users.c.created_at, sa_conn.dialect.name).desc(),
+            _t_users.c.id.desc(),
+        )
         users_rows = sa_conn.execute(user_stmt).fetchall()
         result = []
         for row in users_rows:
@@ -1875,9 +1893,12 @@ async def list_api_keys(current_user: CurrentUser = Depends(require_permission(R
             _t_api_keys.outerjoin(_t_warehouses, _t_api_keys.c.warehouse_id == _t_warehouses.c.id)
         )
         .where(and_(*preds))
-        .order_by(_t_api_keys.c.created_at.desc())
     )
     with get_engine().connect() as sa_conn:
+        stmt = stmt.order_by(
+            sqlite_ts_expr(_t_api_keys.c.created_at, sa_conn.dialect.name).desc(),
+            _t_api_keys.c.id.desc(),
+        )
         rows = sa_conn.execute(stmt).fetchall()
     return [
         ApiKeyListItem(
@@ -2312,7 +2333,95 @@ def _insert_row_with_overrides(cursor, table: str, row, target_columns: set, ove
     return cursor.lastrowid
 
 
-def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant_id: int) -> dict:
+def _normalize_import_ts(raw_val, source_tz: Optional[tzinfo], fallback: Optional[str] = None) -> Optional[str]:
+    """Normalize an imported SQLite timestamp to canonical 26-char UTC ``YYYY-MM-DD HH:MM:SS.ffffff``.
+
+    Raises HTTP 400 on non-empty unparseable strings so malformed rows never enter the DB.
+    Preserves fractional seconds so same-second FIFO ordering survives export/import round trips.
+    """
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return fallback
+    dt_utc = convert_to_utc_naive(raw_val, source_tz=source_tz)
+    if dt_utc is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"数据库备份包含无法解析的时间戳: {raw_val!r}",
+        )
+    return utc_naive_to_db_str(dt_utc, always_microseconds=True)
+
+
+def _scan_backup_has_naive_timestamps(import_cursor, available_tables: set) -> bool:
+    """Quick scan to detect whether any warehouse table contains a non-empty naive timestamp."""
+    for table in WAREHOUSE_TABLES:
+        if table not in available_tables:
+            continue
+        import_cursor.execute(f"PRAGMA table_info({table})")
+        cols = {row[1] for row in import_cursor.fetchall()}
+        if "created_at" not in cols:
+            continue
+        import_cursor.execute(f"SELECT created_at FROM {table} WHERE created_at IS NOT NULL")
+        for (raw_val,) in import_cursor.fetchall():
+            if isinstance(raw_val, str):
+                s = raw_val.strip()
+                if not s:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(s)
+                except ValueError:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"数据库备份表 {table} 包含无法解析的时间戳: {raw_val!r}",
+                    )
+                if dt.tzinfo is None:
+                    return True
+            else:
+                return True
+    return False
+
+
+def _validate_backup_timestamps_convertible(
+    import_cursor,
+    available_tables: set,
+    source_tz: Optional[tzinfo],
+) -> None:
+    """Validate EVERY non-empty timestamp across all warehouse tables (including orphan rows)
+    for full UTC convertibility (catching both syntax errors and datetime OverflowError)
+    BEFORE clearing any destination tenant data.
+    """
+    for table in WAREHOUSE_TABLES:
+        if table not in available_tables:
+            continue
+        import_cursor.execute(f"PRAGMA table_info({table})")
+        cols = {row[1] for row in import_cursor.fetchall()}
+        if "created_at" not in cols:
+            continue
+        has_batch_no = (table == "batches" and "batch_no" in cols)
+        sel = "batch_no, created_at" if has_batch_no else "created_at"
+        import_cursor.execute(f"SELECT {sel} FROM {table} WHERE created_at IS NOT NULL")
+        for row in import_cursor.fetchall():
+            batch_no = row[0] if has_batch_no else None
+            raw_val = row[1] if has_batch_no else row[0]
+            if isinstance(raw_val, str) and not raw_val.strip():
+                continue
+            eff_tz = (
+                None
+                if (has_batch_no and isinstance(batch_no, str) and batch_no.startswith("LEGACY-MIG-d6e7-"))
+                else source_tz
+            )
+            if convert_to_utc_naive(raw_val, source_tz=eff_tz) is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"数据库备份表 {table} 包含无法转换为 UTC 的无效时间戳: {raw_val!r}",
+                )
+
+
+def _import_tenant_database(
+    cursor,
+    import_cursor,
+    available_tables: set,
+    tenant_id: int,
+    source_tz: Optional[tzinfo] = None,
+) -> dict:
     details = {}
     # 不补建默认仓库：备份里的 warehouses 行马上就会插进来，先建占位仓库会让它撞名
     # 被改名，最后多出一个空的重复仓库（issue #24）。备份确实没有 warehouses 表时，
@@ -2343,9 +2452,14 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
         cursor.execute('SELECT 1 FROM warehouses WHERE slug = ? AND tenant_id = ?', (slug, tenant_id))
         if cursor.fetchone():
             slug = _unique_warehouse_slug(cursor, f'{slug}-t{tenant_id}', tenant_id=tenant_id)
+        wh_created_at = _normalize_import_ts(
+            row['created_at'] if 'created_at' in row.keys() else None,
+            source_tz,
+            fallback=now,
+        )
         new_id = _insert_row_with_overrides(
             cursor, 'warehouses', row, target_columns['warehouses'],
-            {'tenant_id': tenant_id, 'slug': slug, 'created_at': (row['created_at'] if 'created_at' in row.keys() and row['created_at'] else now)},
+            {'tenant_id': tenant_id, 'slug': slug, 'created_at': wh_created_at},
             {'id'}
         )
         if old_id is not None:
@@ -2376,9 +2490,12 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
     for row in rows:
         old_id = row['id'] if 'id' in row.keys() else None
         old_wh = row['warehouse_id'] if 'warehouse_id' in row.keys() else None
+        contact_overrides = {'tenant_id': tenant_id, 'warehouse_id': warehouse_map.get(old_wh, default_id)}
+        if 'created_at' in row.keys() and row['created_at'] is not None:
+            contact_overrides['created_at'] = _normalize_import_ts(row['created_at'], source_tz)
         new_id = _insert_row_with_overrides(
             cursor, 'contacts', row, target_columns['contacts'],
-            {'tenant_id': tenant_id, 'warehouse_id': warehouse_map.get(old_wh, default_id)},
+            contact_overrides,
             {'id'}
         )
         if old_id is not None:
@@ -2394,6 +2511,8 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
         old_id = row['id'] if 'id' in row.keys() else None
         old_wh = row['warehouse_id'] if 'warehouse_id' in row.keys() else None
         mat_overrides = {'tenant_id': tenant_id, 'warehouse_id': warehouse_map.get(old_wh, default_id)}
+        if 'created_at' in row.keys() and row['created_at'] is not None:
+            mat_overrides['created_at'] = _normalize_import_ts(row['created_at'], source_tz)
         # 清洗 unit：导出库常把 Excel 公式残渣（=+VLOOKUP(...)）当作单位灌进来。
         # 公式残渣清成 None 时落到默认单位“个”，避免写入 NULL（unit 在响应模型里是必填 str）；
         # 原本就为空的保持原样（不臆造数据）。
@@ -2424,14 +2543,25 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
             continue
         old_contact = row['contact_id'] if 'contact_id' in row.keys() else None
         old_wh = row['warehouse_id'] if 'warehouse_id' in row.keys() else None
+        batch_overrides = {
+            'tenant_id': tenant_id,
+            'warehouse_id': warehouse_map.get(old_wh, default_id),
+            'material_id': material_map[old_mat],
+            'contact_id': contact_map.get(old_contact) if old_contact else None,
+        }
+        if 'created_at' in row.keys() and row['created_at'] is not None:
+            # 保持与 migrate_timestamps_to_utc 一致：Alembic d6e7f8a9b0c1 合成的
+            # LEGACY-MIG-d6e7-* 批次本就是 UTC（datetime.utcnow），不得按 source_tz 二次偏移。
+            batch_no_val = row['batch_no'] if 'batch_no' in row.keys() else None
+            effective_batch_tz = (
+                None
+                if isinstance(batch_no_val, str) and batch_no_val.startswith('LEGACY-MIG-d6e7-')
+                else source_tz
+            )
+            batch_overrides['created_at'] = _normalize_import_ts(row['created_at'], effective_batch_tz)
         new_id = _insert_row_with_overrides(
             cursor, 'batches', row, target_columns['batches'],
-            {
-                'tenant_id': tenant_id,
-                'warehouse_id': warehouse_map.get(old_wh, default_id),
-                'material_id': material_map[old_mat],
-                'contact_id': contact_map.get(old_contact) if old_contact else None,
-            },
+            batch_overrides,
             {'id'}
         )
         if old_id is not None:
@@ -2451,15 +2581,18 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
         old_contact = row['contact_id'] if 'contact_id' in row.keys() else None
         old_batch = row['batch_id'] if 'batch_id' in row.keys() else None
         old_wh = row['warehouse_id'] if 'warehouse_id' in row.keys() else None
+        rec_overrides = {
+            'tenant_id': tenant_id,
+            'warehouse_id': warehouse_map.get(old_wh, default_id),
+            'material_id': material_map[old_mat],
+            'contact_id': contact_map.get(old_contact) if old_contact else None,
+            'batch_id': batch_map.get(old_batch) if old_batch else None,
+        }
+        if 'created_at' in row.keys() and row['created_at'] is not None:
+            rec_overrides['created_at'] = _normalize_import_ts(row['created_at'], source_tz)
         new_id = _insert_row_with_overrides(
             cursor, 'inventory_records', row, target_columns['inventory_records'],
-            {
-                'tenant_id': tenant_id,
-                'warehouse_id': warehouse_map.get(old_wh, default_id),
-                'material_id': material_map[old_mat],
-                'contact_id': contact_map.get(old_contact) if old_contact else None,
-                'batch_id': batch_map.get(old_batch) if old_batch else None,
-            },
+            rec_overrides,
             {'id'}
         )
         if old_id is not None:
@@ -2478,14 +2611,17 @@ def _import_tenant_database(cursor, import_cursor, available_tables: set, tenant
         if old_record not in record_map or old_batch not in batch_map:
             continue
         old_wh = row['warehouse_id'] if 'warehouse_id' in row.keys() else None
+        cons_overrides = {
+            'record_id': record_map[old_record],
+            'batch_id': batch_map[old_batch],
+            'tenant_id': tenant_id,
+            'warehouse_id': warehouse_map.get(old_wh, default_id) if old_wh is not None else default_id,
+        }
+        if 'created_at' in row.keys() and row['created_at'] is not None:
+            cons_overrides['created_at'] = _normalize_import_ts(row['created_at'], source_tz)
         _insert_row_with_overrides(
             cursor, 'batch_consumptions', row, target_columns['batch_consumptions'],
-            {
-                'record_id': record_map[old_record],
-                'batch_id': batch_map[old_batch],
-                'tenant_id': tenant_id,
-                'warehouse_id': warehouse_map.get(old_wh, default_id) if old_wh is not None else default_id,
-            },
+            cons_overrides,
             {'id'}
         )
         imported_consumptions += 1
@@ -2526,25 +2662,43 @@ def export_database(
     else:
         export_tenant_id = current_user.tenant_id
 
-    # 获取当前数据库路径 — 与 database.py / db.py / alembic env.py 保持一致，
-    # 默认锚定到项目根，避免 CWD 不同造成"两个 db" 的踩坑。
-    _default_db = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        'warehouse.db',
-    )
-    db_path = os.environ.get('DATABASE_PATH', _default_db)
-
     # 创建临时文件
     temp_fd, temp_path = tempfile.mkstemp(suffix='.db')
     os.close(temp_fd)
+    temp_conn = None
 
     try:
-        # 创建新的临时数据库
-        temp_conn = sqlite3.connect(temp_path)
-        temp_cursor = temp_conn.cursor()
+        from migrate_timestamps_to_utc import UTC_MARKER_KEY, is_utc_marker_completed
 
         with get_db() as source_conn:
             source_cursor = source_conn.cursor()
+
+            # 在实际提供导出记录的同一 SQLite 连接上校验 UTC 完成标记，避免 DATABASE_URL
+            # 与 DATABASE_PATH 指向不同文件时误将未迁移库标记为 timestamp_tz=UTC。
+            source_cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='system_settings'"
+            )
+            utc_marker = None
+            if source_cursor.fetchone():
+                source_cursor.execute(
+                    'SELECT value FROM system_settings WHERE "key" = ?',
+                    (UTC_MARKER_KEY,),
+                )
+                row_m = source_cursor.fetchone()
+                utc_marker = row_m[0] if row_m else None
+            if not is_utc_marker_completed(utc_marker):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "数据库尚未完成 UTC 时间戳迁移，无法导出标记为 UTC 的备份。"
+                        "请先运行 backend/migrate_timestamps_to_utc.py --source-tz <IANA时区> --apply "
+                        "或 --mark-already-utc。"
+                    ),
+                )
+
+            # 创建新的临时数据库
+            temp_conn = sqlite3.connect(temp_path)
+            temp_cursor = temp_conn.cursor()
 
             for table in WAREHOUSE_TABLES:
                 # 获取表结构
@@ -2562,8 +2716,22 @@ def export_database(
                         for row in rows:
                             temp_cursor.execute(insert_sql, tuple(row[col] for col in columns))
 
+        # 写入导出元数据：标识备份内时间戳已统一为 UTC，供导入侧区分新旧备份
+        temp_cursor.execute(
+            "CREATE TABLE IF NOT EXISTS _export_meta (key TEXT PRIMARY KEY, value TEXT)"
+        )
+        temp_cursor.execute(
+            "INSERT OR REPLACE INTO _export_meta (key, value) VALUES (?, ?)",
+            ("timestamp_tz", "UTC"),
+        )
+        temp_cursor.execute(
+            "INSERT OR REPLACE INTO _export_meta (key, value) VALUES (?, ?)",
+            ("schema_format", "utc_v1"),
+        )
+
         temp_conn.commit()
         temp_conn.close()
+        temp_conn = None
 
         # 读取临时文件内容
         with open(temp_path, 'rb') as f:
@@ -2584,6 +2752,11 @@ def export_database(
             headers={"Content-Disposition": f"attachment; filename={filename}"}
         )
     finally:
+        if temp_conn is not None:
+            try:
+                temp_conn.close()
+            except Exception:
+                pass
         # 清理临时文件
         if os.path.exists(temp_path):
             os.unlink(temp_path)
@@ -2595,6 +2768,10 @@ async def import_database(
     request: Request,
     file: UploadFile = File(...),
     target_tenant_id: Optional[int] = None,
+    source_tz: Optional[str] = Query(
+        None,
+        description="无 UTC 元数据的旧版备份源时区（如 Asia/Shanghai 或 UTC）；带 utc_v1 元数据的新备份自动按 UTC 导入",
+    ),
     current_user: CurrentUser = Depends(require_permission(Resource.SYSTEM, Action.ADMIN))
 ):
     """导入仓库数据（仅管理员）
@@ -2626,6 +2803,7 @@ async def import_database(
 
     # 保存到临时文件
     temp_fd, temp_path = tempfile.mkstemp(suffix='.db')
+    import_conn = None
     try:
         os.write(temp_fd, contents)
         os.close(temp_fd)
@@ -2644,8 +2822,52 @@ async def import_database(
             if 'materials' not in available_tables:
                 raise HTTPException(status_code=400, detail="无效的数据库文件：缺少 materials 表")
 
+            export_meta = {}
+            if '_export_meta' in available_tables:
+                try:
+                    import_cursor.execute("SELECT key, value FROM _export_meta")
+                    export_meta = {r[0]: r[1] for r in import_cursor.fetchall()}
+                except sqlite3.DatabaseError:
+                    export_meta = {}
+
         except sqlite3.DatabaseError:
             raise HTTPException(status_code=400, detail="无效的数据库文件格式")
+
+        has_naive_ts = _scan_backup_has_naive_timestamps(import_cursor, available_tables)
+
+        # 确定导入时间戳源时区：带 timestamp_tz=UTC 元数据的备份直接按 UTC 归一；
+        # 缺少元数据且含非空 naive 时间戳的旧版备份必须显式指定 ?source_tz=<IANA时区>，
+        # 避免旧版东八区备份被静默按 UTC 灌入导致整体偏移 8 小时。
+        effective_import_tz: Optional[tzinfo] = None
+        timestamp_meta_note = "utc_v1"
+        legacy_warning: Optional[str] = None
+        if export_meta.get("timestamp_tz", "").upper() == "UTC":
+            effective_import_tz = None
+            timestamp_meta_note = "utc_v1"
+        elif source_tz is not None and source_tz.strip():
+            try:
+                effective_import_tz = parse_iana_timezone(source_tz)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"无效的源时区参数 source_tz: {source_tz}")
+            norm_source_tz = source_tz.strip().lstrip(':')
+            timestamp_meta_note = f"converted_from:{norm_source_tz}"
+            if has_naive_ts:
+                legacy_warning = f"旧版备份缺少 UTC 元数据，已按指定源时区 {norm_source_tz} 将历史时间戳转换为 UTC。"
+        elif has_naive_ts:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "旧版数据库备份缺少 UTC 元数据且包含历史时间戳，请通过 source_tz 参数（或在导入窗口下拉框）"
+                    "明确指定该备份的源时区（如 Asia/Shanghai 或 UTC）后再导入。"
+                ),
+            )
+        else:
+            effective_import_tz = None
+            timestamp_meta_note = "legacy_no_naive_timestamps"
+
+        # 在清空目标租户数据之前，用最终生效的 effective_import_tz 全量校验每条非空时间戳
+        # （含孤儿行与 0001-01-01+08:00 等下溢边界）能否无损转换为 UTC。
+        _validate_backup_timestamps_convertible(import_cursor, available_tables, effective_import_tz)
 
         # 开始导入
         details = {}
@@ -2655,23 +2877,33 @@ async def import_database(
 
             try:
                 if current_user.tenant_id is not None:
-                    details = _import_tenant_database(cursor, import_cursor, available_tables, current_user.tenant_id)
+                    details = _import_tenant_database(
+                        cursor, import_cursor, available_tables, current_user.tenant_id,
+                        source_tz=effective_import_tz,
+                    )
                 else:
                     # 全局 admin 必须显式指定目标租户，防止意外覆盖所有租户数据
                     if target_tenant_id is None:
                         raise HTTPException(status_code=400, detail="全局管理员导入时必须通过 ?target_tenant_id= 指定目标租户")
-                    details = _import_tenant_database(cursor, import_cursor, available_tables, target_tenant_id)
+                    details = _import_tenant_database(
+                        cursor, import_cursor, available_tables, target_tenant_id,
+                        source_tz=effective_import_tz,
+                    )
+                details["timestamp_metadata"] = timestamp_meta_note
+                if legacy_warning:
+                    details["warning"] = legacy_warning
 
                 conn.commit()
 
+            except HTTPException:
+                conn.rollback()
+                raise
             except Exception as e:
                 conn.rollback()
                 import traceback
                 logger.error(f"[ERROR] 数据库导入失败: {str(e)}")
                 logger.error(traceback.format_exc())
                 raise HTTPException(status_code=500, detail=f"导入失败: {str(e)}")
-
-        import_conn.close()
 
         # 整库导入写入了 materials/contacts/batches，必须让模糊匹配的常驻内存索引
         # 失效，否则导入后的物料/联系方在 fuzzy=true 搜索（含智能体语音查询）里查不到，
@@ -2693,6 +2925,11 @@ async def import_database(
         )
 
     finally:
+        if import_conn is not None:
+            try:
+                import_conn.close()
+            except Exception:
+                pass
         # 清理临时文件
         if os.path.exists(temp_path):
             os.unlink(temp_path)
@@ -3063,13 +3300,14 @@ def get_dashboard_stats(
         ).scalar() or 0
 
         # 今日入库量
+        rec_ts = sqlite_ts_expr(_t_inventory_records.c.created_at, dialect)
         j = _t_inventory_records.join(_t_materials, _t_inventory_records.c.material_id == _t_materials.c.id)
         today_in = sa_conn.execute(
             select(_sa_func.sum(_t_inventory_records.c.quantity)).select_from(j)
             .where(and_(
                 _t_inventory_records.c.type == RecordType.IN.value,
-                _t_inventory_records.c.created_at >= today_start_b,
-                _t_inventory_records.c.created_at < today_end_b,
+                rec_ts >= today_start_b,
+                rec_ts < today_end_b,
                 _t_materials.c.is_disabled == 0,
                 *r_scope,
             ))
@@ -3079,8 +3317,8 @@ def get_dashboard_stats(
             select(_sa_func.sum(_t_inventory_records.c.quantity)).select_from(j)
             .where(and_(
                 _t_inventory_records.c.type == RecordType.OUT.value,
-                _t_inventory_records.c.created_at >= today_start_b,
-                _t_inventory_records.c.created_at < today_end_b,
+                rec_ts >= today_start_b,
+                rec_ts < today_end_b,
                 _t_materials.c.is_disabled == 0,
                 *r_scope,
             ))
@@ -3109,8 +3347,8 @@ def get_dashboard_stats(
             select(_sa_func.sum(_t_inventory_records.c.quantity))
             .where(and_(
                 _t_inventory_records.c.type == RecordType.IN.value,
-                _t_inventory_records.c.created_at >= yesterday_start_b,
-                _t_inventory_records.c.created_at < today_start_b,
+                rec_ts >= yesterday_start_b,
+                rec_ts < today_start_b,
                 *r_scope,
             ))
         ).scalar() or 1
@@ -3119,8 +3357,8 @@ def get_dashboard_stats(
             select(_sa_func.sum(_t_inventory_records.c.quantity))
             .where(and_(
                 _t_inventory_records.c.type == RecordType.OUT.value,
-                _t_inventory_records.c.created_at >= yesterday_start_b,
-                _t_inventory_records.c.created_at < today_start_b,
+                rec_ts >= yesterday_start_b,
+                rec_ts < today_start_b,
                 *r_scope,
             ))
         ).scalar() or 1
@@ -3135,7 +3373,9 @@ def get_dashboard_stats(
             low_stock_count=low_stock_count,
             material_types=material_types,
             in_change=in_change,
-            out_change=out_change
+            out_change=out_change,
+            business_date=today_date.isoformat(),
+            timezone=getattr(request_tz, "key", None) or "UTC",
         )
 
 
@@ -3188,6 +3428,7 @@ def get_weekly_trend(
     in_data = []
     out_data = []
     with get_engine().connect() as sa_conn:
+        rec_ts = sqlite_ts_expr(_t_inventory_records.c.created_at, dialect)
         for i in range(6, -1, -1):
             day = today_date - timedelta(days=i)
             start_utc, end_utc = local_day_utc_range(day.isoformat(), request_tz)
@@ -3198,8 +3439,8 @@ def get_weekly_trend(
 
             in_preds = [
                 _t_inventory_records.c.type == RecordType.IN.value,
-                _t_inventory_records.c.created_at >= ds,
-                _t_inventory_records.c.created_at < de,
+                rec_ts >= ds,
+                rec_ts < de,
             ] + scope_preds
             in_total = sa_conn.execute(
                 select(_sa_func.sum(_t_inventory_records.c.quantity)).where(and_(*in_preds))
@@ -3208,8 +3449,8 @@ def get_weekly_trend(
 
             out_preds = [
                 _t_inventory_records.c.type == RecordType.OUT.value,
-                _t_inventory_records.c.created_at >= ds,
-                _t_inventory_records.c.created_at < de,
+                rec_ts >= ds,
+                rec_ts < de,
             ] + scope_preds
             out_total = sa_conn.execute(
                 select(_sa_func.sum(_t_inventory_records.c.quantity)).where(and_(*out_preds))
@@ -3522,7 +3763,7 @@ def _search_materials(cursor, q, category, status, fuzzy, fmt, include_batches, 
                     _t_batches.c.is_exhausted == 0,
                     _t_batches.c.quantity > 0,
                 ))
-                .order_by(_t_batches.c.created_at.asc())
+                .order_by(sqlite_ts_expr(_t_batches.c.created_at, sa_conn.dialect.name).asc(), _t_batches.c.id.asc())
             )
             batches_by_material = {}
             for row in sa_conn.execute(batch_stmt).fetchall():
@@ -3801,7 +4042,7 @@ def get_materials_list(
         )
         .select_from(join_expr)
         .where(and_(*preds) if preds else and_())
-        .order_by(_t_materials.c.name.asc(), _t_batches.c.created_at.asc())
+        .order_by(_t_materials.c.name.asc(), sqlite_ts_expr(_t_batches.c.created_at, get_engine().dialect.name).asc(), _t_batches.c.id.asc())
     )
 
     with get_engine().connect() as sa_conn:
@@ -4010,6 +4251,8 @@ def get_product_stats(
         unit = product.unit
         safe_stock = product.safe_stock
 
+        rec_ts = sqlite_ts_expr(_t_inventory_records.c.created_at, dialect)
+
         def _sum_records(rtype: str, utc_range=None) -> int:
             preds = [
                 _t_inventory_records.c.material_id == material_id,
@@ -4017,8 +4260,8 @@ def get_product_stats(
             ]
             if utc_range is not None:
                 start_utc, end_utc = utc_range
-                preds.append(_t_inventory_records.c.created_at >= datetime_bound(start_utc, dialect))
-                preds.append(_t_inventory_records.c.created_at < datetime_bound(end_utc, dialect))
+                preds.append(rec_ts >= datetime_bound(start_utc, dialect))
+                preds.append(rec_ts < datetime_bound(end_utc, dialect))
             return sa_conn.execute(
                 select(_sa_func.coalesce(_sa_func.sum(_t_inventory_records.c.quantity), 0))
                 .where(and_(*preds))
@@ -4087,7 +4330,7 @@ def get_material_batches(
                 _t_batches.c.material_id == material.id,
                 _t_batches.c.is_exhausted == 0,
                 *b_scope,
-            )).order_by(_t_batches.c.created_at.asc())
+            )).order_by(sqlite_ts_expr(_t_batches.c.created_at, sa_conn.dialect.name).asc(), _t_batches.c.id.asc())
         ).fetchall()
 
     total_quantity = sum(b.quantity for b in rows)
@@ -4210,6 +4453,7 @@ def get_product_trend(
 
         material_id = product.id
 
+        rec_ts = sqlite_ts_expr(_t_inventory_records.c.created_at, dialect)
         dates = []
         in_data = []
         out_data = []
@@ -4225,8 +4469,8 @@ def get_product_trend(
                 .where(and_(
                     _t_inventory_records.c.material_id == material_id,
                     _t_inventory_records.c.type == RecordType.IN.value,
-                    _t_inventory_records.c.created_at >= ds,
-                    _t_inventory_records.c.created_at < de,
+                    rec_ts >= ds,
+                    rec_ts < de,
                     *r_scope,
                 ))
             ).scalar() or 0
@@ -4237,8 +4481,8 @@ def get_product_trend(
                 .where(and_(
                     _t_inventory_records.c.material_id == material_id,
                     _t_inventory_records.c.type == RecordType.OUT.value,
-                    _t_inventory_records.c.created_at >= ds,
-                    _t_inventory_records.c.created_at < de,
+                    rec_ts >= ds,
+                    rec_ts < de,
                     *r_scope,
                 ))
             ).scalar() or 0
@@ -4287,7 +4531,7 @@ def get_product_records(
                 _t_batches.c.variant, _t_batches.c.batch_no,
             ).select_from(j)
             .where(and_(*base_preds))
-            .order_by(_t_inventory_records.c.created_at.desc())
+            .order_by(sqlite_ts_expr(_t_inventory_records.c.created_at, sa_conn.dialect.name).desc(), _t_inventory_records.c.id.desc())
             .limit(page_size).offset(offset)
         ).fetchall()
 
@@ -4354,19 +4598,20 @@ def get_inventory_records_paginated(
     # 解析状态筛选
     status_filter = status.split(',') if status else None
 
+    rec_ts = sqlite_ts_expr(_t_inventory_records.c.created_at, dialect)
     date_preds = []
     if start_date:
         try:
             start_utc, _ = local_day_utc_range(start_date, request_tz)
         except ValueError:
             raise HTTPException(status_code=400, detail=f"无效的开始日期: {start_date}")
-        date_preds.append(_t_inventory_records.c.created_at >= datetime_bound(start_utc, dialect))
+        date_preds.append(rec_ts >= datetime_bound(start_utc, dialect))
     if end_date:
         try:
             _, end_utc = local_day_utc_range(end_date, request_tz)
         except ValueError:
             raise HTTPException(status_code=400, detail=f"无效的结束日期: {end_date}")
-        date_preds.append(_t_inventory_records.c.created_at < datetime_bound(end_utc, dialect))
+        date_preds.append(rec_ts < datetime_bound(end_utc, dialect))
 
     # 构建过滤谓词（不含状态筛选 — 该项需在 Python 端二次过滤）
     preds = list(r_scope) + list(date_preds)
@@ -4413,11 +4658,11 @@ def get_inventory_records_paginated(
     )
 
     sort_column_map = {
-        'created_at': _t_inventory_records.c.created_at,
+        'created_at': rec_ts,
         'quantity': _t_inventory_records.c.quantity,
         'material_name': _t_materials.c.name,
     }
-    sort_col = sort_column_map.get(sort_by, _t_inventory_records.c.created_at)
+    sort_col = sort_column_map.get(sort_by, rec_ts)
     sort_expr = sort_col.asc() if sort_order.lower() == 'asc' else sort_col.desc()
 
     cols = [
@@ -4502,7 +4747,7 @@ def get_inventory_records_paginated(
                            _t_batches.c.variant)
                     .select_from(cj)
                     .where(_t_batch_consumptions.c.record_id == record_id)
-                    .order_by(_t_batches.c.created_at.asc())
+                    .order_by(sqlite_ts_expr(_t_batches.c.created_at, sa_conn.dialect.name).asc(), _t_batches.c.id.asc())
                 ).fetchall()
                 if consumptions:
                     details = [f"{c.batch_no}×{c.quantity}" for c in consumptions]
@@ -4794,10 +5039,15 @@ async def stock_in(
             )
 
     record_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
-    effective_tz = request_tz if isinstance(request_tz, ZoneInfo) else resolve_timezone()
-    user_supplied_batch_no = bool(request.batch_no and request.batch_no.strip())
-    batch_no = request.batch_no.strip() if user_supplied_batch_no else generate_batch_no(material_id, warehouse_id=wh_id, tz=effective_tz)
+    effective_tz = request_tz if isinstance(request_tz, tzinfo) else resolve_timezone()
     now_dt = utc_now()
+    batch_date_prefix = now_dt.replace(tzinfo=timezone.utc).astimezone(effective_tz).strftime('%Y%m%d')
+    user_supplied_batch_no = bool(request.batch_no and request.batch_no.strip())
+    batch_no = (
+        request.batch_no.strip()
+        if user_supplied_batch_no
+        else generate_batch_no(material_id, warehouse_id=wh_id, tz=effective_tz, date_prefix=batch_date_prefix)
+    )
 
     with get_engine().begin() as sa_conn:
         # 单一真相源：从 active batches 聚合读取入库前库存（不再写 materials.quantity）。
@@ -4833,8 +5083,8 @@ async def stock_in(
                         status_code=409,
                         detail=f"批次号 '{batch_no}' 在该仓库已存在，请换一个"
                     )
-                # 系统生成的：重新分配一个再试
-                batch_no = generate_batch_no(material_id, warehouse_id=wh_id, tz=effective_tz)
+                # 系统生成的：复用同一 now_dt 派生的日期前缀再试，避免跨零点错位
+                batch_no = generate_batch_no(material_id, warehouse_id=wh_id, tz=effective_tz, date_prefix=batch_date_prefix)
         if batch_id is None:
             raise HTTPException(status_code=409, detail="批次号生成冲突，请重试")
 
@@ -5211,7 +5461,7 @@ async def stock_out(
                                 _t_batches.c.variant,
                             )
                             .where(and_(*fallback_preds))
-                            .order_by(_t_batches.c.created_at.asc(), _t_batches.c.id.asc())
+                            .order_by(sqlite_ts_expr(_t_batches.c.created_at, sa_conn.dialect.name).asc(), _t_batches.c.id.asc())
                             .with_for_update()
                         )
                         for fb in sa_conn.execute(fifo_stmt).all():
@@ -5443,7 +5693,7 @@ async def stock_out(
                         _t_batches.c.variant, _t_batches.c.location,
                     )
                     .where(and_(*fifo_preds))
-                    .order_by(_t_batches.c.created_at.asc(), _t_batches.c.id.asc())
+                    .order_by(sqlite_ts_expr(_t_batches.c.created_at, sa_conn.dialect.name).asc(), _t_batches.c.id.asc())
                     .with_for_update()
                 )
                 fifo_rows = sa_conn.execute(fifo_stmt).all()
@@ -5692,8 +5942,11 @@ async def move_batch_location(
 
                     target_batch_id = None
                     target_batch_no = None
+                    split_date_prefix = now_dt.replace(tzinfo=timezone.utc).astimezone(request_tz).strftime('%Y%m%d')
                     for _attempt in range(5):
-                        candidate_no = generate_batch_no(batch.material_id, warehouse_id=wh_id, tz=request_tz)
+                        candidate_no = generate_batch_no(
+                            batch.material_id, warehouse_id=wh_id, tz=request_tz, date_prefix=split_date_prefix
+                        )
                         try:
                             ins = sa_conn.execute(
                                 insert(_t_batches).values(
@@ -5879,7 +6132,7 @@ def export_materials_excel(
                     _t_batches.c.material_id == row.id,
                     _t_batches.c.is_exhausted == 0,
                 ))
-                .order_by(_t_batches.c.created_at.asc())
+                .order_by(sqlite_ts_expr(_t_batches.c.created_at, sa_conn.dialect.name).asc(), _t_batches.c.id.asc())
             )
             batches = sa_conn.execute(batch_stmt).fetchall()
 
@@ -6561,11 +6814,9 @@ async def confirm_import_excel(
                 wh_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
                 batch_scope_preds = list(build_scope_predicates(_t_batches, wh_tenant_id, wh_id))
 
-                # In-session batch_no allocator. generate_batch_no(material_id) without a
-                # cursor only sees committed rows, so consecutive calls inside one txn
-                # would collide. Track allocated numbers in-memory and bump the suffix
-                # until unique.
-                today_prefix = local_today_str(request_tz, '%Y%m%d')
+                # In-session batch_no allocator. Derive prefix from now_dt so
+                # prefix and initial sequence never straddle local midnight.
+                today_prefix = now_dt.replace(tzinfo=timezone.utc).astimezone(request_tz).strftime('%Y%m%d')
                 allocated_batch_nos = set()
                 _next_batch_seq = None  # lazily seeded from the committed max on first use
 
@@ -6575,7 +6826,12 @@ async def confirm_import_excel(
                     # same committed-max + 1 anyway.
                     nonlocal _next_batch_seq
                     if _next_batch_seq is None:
-                        base = generate_batch_no(material_id, warehouse_id=wh_id, tz=request_tz)
+                        base = generate_batch_no(
+                            material_id,
+                            warehouse_id=wh_id,
+                            tz=request_tz,
+                            date_prefix=today_prefix,
+                        )
                         try:
                             _next_batch_seq = int(base.split('-')[-1])
                         except (ValueError, IndexError):
@@ -6652,7 +6908,7 @@ async def confirm_import_excel(
                             _t_batches.c.quantity > 0,
                             *batch_scope_preds,
                         ))
-                        .order_by(_t_batches.c.created_at.asc(), _t_batches.c.id.asc())
+                        .order_by(sqlite_ts_expr(_t_batches.c.created_at, sa_conn.dialect.name).asc(), _t_batches.c.id.asc())
                         .with_for_update()
                     ).fetchall()
                     for batch in avail:
@@ -7064,19 +7320,20 @@ def export_inventory_records(
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
     dialect = get_engine().dialect.name
 
+    rec_ts = sqlite_ts_expr(_t_inventory_records.c.created_at, dialect)
     preds = list(build_authorized_scope_predicates(_t_inventory_records, current_user, wh_id))
     if start_date:
         try:
             start_utc, _ = local_day_utc_range(start_date, request_tz)
         except ValueError:
             raise HTTPException(status_code=400, detail=f"无效的开始日期: {start_date}")
-        preds.append(_t_inventory_records.c.created_at >= datetime_bound(start_utc, dialect))
+        preds.append(rec_ts >= datetime_bound(start_utc, dialect))
     if end_date:
         try:
             _, end_utc = local_day_utc_range(end_date, request_tz)
         except ValueError:
             raise HTTPException(status_code=400, detail=f"无效的结束日期: {end_date}")
-        preds.append(_t_inventory_records.c.created_at < datetime_bound(end_utc, dialect))
+        preds.append(rec_ts < datetime_bound(end_utc, dialect))
     if product_name:
         preds.append(_t_materials.c.name.like(f'%{product_name}%'))
     if record_type and record_type != 'all':
@@ -7110,7 +7367,7 @@ def export_inventory_records(
                 .outerjoin(_t_batches, _t_inventory_records.c.batch_id == _t_batches.c.id)
                 .outerjoin(_t_users, _t_inventory_records.c.operator_user_id == _t_users.c.id)
         )
-        .order_by(_t_inventory_records.c.created_at.desc())
+        .order_by(rec_ts.desc(), _t_inventory_records.c.id.desc())
     )
     if preds:
         rec_stmt = rec_stmt.where(and_(*preds))
@@ -7135,7 +7392,11 @@ def export_inventory_records(
                     _t_batch_consumptions.join(_t_batches, _t_batch_consumptions.c.batch_id == _t_batches.c.id)
                 )
                 .where(_t_batch_consumptions.c.record_id.in_(out_record_ids))
-                .order_by(_t_batch_consumptions.c.record_id, _t_batches.c.created_at.asc())
+                .order_by(
+                    _t_batch_consumptions.c.record_id,
+                    sqlite_ts_expr(_t_batches.c.created_at, dialect).asc(),
+                    _t_batches.c.id.asc(),
+                )
             )
             for cons in sa_conn.execute(cons_stmt).fetchall():
                 batch_details_map.setdefault(cons.record_id, []).append(
@@ -7734,6 +7995,132 @@ def _recover_legacy_alembic_state(cfg) -> None:
     alembic_command.stamp(cfg, _INITIAL_SCHEMA_REVISION)
 
 
+def _has_pre_upgrade_data(sa_conn) -> bool:
+    """Return True if ANY timestamp-bearing table already contains pre-existing rows.
+
+    Must run BEFORE ``_seed_base_data()`` so a truly fresh database has zero rows
+    across all 19 tables (including ``tenants``, ``warehouses``, ``system_settings``).
+    """
+    from sqlalchemy import inspect as sa_inspect, text as _sa_text
+    from migrate_timestamps_to_utc import (
+        SESSIONS_REVOKED_KEY,
+        TIMESTAMP_TARGETS,
+        UTC_MARKER_KEY,
+    )
+
+    existing_tables = set(sa_inspect(sa_conn).get_table_names())
+    key_col = "`key`" if sa_conn.dialect.name == "mysql" else '"key"'
+    for table_name, _pk_col, _cols in TIMESTAMP_TARGETS:
+        if table_name not in existing_tables:
+            continue
+        if table_name == "system_settings":
+            row = sa_conn.execute(
+                _sa_text(
+                    f"SELECT 1 FROM system_settings WHERE {key_col} NOT IN (:k1, :k2) LIMIT 1"
+                ),
+                {"k1": UTC_MARKER_KEY, "k2": SESSIONS_REVOKED_KEY},
+            ).first()
+        else:
+            row = sa_conn.execute(_sa_text(f"SELECT 1 FROM {table_name} LIMIT 1")).first()
+        if row is not None:
+            return True
+    return False
+
+
+def _ensure_utc_timestamp_cutover() -> dict:
+    """Fail-fast startup cutover guard for unified UTC timestamp storage.
+
+    Runs right after ``alembic upgrade head`` and BEFORE ``_seed_base_data()``:
+    - Uses the shared ``migration_advisory_lock`` + SQLite write lock / MySQL
+      ``FOR UPDATE`` so concurrent startups and CLI runs are strictly serialized.
+    - Completed DB (``fresh:``, ``migrated_from:``, ``already_utc:``): ensures
+      one-time session revocation ran and returns immediately.
+    - Fresh empty DB (0 rows across all 19 timestamp-bearing tables): atomically
+      stamps ``fresh:<iso>`` + ``timestamps_utc_sessions_revoked_v1``.
+    - Pre-existing un-stamped DB:
+        * If ``AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ`` is set to ``UTC`` / ``already_utc``:
+          calls ``mark_already_utc()`` (revokes pre-upgrade sessions + stamps UTC).
+        * If ``AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ`` is set to an IANA timezone:
+          calls ``migrate_timestamps_to_utc()`` (WAL backup + atomic conversion + revocation).
+        * Otherwise: **fail-fast** by raising ``RuntimeError`` so no HTTP request,
+          API key ``last_used_at``, or ``INIT_MOCK_DATA`` write can ever mix UTC
+          timestamps into an unmigrated database.
+    """
+    from sqlalchemy import inspect as sa_inspect
+    from migrate_timestamps_to_utc import (
+        SESSIONS_REVOKED_KEY,
+        UTC_MARKER_KEY,
+        _acquire_sqlite_write_lock,
+        _ensure_sessions_revoked_in_txn,
+        _read_setting,
+        _write_setting,
+        is_utc_marker_completed,
+        mark_already_utc,
+        migrate_timestamps_to_utc,
+        migration_advisory_lock,
+    )
+
+    eng = get_engine()
+    now_dt = utc_now()
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    existing_tables = set(sa_inspect(eng).get_table_names())
+
+    needs_explicit_migration = False
+    with migration_advisory_lock(eng):
+        with eng.begin() as sa_conn:
+            _acquire_sqlite_write_lock(sa_conn)
+            existing_marker = _read_setting(sa_conn, UTC_MARKER_KEY, for_update=True)
+
+            # 1) Already completed cutover: ensure independent session revocation ran too.
+            if is_utc_marker_completed(existing_marker):
+                revoked = _ensure_sessions_revoked_in_txn(sa_conn, existing_tables, now_dt)
+                return {"cutover": False, "marker": existing_marker, "revoked_sessions": revoked}
+
+            # 2) Truly empty fresh DB: stamp fresh + sessions revoked atomically.
+            if not _has_pre_upgrade_data(sa_conn):
+                revoked = _ensure_sessions_revoked_in_txn(sa_conn, existing_tables, now_dt)
+                marker = f"fresh:{now_iso}"
+                _write_setting(sa_conn, UTC_MARKER_KEY, marker, now_dt)
+                return {"cutover": True, "marker": marker, "revoked_sessions": revoked}
+
+            needs_explicit_migration = True
+
+    if needs_explicit_migration:
+        auto_tz = (os.environ.get("AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ") or "").strip()
+        if auto_tz:
+            if auto_tz.upper() == "UTC" or auto_tz.lower() == "already_utc":
+                res = mark_already_utc(eng)
+                logger.info("AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ=%s marked already UTC: %s", auto_tz, res)
+                return {
+                    "cutover": True,
+                    "marker": res["marker"],
+                    "revoked_sessions": res.get("revoked_sessions", 0),
+                    "migrated": res,
+                }
+            mig_res = migrate_timestamps_to_utc(eng, auto_tz)
+            logger.info("AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ=%s result: %s", auto_tz, mig_res)
+            return {
+                "cutover": True,
+                "marker": mig_res.get("marker", ""),
+                "revoked_sessions": mig_res.get("revoked_sessions", 0),
+                "migrated": mig_res,
+            }
+
+        raise RuntimeError(
+            "检测到存量数据库尚未完成 UTC 时间戳切换（缺少 system_settings.timestamps_utc_v1 标记），"
+            "已拒绝启动以避免新旧时间戳混写及 FIFO 批次倒置。\n"
+            "请根据原部署环境二选一执行一次性切换：\n"
+            "  1) 原部署已运行于 UTC（如标准 Docker 容器）：\n"
+            "     python backend/migrate_timestamps_to_utc.py --mark-already-utc\n"
+            "     或设置环境变量 AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ=UTC 后重启。\n"
+            "  2) 原部署运行于本地非 UTC 时区（如裸机 Asia/Shanghai）：\n"
+            "     python backend/migrate_timestamps_to_utc.py --source-tz Asia/Shanghai --dry-run\n"
+            "     python backend/migrate_timestamps_to_utc.py --source-tz Asia/Shanghai --apply\n"
+            "     或设置环境变量 AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ=Asia/Shanghai 后重启。"
+        )
+    return {"cutover": False, "marker": None, "revoked_sessions": 0}
+
+
 @app.on_event("startup")
 async def _run_migrations():
     """Run Alembic migrations on startup. Idempotent.
@@ -7754,6 +8141,10 @@ async def _run_migrations():
     # bridge but still sit before d6e7f8a9b0c1.
     _assert_batch_synthesis_unambiguous(cfg)
     alembic_command.upgrade(cfg, "head")
+
+    # UTC 时间戳升级切换 fail-fast 门禁：必须在 _seed_base_data() 之前执行，
+    # 确保全新空库 19 张含时间戳表均为空，且存量未切换库在任何写入前直接拒绝起服。
+    _ensure_utc_timestamp_cutover()
 
     # 幂等补种：确保 tenant 1 和默认仓库存在，不依赖 init_database()。
     # Docker 部署走纯 Alembic 路径，Alembic 只建表不插数据，需在此补齐。

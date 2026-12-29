@@ -3,7 +3,7 @@ import sqlite3
 import os
 import hashlib
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from typing import Optional
 from zoneinfo import ZoneInfo
 import random
@@ -70,6 +70,27 @@ def _is_sqlite() -> bool:
     return True
 
 
+def _resolve_sqlite_connect_args():
+    """Resolve sqlite3.connect(*args, **kwargs) using SQLAlchemy's exact SQLite dialect logic.
+
+    Ensures raw sqlite3 connections target the exact same database and URI options as
+    ``backend.db.get_engine()`` — including ``sqlite://`` (:memory:) and URI query params.
+    """
+    url = os.environ.get('DATABASE_URL', '')
+    if url and url.startswith('sqlite'):
+        from sqlalchemy.dialects import sqlite as sa_sqlite
+        from sqlalchemy.engine.url import make_url
+        cargs, ckwargs = sa_sqlite.dialect().create_connect_args(make_url(url))
+        return cargs, ckwargs
+    return (os.environ.get('DATABASE_PATH', DATABASE_PATH),), {}
+
+
+def _resolve_sqlite_path() -> str:
+    """Return the resolved SQLite path string (or ':memory:') matching ``backend.db``."""
+    cargs, _ = _resolve_sqlite_connect_args()
+    return str(cargs[0]) if cargs else ':memory:'
+
+
 def get_db_connection():
     """获取数据库连接。
 
@@ -81,7 +102,8 @@ def get_db_connection():
     ``backend.db.get_engine()``。
     """
     if _is_sqlite():
-        conn = sqlite3.connect(DATABASE_PATH)
+        cargs, ckwargs = _resolve_sqlite_connect_args()
+        conn = sqlite3.connect(*cargs, **ckwargs)
         conn.row_factory = sqlite3.Row
 
         # 生产模式下启用优化配置
@@ -313,6 +335,11 @@ def init_database():
         return
     conn = get_db_connection()
     cursor = conn.cursor()
+
+    # 仅在全新空库（sqlite_master 中无任何已有表）上打 fresh UTC 标记；
+    # 已有存量库（legacy DB）不打标，仍交由启动 fail-fast 门禁强制运维确认。
+    cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1")
+    _is_brand_new_db = (cursor.fetchone() is None)
 
     # 创建租户表
     cursor.execute('''
@@ -585,6 +612,18 @@ def init_database():
         INSERT OR IGNORE INTO system_settings (key, value)
         VALUES ('system_mode', 'self_owned')
     ''')
+    if _is_brand_new_db:
+        _fresh_now = utc_now()
+        _fresh_iso = _fresh_now.strftime('%Y-%m-%dT%H:%M:%SZ')
+        _fresh_db_ts = _fresh_now.strftime('%Y-%m-%d %H:%M:%S.%f')
+        cursor.execute(
+            "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ('timestamps_utc_v1', f'fresh:{_fresh_iso}', _fresh_db_ts),
+        )
+        cursor.execute(
+            "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ('timestamps_utc_sessions_revoked_v1', _fresh_iso, _fresh_db_ts),
+        )
 
     # 创建MCP连接表
     cursor.execute('''
@@ -840,7 +879,13 @@ def init_database():
                 WHERE id = (
                     SELECT id FROM users
                     WHERE role = 'admin'
-                    ORDER BY created_at ASC, id ASC
+                    ORDER BY
+                        CASE
+                            WHEN instr(rtrim(replace(created_at, 'T', ' '), 'Z'), '.') > 0
+                            THEN substr(rtrim(replace(created_at, 'T', ' '), 'Z') || '000000', 1, 26)
+                            ELSE rtrim(replace(created_at, 'T', ' '), 'Z') || '.000000'
+                        END ASC,
+                        id ASC
                     LIMIT 1
                 )
             ''')
@@ -1011,7 +1056,8 @@ def generate_batch_no(
     material_id: int,
     warehouse_id: int,
     cursor=None,
-    tz: Optional[ZoneInfo] = None,
+    tz: Optional[tzinfo] = None,
+    date_prefix: Optional[str] = None,
 ) -> str:
     """生成批次号: YYYYMMDD-XXX (warehouse-scoped unique)
 
@@ -1034,8 +1080,11 @@ def generate_batch_no(
             "(batch_no, warehouse_id) 是复合唯一约束，NULL/0/非整型会绕过 DB 层保护，"
             "可能导致跨租户批次号碰撞。请在调用前通过 require_warehouse_id() 解析。"
         )
-    effective_tz = tz if isinstance(tz, ZoneInfo) else resolve_timezone()
-    today = local_today_str(effective_tz, '%Y%m%d')
+    if date_prefix:
+        today = date_prefix
+    else:
+        effective_tz = tz if isinstance(tz, tzinfo) else resolve_timezone()
+        today = local_today_str(effective_tz, '%Y%m%d')
     like_pat = f'{today}-%'
 
     if cursor is not None:
@@ -1203,6 +1252,26 @@ def generate_mock_data():
         return
     conn = get_db_connection()
     cursor = conn.cursor()
+
+    # 仅允许在已确认完成 UTC 切换的数据库上生成 UTC 模拟数据，避免启动脚本在
+    # 存量未切换库（有 users 但无 materials）上提前灌入 UTC 批次污染历史时间戳。
+    from migrate_timestamps_to_utc import UTC_MARKER_KEY, is_utc_marker_completed
+
+    cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings' LIMIT 1"
+    )
+    _utc_marker = None
+    if cursor.fetchone():
+        cursor.execute(
+            'SELECT value FROM system_settings WHERE "key" = ?',
+            (UTC_MARKER_KEY,),
+        )
+        _mrow = cursor.fetchone()
+        _utc_marker = _mrow[0] if _mrow else None
+    if not is_utc_marker_completed(_utc_marker):
+        logger.warning("Skipping generate_mock_data: database has no completed UTC timestamp marker.")
+        conn.close()
+        return
 
     # 检查是否已有数据
     cursor.execute('SELECT COUNT(*) as count FROM materials')

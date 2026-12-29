@@ -35,6 +35,7 @@ from time_utils import (
     is_date_only_str,
     local_day_utc_range,
     parse_utc_naive,
+    sqlite_ts_expr,
     utc_naive_to_db_str,
     utc_now,
 )
@@ -603,6 +604,9 @@ async def face_list_logs(
     if page_size < 1 or page_size > 500:
         page_size = 50
     # Phase 2f: SA Core read.
+    dialect = get_engine().dialect.name
+    created_expr = sqlite_ts_expr(_t_face_auth_logs.c.created_at, dialect)
+    use_always_us = dialect == "sqlite"
     preds = [_t_face_auth_logs.c.tenant_id == tid]
     if user_id is not None:
         preds.append(_t_face_auth_logs.c.user_id == user_id)
@@ -614,22 +618,32 @@ async def face_list_logs(
                 start_utc, _ = local_day_utc_range(start, request_tz)
             except ValueError:
                 raise HTTPException(status_code=400, detail=f"无效的开始日期: {start}")
-            preds.append(_t_face_auth_logs.c.created_at >= utc_naive_to_db_str(start_utc))
+            preds.append(created_expr >= utc_naive_to_db_str(start_utc, always_microseconds=use_always_us))
         else:
             parsed_start = parse_utc_naive(start)
-            bound_start = utc_naive_to_db_str(parsed_start) if parsed_start is not None else start
-            preds.append(_t_face_auth_logs.c.created_at >= bound_start)
+            if parsed_start is None:
+                raise HTTPException(status_code=400, detail=f"无效的开始时间: {start}")
+            preds.append(
+                created_expr >= utc_naive_to_db_str(
+                    parsed_start, include_microseconds=True, always_microseconds=use_always_us
+                )
+            )
     if end:
         if is_date_only_str(end):
             try:
                 _, end_utc = local_day_utc_range(end, request_tz)
             except ValueError:
                 raise HTTPException(status_code=400, detail=f"无效的结束日期: {end}")
-            preds.append(_t_face_auth_logs.c.created_at < utc_naive_to_db_str(end_utc))
+            preds.append(created_expr < utc_naive_to_db_str(end_utc, always_microseconds=use_always_us))
         else:
             parsed_end = parse_utc_naive(end)
-            bound_end = utc_naive_to_db_str(parsed_end) if parsed_end is not None else end
-            preds.append(_t_face_auth_logs.c.created_at <= bound_end)
+            if parsed_end is None:
+                raise HTTPException(status_code=400, detail=f"无效的结束时间: {end}")
+            preds.append(
+                created_expr <= utc_naive_to_db_str(
+                    parsed_end, include_microseconds=True, always_microseconds=use_always_us
+                )
+            )
     offset = (page - 1) * page_size
     with get_engine().connect() as sa_conn:
         total = sa_conn.execute(
@@ -638,7 +652,7 @@ async def face_list_logs(
         rows = sa_conn.execute(
             select(_t_face_auth_logs)
             .where(and_(*preds))
-            .order_by(_t_face_auth_logs.c.created_at.desc(), _t_face_auth_logs.c.id.desc())
+            .order_by(created_expr.desc(), _t_face_auth_logs.c.id.desc())
             .limit(page_size).offset(offset)
         ).fetchall()
     items = []

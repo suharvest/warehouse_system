@@ -6,7 +6,7 @@
 import sqlite3
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 # 一次性脚本，仅 SQLite。其他方言（MySQL）下直接退出。
 _url = os.environ.get('DATABASE_URL', '')
@@ -88,7 +88,13 @@ def migrate_batches():
         FROM inventory_records r
         JOIN materials m ON r.material_id = m.id
         WHERE r.type = 'in' AND r.batch_id IS NULL
-        ORDER BY r.created_at ASC
+        ORDER BY
+            CASE
+                WHEN instr(rtrim(replace(r.created_at, 'T', ' '), 'Z'), '.') > 0
+                THEN substr(rtrim(replace(r.created_at, 'T', ' '), 'Z') || '000000', 1, 26)
+                ELSE rtrim(replace(r.created_at, 'T', ' '), 'Z') || '.000000'
+            END ASC,
+            r.id ASC
     ''')
     records = cursor.fetchall()
 
@@ -108,11 +114,12 @@ def migrate_batches():
         created_at = record['created_at']
         if isinstance(created_at, str):
             try:
-                dt = datetime.strptime(created_at, '%Y-%m-%d %H:%M:%S')
+                parsed = datetime.fromisoformat(created_at.strip())
+                dt = parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
             except ValueError:
-                dt = datetime.now()
+                dt = datetime.now(timezone.utc).replace(tzinfo=None)
         else:
-            dt = datetime.now()
+            dt = datetime.now(timezone.utc).replace(tzinfo=None)
 
         date_str = dt.strftime('%Y%m%d')
 

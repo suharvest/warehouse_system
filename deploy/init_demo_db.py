@@ -11,7 +11,7 @@ import sqlite3
 import os
 import hashlib
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 # 尝试导入bcrypt
 try:
@@ -349,9 +349,10 @@ def generate_mock_data():
 
     total_records = 0
 
-    # 生成过去7天的记录
+    # 生成过去7天的记录（统一 UTC 存储）
+    utc_today = datetime.now(timezone.utc).replace(tzinfo=None)
     for day_offset in range(7, 0, -1):
-        record_date = datetime.now() - timedelta(days=day_offset)
+        record_date = utc_today - timedelta(days=day_offset)
         num_records = random.randint(5, 15)
 
         for _ in range(num_records):
@@ -371,8 +372,8 @@ def generate_mock_data():
             ''', (material_id, record_type, quantity, operator, reason_category, reason_note, default_wh_id, record_time.strftime('%Y-%m-%d %H:%M:%S')))
             total_records += 1
 
-    # 生成今天的记录
-    today = datetime.now()
+    # 生成今天的记录（统一 UTC 存储）
+    today = datetime.now(timezone.utc).replace(tzinfo=None)
     num_today_records = random.randint(15, 25)
 
     for _ in range(num_today_records):
@@ -382,7 +383,7 @@ def generate_mock_data():
         operator = random.choice(operators)
         reason_category, reason_note = _pick_reason(record_type)
 
-        hour = random.randint(8, min(datetime.now().hour, 18) if datetime.now().hour > 8 else 9)
+        hour = random.randint(8, min(today.hour, 18) if today.hour > 8 else 9)
         minute = random.randint(0, 59)
         record_time = today.replace(hour=hour, minute=minute)
 

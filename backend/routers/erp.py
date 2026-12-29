@@ -22,7 +22,7 @@ from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from db import get_engine
-from time_utils import format_utc_iso, utc_now
+from time_utils import format_utc_iso, sqlite_ts_expr, utc_now
 from deps import (
     Action,
     get_mcp_manager,
@@ -86,8 +86,11 @@ async def list_erp_providers(current_user: CurrentUser = Depends(require_permiss
     )
     if preds:
         stmt = stmt.where(and_(*preds))
-    stmt = stmt.order_by(_t_erp_providers.c.created_at.desc())
     with get_engine().connect() as sa_conn:
+        stmt = stmt.order_by(
+            sqlite_ts_expr(_t_erp_providers.c.created_at, sa_conn.dialect.name).desc(),
+            _t_erp_providers.c.id.desc(),
+        )
         rows = sa_conn.execute(stmt).fetchall()
 
     providers = []

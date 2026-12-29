@@ -74,6 +74,17 @@ def _build_engine(url: str) -> Engine:
             # PyMySQL, breaking rollback atomicity and SAVEPOINTs with MySQL
             # error 1305 ("SAVEPOINT ... does not exist").
         )
+
+        @event.listens_for(eng, "connect")
+        def _mysql_utc_timezone(dbapi_conn, _):  # noqa: ANN001
+            # Force UTC session time_zone so MySQL server_default=CURRENT_TIMESTAMP
+            # always writes UTC regardless of server/RDS default time_zone (e.g. +08:00).
+            cur = dbapi_conn.cursor()
+            try:
+                cur.execute("SET SESSION time_zone = '+00:00'")
+            finally:
+                cur.close()
+
         return eng
 
     # Unknown dialect — let SQLAlchemy decide; no pool tuning.

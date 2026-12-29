@@ -11,13 +11,20 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .base import BaseProvider
 
 
-def _resolve_mcp_timezone() -> tuple[ZoneInfo, str | None]:
+def _utc_tz() -> tzinfo:
+    try:
+        return ZoneInfo("UTC")
+    except (ZoneInfoNotFoundError, ValueError, KeyError, OSError):
+        return timezone.utc
+
+
+def _resolve_mcp_timezone() -> tuple[tzinfo, str | None]:
     """Resolve business timezone for headless MCP requests: APP_TIMEZONE -> TZ -> UTC.
 
     Returns ``(tz, header_name)``. ``header_name`` is ``None`` when no valid
@@ -26,13 +33,13 @@ def _resolve_mcp_timezone() -> tuple[ZoneInfo, str | None]:
     """
     for raw in (os.environ.get("APP_TIMEZONE"), os.environ.get("TZ")):
         name = (raw or "").strip().lstrip(":")
-        if not name:
+        if not name or len(name) > 128:
             continue
         try:
             return ZoneInfo(name), name
-        except (ZoneInfoNotFoundError, ValueError, KeyError):
+        except (ZoneInfoNotFoundError, ValueError, KeyError, OSError):
             continue
-    return ZoneInfo("UTC"), None
+    return _utc_tz(), None
 
 # Cloud WS gateway (watcher-agent-api.seeed.cc) caps inbound frames around 13 KB.
 # Trim per-tool responses to a safer threshold so a single big result can't kill
@@ -477,7 +484,10 @@ class DefaultProvider(BaseProvider):
                     "message": f"查询统计数据失败: {data['error']}",
                 }
 
-            today = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+            today = (
+                data.get("business_date")
+                or datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+            )
 
             return {
                 "success": True,

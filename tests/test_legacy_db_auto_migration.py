@@ -257,6 +257,7 @@ def test_legacy_db_single_tenant_app_starts_and_health_is_200(tmp_path):
         os.environ["DEPLOY_MODE"] = "single_tenant"
         # 自动迁移是 opt-in 的；这条用例验的正是"打开之后老库能起来"
         os.environ["AUTO_MIGRATE_LEGACY_DB"] = "1"
+        os.environ["AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ"] = "UTC"
         os.environ["INIT_MOCK_DATA"] = "false"
         sys.path.insert(0, {str(BACKEND_DIR)!r})
         os.chdir({str(BACKEND_DIR)!r})
@@ -1016,6 +1017,7 @@ def _run_app_startup(path: Path, env: dict[str, str] | None = None):
         os.environ["DATABASE_PATH"] = {str(path)!r}
         os.environ["DATABASE_URL"] = "sqlite:///" + {str(path)!r}
         os.environ["DEPLOY_MODE"] = "single_tenant"
+        os.environ["AUTO_MIGRATE_LEGACY_TIMESTAMPS_TZ"] = "UTC"
         os.environ["INIT_MOCK_DATA"] = "false"
         sys.path.insert(0, {str(BACKEND_DIR)!r})
         os.chdir({str(BACKEND_DIR)!r})

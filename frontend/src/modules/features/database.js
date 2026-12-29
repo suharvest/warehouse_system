@@ -45,15 +45,19 @@ export function showImportDatabaseModal() {
     const modal = document.getElementById('import-database-modal');
     modal.classList.add('show');
 
-    // 重置表单状态
+    // 重置表单状态（包含旧版备份源时区，避免沿用上次导入的选择误转新文件）
     document.getElementById('database-file').value = '';
     document.getElementById('database-file-name').textContent = '';
+    const sourceTzInput = document.getElementById('database-source-tz');
+    if (sourceTzInput) sourceTzInput.value = '';
     document.getElementById('confirm-import-database-btn').disabled = true;
     document.getElementById('import-database-error').style.display = 'none';
 }
 
 export function closeImportDatabaseModal() {
     document.getElementById('import-database-modal').classList.remove('show');
+    const sourceTzInput = document.getElementById('database-source-tz');
+    if (sourceTzInput) sourceTzInput.value = '';
 }
 
 export function handleDatabaseFileSelect(event) {
@@ -61,6 +65,9 @@ export function handleDatabaseFileSelect(event) {
     if (!file) return;
 
     document.getElementById('database-file-name').textContent = file.name;
+    const sourceTzInput = document.getElementById('database-source-tz');
+    if (sourceTzInput) sourceTzInput.value = '';
+    document.getElementById('import-database-error').style.display = 'none';
     document.getElementById('confirm-import-database-btn').disabled = false;
 }
 
@@ -81,7 +88,13 @@ export async function confirmImportDatabase() {
         const formData = new FormData();
         formData.append('file', file);
 
-        const response = await fetch(`${API_BASE_URL}/database/import`, {
+        const sourceTzSelect = document.getElementById('database-source-tz');
+        const sourceTz = sourceTzSelect ? sourceTzSelect.value.trim() : '';
+        const importUrl = sourceTz
+            ? `${API_BASE_URL}/database/import?source_tz=${encodeURIComponent(sourceTz)}`
+            : `${API_BASE_URL}/database/import`;
+
+        const response = await fetch(importUrl, {
             method: 'POST',
             body: formData,
             credentials: 'include'
@@ -99,7 +112,8 @@ export async function confirmImportDatabase() {
         const data = await response.json().catch(() => null);
 
         if (data && data.success) {
-            alert(data.message);
+            const warning = data.details && data.details.warning ? `\n\n${data.details.warning}` : '';
+            alert(`${data.message}${warning}`);
             closeImportDatabaseModal();
             // 刷新页面以重新加载所有数据
             window.location.reload();

@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 
 from database import generate_api_key, hash_api_key
 from db import get_engine
-from time_utils import format_utc_iso, utc_now
+from time_utils import format_utc_iso, format_utc_iso_precise, sqlite_ts_expr, utc_now
 from deps import (
     Action,
     CurrentUser,
@@ -170,15 +170,16 @@ async def list_mcp_connections(
             .outerjoin(_t_warehouses, _t_mcp_connections.c.warehouse_id == _t_warehouses.c.id)
             .outerjoin(_t_tenants, _t_mcp_connections.c.tenant_id == _t_tenants.c.id)
         )
-        .order_by(
-            _t_mcp_connections.c.tenant_id,
-            _t_mcp_connections.c.warehouse_id,
-            _t_mcp_connections.c.created_at.desc(),
-        )
     )
     if preds:
         stmt = stmt.where(and_(*preds))
     with get_engine().connect() as sa_conn:
+        stmt = stmt.order_by(
+            _t_mcp_connections.c.tenant_id,
+            _t_mcp_connections.c.warehouse_id,
+            sqlite_ts_expr(_t_mcp_connections.c.created_at, sa_conn.dialect.name).desc(),
+            _t_mcp_connections.c.id.desc(),
+        )
         rows = sa_conn.execute(stmt).fetchall()
 
     items = []
@@ -723,6 +724,7 @@ def _assert_conn_in_tenant(conn_id: str, current_user: CurrentUser):
 def _serialize_device(row) -> dict:
     d = dict(row._mapping)
     d['face_enabled'] = bool(d.get('face_enabled'))
+    d['last_seen'] = format_utc_iso(d.get('last_seen'))
     d['created_at'] = format_utc_iso(d.get('created_at'))
     d['updated_at'] = format_utc_iso(d.get('updated_at'))
     return d
@@ -887,6 +889,7 @@ async def create_mcp_agent_device(
     now = utc_now().isoformat() + "Z"
     name = request.name.strip() if request.name else None
     model_tag = request.model_tag.strip() if request.model_tag else None
+    last_seen = format_utc_iso_precise(request.last_seen) if request.last_seen is not None else None
 
     if device_id is None:
         existing = _find_device_by_ip_port(conn_id, ip, port)
@@ -894,7 +897,7 @@ async def create_mcp_agent_device(
             update_values = {
                 'name': name,
                 'model_tag': model_tag,
-                'last_seen': request.last_seen,
+                'last_seen': last_seen,
                 'updated_at': now,
             }
             if device_id is not None:
@@ -920,7 +923,7 @@ async def create_mcp_agent_device(
                     model_tag=model_tag,
                     # face_enabled 列已废弃（deprecated）：不再读写入参，DB 列 NOT NULL
                     # server_default '0' 会自动填 0，省略即可。
-                    last_seen=request.last_seen,
+                    last_seen=last_seen,
                     created_at=now,
                     updated_at=now,
                 )
@@ -965,7 +968,7 @@ async def update_mcp_agent_device(
         values['model_tag'] = request.model_tag.strip() or None
     # face_enabled 列已废弃（deprecated）：不再读写入参，忽略任何传入值。
     if request.last_seen is not None:
-        values['last_seen'] = request.last_seen
+        values['last_seen'] = format_utc_iso_precise(request.last_seen)
 
     if values:
         values['updated_at'] = utc_now().isoformat() + "Z"

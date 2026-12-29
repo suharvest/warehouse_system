@@ -78,7 +78,7 @@ function renderUsersTable(users) {
             <td>${user.display_name || '-'}</td>
             <td><span class="user-role-badge ${user.role}">${t('role' + user.role.charAt(0).toUpperCase() + user.role.slice(1))}</span></td>
             <td>${user.is_disabled ? `<span style="color:#ff4d4f;">${t('disabled')}</span>` : `<span style="color:#52c41a;">${t('enabled')}</span>`}</td>
-            <td>${formatDateTime(user.created_at)}</td>
+            <td>${escapeHtml(formatDateTime(user.created_at))}</td>
             <td>
                 <button class="action-btn-small" data-action="showEditUserModal" data-user-id="${user.id}" data-username="${user.username}" data-display-name="${displayNameEscaped}" data-role="${user.role}">
                     ${t('edit')}

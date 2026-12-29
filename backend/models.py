@@ -100,6 +100,8 @@ class DashboardStats(BaseModel):
     material_types: int
     in_change: float
     out_change: float
+    business_date: Optional[str] = None
+    timezone: Optional[str] = None
 
 
 class CategoryItem(BaseModel):

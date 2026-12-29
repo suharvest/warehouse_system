@@ -509,7 +509,9 @@ class TestInvalidTimezoneAndMisc:
         sku = f"BTZ-{suffix}"
         mid = _seed_material(name, sku, default_warehouse_id)
 
-        with patch("database.local_today_str", side_effect=_fake_local_today_str):
+        with patch("database.local_today_str", side_effect=_fake_local_today_str), patch(
+            "app.utc_now", return_value=frozen_utc.replace(tzinfo=None)
+        ):
             monkeypatch.setenv("APP_TIMEZONE", "Asia/Shanghai")
             bn_env = generate_batch_no(mid, warehouse_id=default_warehouse_id)
             assert bn_env.startswith("20261229-")

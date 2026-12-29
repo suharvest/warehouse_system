@@ -17,9 +17,9 @@ verbatim (no logic changes) so that the snapshot in
 import logging
 import os
 from contextlib import contextmanager
+from datetime import tzinfo
 from enum import Enum, IntEnum
 from typing import List, Optional
-from zoneinfo import ZoneInfo
 
 from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import and_, false, or_, select, update
@@ -46,7 +46,7 @@ from time_utils import format_utc_iso, parse_utc_naive, resolve_timezone, utc_no
 def get_request_timezone(
     request: Request,
     tz: Optional[str] = Query(None, description="IANA 时区名（如 Asia/Shanghai）"),
-) -> ZoneInfo:
+) -> tzinfo:
     """Resolve business timezone for a request: query ``tz`` > ``X-Timezone`` > env > UTC."""
     return resolve_timezone(tz, request.headers.get("X-Timezone"))
 
