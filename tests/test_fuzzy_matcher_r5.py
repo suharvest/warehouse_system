@@ -1029,9 +1029,10 @@ class TestSpokenSpecFuzzyResolution:
                         body_d3 = r_dup3.json()
                         assert body_d3["success"] is False and body_d3["error"] == "ambiguous_name"
 
-                        # B-R24-01: 长规格串（"A"*198+"M40" vs "A"*198+"M4"）在 round(score, 1) 舍入成 100.0 时，
-                        # 规范化字符串并不相等，allow_new_variant=True 下绝不得替用户选中料 A 并覆盖新规格。
-                        long_prefix = "A" * 198
+                        # B-R24-01: 长规格串（ITN 展开后规范化长度 > 200、原始长度 <= VARCHAR(191)）
+                        # 在 round(score, 1) 舍入成 100.0 时，规范化字符串并不相等，
+                        # allow_new_variant=True 下绝不得替用户选中料 A 并覆盖新规格。
+                        long_prefix = "一千毫安 " * 36  # 180 chars <= VARCHAR(191); ITN expands to 216 chars -> round(score, 1) == 100.0
                         with eng.begin() as conn:
                             conn.execute(_t_batches.update().where(
                                 _t_batches.c.material_id == m_dup_a, _t_batches.c.variant == "M40"
