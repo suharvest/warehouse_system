@@ -21,15 +21,20 @@ import pytest
 # ---------------------------------------------------------------------------
 
 def _set_system_mode(mode: str):
-    from database import get_db_connection
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('system_mode', ?)",
-        (mode,),
-    )
-    conn.commit()
-    conn.close()
+    from sqlalchemy import insert, update
+    from db import get_engine
+    from metadata import system_settings
+
+    with get_engine().begin() as conn:
+        upd = conn.execute(
+            update(system_settings)
+            .where(system_settings.c.key == "system_mode")
+            .values(value=mode)
+        )
+        if upd.rowcount == 0:
+            conn.execute(
+                insert(system_settings).values(key="system_mode", value=mode)
+            )
 
 
 def _insert_provider(tenant_id=1, filename=None, config=None, is_active=1):
@@ -120,29 +125,35 @@ def _cleanup_imported_rows(snapshot=None):
     from database import get_db_connection
     old_users, old_whs, old_conns = snapshot if snapshot else (set(), set(), set())
     conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT id FROM users WHERE external_user_id IS NOT NULL")
-    uids = [r[0] for r in cur.fetchall() if r[0] not in old_users]
-    for uid in uids:
-        cur.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
-        cur.execute("DELETE FROM api_keys WHERE user_id = ?", (uid,))
-        cur.execute("DELETE FROM user_warehouses WHERE user_id = ?", (uid,))
-    for uid in uids:
-        cur.execute("DELETE FROM users WHERE id = ?", (uid,))
-    # 先收连接（含其自动创建的 API Key），再收仓库——顺序反了会留下悬挂引用。
-    # API Key 的名字是 f"Agent: {连接名}"（见 mcp_admin.create_mcp_connection），
-    # 按连接名精确删，不要按 'Agent: %' 模糊删——那会波及其它用例建的连接。
-    cur.execute("SELECT id, name FROM mcp_connections")
-    for cid, cname in [(r[0], r[1]) for r in cur.fetchall() if r[0] not in old_conns]:
-        cur.execute("DELETE FROM mcp_agent_devices WHERE connection_id = ?", (cid,))
-        cur.execute("DELETE FROM api_keys WHERE name = ?", (f"Agent: {cname}",))
-        cur.execute("DELETE FROM mcp_connections WHERE id = ?", (cid,))
-    cur.execute("SELECT id FROM warehouses WHERE external_warehouse_id IS NOT NULL")
-    for wid in [r[0] for r in cur.fetchall() if r[0] not in old_whs]:
-        cur.execute("DELETE FROM mcp_connections WHERE warehouse_id = ?", (wid,))
-        cur.execute("DELETE FROM warehouses WHERE id = ?", (wid,))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM users WHERE external_user_id IS NOT NULL")
+        uids = [r[0] for r in cur.fetchall() if r[0] not in old_users]
+        for uid in uids:
+            cur.execute(
+                "UPDATE users SET created_by = NULL WHERE id = ? AND created_by IS NOT NULL",
+                (uid,),
+            )
+            cur.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+            cur.execute("DELETE FROM api_keys WHERE user_id = ?", (uid,))
+            cur.execute("DELETE FROM user_warehouses WHERE user_id = ?", (uid,))
+        for uid in uids:
+            cur.execute("DELETE FROM users WHERE id = ?", (uid,))
+        # 先收连接（含其自动创建的 API Key），再收仓库——顺序反了会留下悬挂引用。
+        # API Key 的名字是 f"Agent: {连接名}"（见 mcp_admin.create_mcp_connection），
+        # 按连接名精确删，不要按 'Agent: %' 模糊删——那会波及其它用例建的连接。
+        cur.execute("SELECT id, name FROM mcp_connections")
+        for cid, cname in [(r[0], r[1]) for r in cur.fetchall() if r[0] not in old_conns]:
+            cur.execute("DELETE FROM mcp_agent_devices WHERE connection_id = ?", (cid,))
+            cur.execute("DELETE FROM api_keys WHERE name = ?", (f"Agent: {cname}",))
+            cur.execute("DELETE FROM mcp_connections WHERE id = ?", (cid,))
+        cur.execute("SELECT id FROM warehouses WHERE external_warehouse_id IS NOT NULL")
+        for wid in [r[0] for r in cur.fetchall() if r[0] not in old_whs]:
+            cur.execute("DELETE FROM mcp_connections WHERE warehouse_id = ?", (wid,))
+            cur.execute("DELETE FROM warehouses WHERE id = ?", (wid,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _cleanup_stray_provider_files():
@@ -791,15 +802,22 @@ class TestSavepointSemantics:
     """
 
     def test_nested_rollback_keeps_outer_writes(self):
+        import sqlalchemy as sa
         from sqlalchemy import text
         from sqlalchemy.exc import IntegrityError
         from db import get_engine
 
         eng = get_engine()
+        probe_md = sa.MetaData()
+        sa.Table(
+            "_sp_probe",
+            probe_md,
+            sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
+            sa.Column("u", sa.String(64), unique=True),
+        )
         with eng.begin() as c:
             c.execute(text("DROP TABLE IF EXISTS _sp_probe"))
-            c.execute(text(
-                "CREATE TABLE _sp_probe (id INTEGER PRIMARY KEY, u TEXT UNIQUE)"))
+            probe_md.create_all(c)
         try:
             with eng.begin() as c:
                 c.execute(text("INSERT INTO _sp_probe (u) VALUES ('a')"))

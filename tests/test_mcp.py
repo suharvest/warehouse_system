@@ -441,7 +441,7 @@ class TestLowStockNoticeE2E:
         cur.execute(
             "INSERT INTO batches (batch_no, material_id, quantity, initial_quantity, "
             "is_exhausted, warehouse_id, created_at, location, tenant_id) "
-            "VALUES (?, ?, 8, 8, 0, ?, datetime('now'), 'C区-03', 1)",
+            "VALUES (?, ?, 8, 8, 0, ?, CURRENT_TIMESTAMP, 'C区-03', 1)",
             (f"LB-{uuid.uuid4().hex[:8].upper()}", mid, default_warehouse_id),
         )
         conn.commit()
@@ -504,7 +504,7 @@ class TestLowStockNoticeE2E:
         cur.execute(
             "INSERT INTO batches (batch_no, material_id, quantity, initial_quantity, "
             "is_exhausted, warehouse_id, created_at, location, tenant_id) "
-            "VALUES (?, ?, 30, 30, 0, ?, datetime('now'), 'C区-04', 1)",
+            "VALUES (?, ?, 30, 30, 0, ?, CURRENT_TIMESTAMP, 'C区-04', 1)",
             (f"LO-{uuid.uuid4().hex[:8].upper()}", mid, default_warehouse_id),
         )
         conn.commit()
@@ -539,7 +539,7 @@ class TestQueryStockByCodeE2E:
         cur.execute(
             "INSERT INTO batches (batch_no, material_id, quantity, initial_quantity, "
             "is_exhausted, warehouse_id, created_at, location, tenant_id) "
-            "VALUES (?, ?, 12, 12, 0, ?, datetime('now'), 'A区-01', 1)",
+            "VALUES (?, ?, 12, 12, 0, ?, CURRENT_TIMESTAMP, 'A区-01', 1)",
             (f"TB-{uuid.uuid4().hex[:8].upper()}", mid, default_warehouse_id),
         )
         conn.commit()

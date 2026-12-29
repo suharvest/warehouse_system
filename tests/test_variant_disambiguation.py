@@ -26,7 +26,7 @@ def _insert_batch_sql(material_id, warehouse_id, variant, qty):
         INSERT INTO batches (batch_no, material_id, quantity, initial_quantity,
                              is_exhausted, warehouse_id, created_at, location,
                              variant, tenant_id)
-        VALUES (?, ?, ?, ?, 0, ?, datetime('now'), '', ?, 1)
+        VALUES (?, ?, ?, ?, 0, ?, CURRENT_TIMESTAMP, '', ?, 1)
     ''', (batch_no, material_id, qty, qty, warehouse_id, variant))
     conn.commit()
     conn.close()

@@ -990,13 +990,5 @@
     "response_model": null,
     "status_code": null,
     "tags": []
-  },
-  {
-    "method": "GET",
-    "name": "serve_spa",
-    "path": "/{path:path}",
-    "response_model": null,
-    "status_code": null,
-    "tags": []
   }
 ]

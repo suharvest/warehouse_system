@@ -68,11 +68,11 @@ def _build_engine(url: str) -> Engine:
             pool_pre_ping=True,
             connect_args=connect_args,
             future=True,
-            # AUTOCOMMIT prevents pooled connections from accumulating
-            # implicit transactions across reads. Writes still use
-            # explicit `engine.begin()` blocks, which override this and
-            # wrap the body in BEGIN/COMMIT.
-            isolation_level="AUTOCOMMIT",
+            # Keep default transactional mode (autocommit=False): setting
+            # isolation_level="AUTOCOMMIT" silently turns `engine.begin()` and
+            # `conn.begin_nested()` into autocommit statements in SQLAlchemy +
+            # PyMySQL, breaking rollback atomicity and SAVEPOINTs with MySQL
+            # error 1305 ("SAVEPOINT ... does not exist").
         )
         return eng
 

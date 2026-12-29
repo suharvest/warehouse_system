@@ -299,6 +299,12 @@ async def ensure_enrollments_for_model(
         (tenant_id, tenant_id, model_tag),
     )
     rows = cur.fetchall()
+    # 立即释放只读事务并归还连接池连接，避免在后续 await infer_image() 外部 HTTP 推理期间
+    # 占用 MySQL QueuePool 槽位或持有元数据锁（MDL）。
+    if hasattr(conn, "release_connection"):
+        conn.release_connection()
+    else:
+        conn.rollback()
     if not rows:
         return 0
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -338,6 +344,8 @@ async def ensure_enrollments_for_model(
             (sid, tenant_id, got_tag, result["embedding"], row["applies"], now),
         )
         conn.commit()  # 每条独立提交：后台任务中途被杀不丢已算好的行
+        if hasattr(conn, "release_connection"):
+            conn.release_connection()
         inserted += 1
         if got_tag != model_tag:
             # 推理方返回的 model_tag 与请求侧不一致（端点又换了模型？）：插入的
@@ -518,15 +526,44 @@ async def enroll_face(
         (subject_id,),
     )
     row = cur.fetchone()
+    # 读完立即释放事务并归还连接池连接，严禁把连接/事务带进外部 HTTP /infer 推理等待期
+    if hasattr(conn, "release_connection"):
+        conn.release_connection()
+    else:
+        conn.rollback()
     if not row or int(row["tenant_id"]) != int(tenant_id):
         raise FaceEndpointError("subject_not_in_tenant")
 
     applies_raw = json.dumps(applies_to_warehouse_ids) if applies_to_warehouse_ids else None
-    inserted_ids: List[int] = []
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    # 1) 所有外部/本地推理都在无活跃 DB 事务状态下完成
+    inferred_rows = []
     for img in images_b64:
         result = await endpoint_client.infer(cfg, img)
+        inferred_rows.append((img, result["model_tag"], result["embedding"]))
+
+    precomputed_rows = []
+    for item in precomputed:
+        emb_bytes = item.get("embedding_bytes")
+        model_tag = item.get("model_tag") or (cfg.embedding_model_tag if cfg else None) or "unknown"
+        if not emb_bytes:
+            raise FaceEndpointError("precomputed_missing_embedding")
+        precomputed_rows.append((model_tag, emb_bytes))
+
+    # 2) 单次短原子事务：复核 subject 仍属当前租户并一次性落盘
+    inserted_ids: List[int] = []
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT tenant_id FROM face_subjects WHERE id = ?",
+        (subject_id,),
+    )
+    row = cur.fetchone()
+    if not row or int(row["tenant_id"]) != int(tenant_id):
+        conn.rollback()
+        raise FaceEndpointError("subject_not_in_tenant")
+
+    for img, model_tag, emb in inferred_rows:
         cur.execute(
             """
             INSERT INTO face_enrollments
@@ -534,16 +571,12 @@ async def enroll_face(
                  applies_to_warehouse_ids, is_active, enrolled_at, enrolled_by)
             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
-            (subject_id, tenant_id, result["model_tag"], result["embedding"],
+            (subject_id, tenant_id, model_tag, emb,
              img, applies_raw, now, enrolled_by),
         )
         inserted_ids.append(cur.lastrowid)
 
-    for item in precomputed:
-        emb_bytes = item.get("embedding_bytes")
-        model_tag = item.get("model_tag") or (cfg.embedding_model_tag if cfg else None) or "unknown"
-        if not emb_bytes:
-            raise FaceEndpointError("precomputed_missing_embedding")
+    for model_tag, emb_bytes in precomputed_rows:
         cur.execute(
             """
             INSERT INTO face_enrollments

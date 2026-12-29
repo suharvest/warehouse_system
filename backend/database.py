@@ -210,6 +210,15 @@ class _CursorShim:
             out.append(_RowShim(mapping, self._columns))
         return out
 
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        row = self.fetchone()
+        if row is None:
+            raise StopIteration
+        return row
+
     def close(self):
         self._result = None
 
@@ -248,9 +257,8 @@ class _SAConnectionShim:
                 self._sa_tx.commit()
             finally:
                 self._sa_tx = None
-        # 立即开一个新事务以承载下一批 statement（贴合 sqlite3 的隐式事务习惯）
-        if self._sa_conn is not None:
-            self._sa_tx = self._sa_conn.begin()
+        # Next execute() lazily opens a new transaction via _ensure_conn(),
+        # avoiding idle-in-transaction connections after commit().
 
     def rollback(self):
         if self._sa_tx is not None:
@@ -258,8 +266,13 @@ class _SAConnectionShim:
                 self._sa_tx.rollback()
             finally:
                 self._sa_tx = None
-        if self._sa_conn is not None:
-            self._sa_tx = self._sa_conn.begin()
+
+    def release_connection(self):
+        """End any open transaction and return the underlying SA connection to
+        the pool so long external waits (e.g. HTTP inference) do not hold
+        QueuePool slots or MySQL metadata locks. Next execute() lazily re-opens.
+        """
+        self.close()
 
     def close(self):
         try:
