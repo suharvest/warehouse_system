@@ -3320,6 +3320,22 @@ class TestMCPDomainVocabulary:
                     "best_match": {"name": "轴承", "entity_id": 1, "score": 100, "extra": {"sku": "SKU-A"}},
                     "candidates": [{"name": "轴承", "entity_id": 1, "score": 100, "extra": {"sku": "SKU-B"}}],
                 },
+                # m-R8-01: 不可哈希或布尔类型 entity_id（list / dict / bool）必须返回结构化错误而非 TypeError
+                {
+                    "confident": True,
+                    "best_match": {"name": "四通", "entity_id": [], "score": 100},
+                    "candidates": [{"name": "四通", "entity_id": [], "score": 100}],
+                },
+                {
+                    "confident": True,
+                    "best_match": {"name": "四通", "entity_id": {"id": 1}, "score": 100},
+                    "candidates": [{"name": "四通", "entity_id": {"id": 1}, "score": 100}],
+                },
+                {
+                    "confident": True,
+                    "best_match": {"name": "四通", "entity_id": True, "score": 100},
+                    "candidates": [{"name": "四通", "entity_id": True, "score": 100}],
+                },
             ]
             for bad_fm in bad_payloads:
                 posted = []
@@ -3431,6 +3447,41 @@ class TestMCPDomainVocabulary:
             assert w_mix["success"] is False and w_mix["error"] == "ambiguous_name"
             assert {c["entity_id"] for c in w_mix["candidates"]} == {1, 2}
             assert mixed_posts == []
+            configure_synonyms({})
+
+            # 3d) M-R8-01: 先评估的同音词返回空候选、后评估的同音词返回非 confident 并列候选 ->
+            # 正反两种同音词顺序均须保留并列候选并返回 MCP ask 响应，绝不退化成 not_found。
+            class _OrderIndepProvider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    params = params or {}
+                    if path == "/materials/product-stats":
+                        return {"success": False, "status_code": 404, "error": "not_found"}
+                    if path == "/fuzzy-match":
+                        q = params.get("q")
+                        if q == "电机M四":
+                            c1 = {"name": "电机M4A", "entity_id": 11, "score": 95.0,
+                                  "extra": {"canonical_name": "电机M4A", "sku": "DA"}}
+                            c2 = {"name": "电机M4B", "entity_id": 12, "score": 95.0,
+                                  "extra": {"canonical_name": "电机M4B", "sku": "DB"}}
+                            return {"confident": False, "best_match": c1, "candidates": [c1, c2]}
+                        return {"confident": False, "best_match": None, "candidates": []}
+                    return {"error": "unexpected"}
+
+            for syn_cfg in (
+                {"丝通M四": "轴承M4", "丝通M4": "电机M四"},
+                {"丝通M四": "电机M四", "丝通M4": "轴承M4"},
+            ):
+                configure_synonyms(syn_cfg)
+                op_p = _OrderIndepProvider()
+                raw_q = op_p.query_stock("丝通M四")
+                assert raw_q["success"] is False
+                assert {c["entity_id"] for c in raw_q.get("candidates") or []} == {11, 12}
+                wrapped_q = warehouse_mcp._wrap_response("query_stock", raw_q)
+                assert wrapped_q["ok"] is False and wrapped_q["say_kind"] == "ask"
+                assert {c["entity_id"] for c in wrapped_q["data"]["candidates"]} == {11, 12}
             configure_synonyms({})
 
             # 4) M-R5-03: 每次调用实时重校验 /auth/me，改绑与吊销立即生效并清空词表缓存

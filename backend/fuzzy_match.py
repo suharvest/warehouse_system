@@ -559,24 +559,40 @@ class FuzzyMatcher:
 
         results.sort(key=lambda x: x["score"], reverse=True)
 
-        seen_base: dict[tuple[str, int], bool] = {}
+        # B-R8-01: 按实体计算最高分及同分具体变体集合（与索引顺序完全无关）。
+        # 只要同一物料存在与最高分持平的具体 name+variant 条目（如 SKU='轴承M4' 与
+        # variant='M4'/'M四' 同得 100 分），一律优先并保留全部同分具体变体，
+        # 避免因基础 SKU 条目先入索引而吞掉竞争变体。
+        base_top_score: dict[tuple[str, int], float] = {}
+        base_top_variants: dict[tuple[str, int], set[str]] = {}
+        for r in results:
+            base_key = (r["entity_type"], r["entity_id"])
+            top_s = base_top_score.get(base_key)
+            if top_s is None:
+                base_top_score[base_key] = r["score"]
+                top_s = r["score"]
+            variant = (r.get("extra") or {}).get("variant")
+            if variant and r["score"] >= top_s:
+                base_top_variants.setdefault(base_key, set()).add(variant)
+
+        seen_base: set[tuple[str, int]] = set()
         seen_variants: set[tuple[str, int, str]] = set()
         deduped = []
         for r in results:
             base_key = (r["entity_type"], r["entity_id"])
             variant = (r.get("extra") or {}).get("variant")
-            if base_key not in seen_base:
-                # 若同一物料最高分来自 name+variant 组合项，则保留该物料下所有
-                # 竞争变体（如 M4 vs M四），避免按 entity_id 提前塌缩导致顺序依赖选错变体；
-                # 若最高分来自基础物料名/SKU（无 variant），保持每物料一条的既有语义。
-                seen_base[base_key] = bool(variant)
-                if variant:
-                    seen_variants.add((r["entity_type"], r["entity_id"], variant))
-                deduped.append(r)
-            elif seen_base[base_key] and variant:
+            if base_top_variants.get(base_key):
+                # 该物料在最高分存在具体变体：保留所有具体变体（按 (entity, variant) 去重），
+                # 忽略同物料的无变体基础条目以免顺序依赖覆盖变体。
+                if not variant:
+                    continue
                 vkey = (r["entity_type"], r["entity_id"], variant)
                 if vkey not in seen_variants:
                     seen_variants.add(vkey)
+                    deduped.append(r)
+            else:
+                if base_key not in seen_base:
+                    seen_base.add(base_key)
                     deduped.append(r)
 
         if deduped:

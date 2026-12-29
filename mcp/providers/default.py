@@ -355,10 +355,7 @@ class DefaultProvider(BaseProvider):
                             },
                         })
                     strong_all.extend(self._collect_strong_candidates(syn_res))
-                    if pre_best_syn_res is None or (
-                        syn_res.get("confident") and not pre_best_syn_res.get("confident")
-                    ):
-                        pre_best_syn_res = syn_res
+                    pre_best_syn_res = self._pick_better_fuzzy_result(pre_best_syn_res, syn_res)
 
                 merged_cands = self._merge_distinct_candidates(strong_all)
                 if len(merged_cands) > 1:
@@ -385,18 +382,12 @@ class DefaultProvider(BaseProvider):
                     "message": data.get("message") or "查询产品失败，请稍后重试",
                 }
             if syn_evaluated and pre_orig_fm is not None:
-                resolve_result = pre_orig_fm
-                best_syn_res = pre_best_syn_res
-                if not resolve_result.get("confident") and best_syn_res is not None and (
-                    best_syn_res.get("confident")
-                    or (not resolve_result.get("candidates") and best_syn_res.get("candidates"))
-                ):
-                    resolve_result = best_syn_res
+                resolve_result = self._pick_better_fuzzy_result(pre_orig_fm, pre_best_syn_res)
             else:
                 resolve_result, fm_err = self._fuzzy_match_materials(product_name)
                 if fm_err is not None:
                     return fm_err
-                # M-R5-01 / B-R6-02: 无论原文模糊结果是否 confident，均对称评估全部同音变体（字面+ITN后）
+                # M-R5-01 / B-R6-02 / M-R8-01: 无论原文模糊结果是否 confident，均对称评估全部同音变体（字面+ITN后）
                 syn_variants = self._synonym_variants(product_name)
                 if syn_variants:
                     strong_all = list(self._collect_strong_candidates(resolve_result))
@@ -406,10 +397,7 @@ class DefaultProvider(BaseProvider):
                         if syn_fm_err is not None:
                             return syn_fm_err
                         strong_all.extend(self._collect_strong_candidates(syn_res))
-                        if best_syn_res is None or (
-                            syn_res.get("confident") and not best_syn_res.get("confident")
-                        ):
-                            best_syn_res = syn_res
+                        best_syn_res = self._pick_better_fuzzy_result(best_syn_res, syn_res)
                     merged = self._merge_distinct_candidates(strong_all)
                     if len(merged) > 1:
                         items = "、".join(_fmt(c) for c in merged[:6])
@@ -422,11 +410,7 @@ class DefaultProvider(BaseProvider):
                                 "请告知需要查询哪个（可指定规格或 SKU）"
                             ),
                         }
-                    if not resolve_result.get("confident") and best_syn_res is not None and (
-                        best_syn_res.get("confident")
-                        or (not resolve_result.get("candidates") and best_syn_res.get("candidates"))
-                    ):
-                        resolve_result = best_syn_res
+                    resolve_result = self._pick_better_fuzzy_result(resolve_result, best_syn_res)
 
             if resolve_result.get("confident") and resolve_result.get("best_match"):
                 best = resolve_result["best_match"]
@@ -639,6 +623,9 @@ class DefaultProvider(BaseProvider):
     def _is_valid_candidate_item(item) -> bool:
         if not isinstance(item, dict):
             return False
+        eid = item.get("entity_id")
+        if eid is not None and (isinstance(eid, bool) or not isinstance(eid, (int, str))):
+            return False
         name = item.get("name")
         extra = item.get("extra")
         if extra is not None and not isinstance(extra, dict):
@@ -742,6 +729,30 @@ class DefaultProvider(BaseProvider):
                 seen.add(key)
                 merged.append(c)
         return merged
+
+    @classmethod
+    def _pick_better_fuzzy_result(cls, cur: dict | None, nxt: dict | None) -> dict | None:
+        """M-R8-01: 顺序无关地合并多个解释的模糊匹配结果。
+
+        - 若其中之一 confident，优先保留 confident（两方各自强命中冲突已由上层 merged 拦截）；
+        - 若均非 confident，合并全部非空候选按分降序去重，避免先出现的空结果遮蔽后续澄清候选。
+        """
+        if cur is None:
+            return nxt
+        if nxt is None:
+            return cur
+        if cur.get("confident") and not nxt.get("confident"):
+            return cur
+        if nxt.get("confident") and not cur.get("confident"):
+            return nxt
+        combined = list(cur.get("candidates") or []) + list(nxt.get("candidates") or [])
+        combined.sort(key=lambda c: float(c.get("score") or 0.0), reverse=True)
+        merged = cls._merge_distinct_candidates(combined)[:5]
+        return {
+            "confident": False,
+            "best_match": merged[0] if merged else None,
+            "candidates": merged,
+        }
 
     def _resolve_synonym_for_write(self, product_name: str, fuzzy: bool) -> tuple[str, dict | None]:
         """B-R4-02 / B-R6-02 / M-R6-02：联合评估原文与全部同音变体（字面 + ITN 后）。

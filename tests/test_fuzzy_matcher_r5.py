@@ -735,3 +735,119 @@ class TestSpokenSpecFuzzyResolution:
                 if isolated_wh is not None:
                     conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))
             app_mod.get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+    def test_base_sku_tie_with_competing_variants_is_order_independent_and_blocks_writes(
+        self, admin_client, default_warehouse_id
+    ):
+        """B-R8-01: 基础 SKU('轴承M4') 与同物料竞争变体('M4'/'M四') 同得 100 分时，
+        无论索引顺序如何（SKU 在前或变体在前）均须返回 confident=False 且保留全部竞争变体，
+        stock_in / stock_out 均返回 ambiguous_name 且库存零改动。"""
+        from app import get_fuzzy_matcher
+        from db import get_engine
+        from fuzzy_match import FuzzyMatcher
+        import sqlalchemy as sa
+        from metadata import (
+            batch_consumptions as _t_bc,
+            batches as _t_batches,
+            inventory_records as _t_records,
+            materials as _t_materials,
+        )
+
+        # 1) 单元级验证：SKU 在前 vs 变体在前，顺序无关
+        def _probe(sku_first: bool) -> dict:
+            m = FuzzyMatcher(lambda: None)
+            sku_entry = {
+                "name": "轴承M4", "entity_type": "material", "entity_id": 1,
+                "tenant_id": 1, "warehouse_id": 1,
+                "extra": {"sku": "轴承M4", "canonical_name": "轴承", "variants": ["M4", "M四"]},
+                "tokens": m._tokenize("轴承M4"), "pinyin": m._get_pinyin(m._normalize("轴承M4")),
+            }
+            v1_entry = {
+                "name": "轴承 M4", "entity_type": "material", "entity_id": 1,
+                "tenant_id": 1, "warehouse_id": 1,
+                "extra": {"sku": "轴承M4", "canonical_name": "轴承", "variant": "M4", "variants": ["M4", "M四"]},
+                "tokens": m._tokenize("轴承 M4"), "pinyin": m._get_pinyin(m._normalize("轴承 M4")),
+            }
+            v2_entry = {
+                "name": "轴承 M四", "entity_type": "material", "entity_id": 1,
+                "tenant_id": 1, "warehouse_id": 1,
+                "extra": {"sku": "轴承M4", "canonical_name": "轴承", "variant": "M四", "variants": ["M4", "M四"]},
+                "tokens": m._tokenize("轴承 M四"), "pinyin": m._get_pinyin(m._normalize("轴承 M四")),
+            }
+            entries = [sku_entry, v1_entry, v2_entry] if sku_first else [v2_entry, v1_entry, sku_entry]
+            m._partitions["material"] = entries
+            m._dirty_partitions.clear()
+            return m.resolve("轴承 M Four", entity_type="material", tenant_id=1, warehouse_id=1)
+
+        r_sku_first = _probe(sku_first=True)
+        r_var_first = _probe(sku_first=False)
+        for res in (r_sku_first, r_var_first):
+            assert res["confident"] is False
+            assert {c["extra"]["variant"] for c in res["candidates"]} == {"M4", "M四"}
+
+        # 2) DB 端到端验证：口语 '轴承 M Four' 与字面 SKU '轴承M4' 在 stock_out / stock_in 均报歧义且零变更
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        mid = None
+        try:
+            with eng.begin() as conn:
+                mid = conn.execute(_t_materials.insert().values(
+                    name=f"轴承{tag}", sku=f"轴承{tag}M4", category="Test", quantity=0,
+                    unit="个", safe_stock=0, location="",
+                    warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+                )).inserted_primary_key[0]
+                conn.execute(_t_batches.insert().values(
+                    batch_no=f"BR8A-{tag}", material_id=mid, variant="M4",
+                    quantity=6, initial_quantity=6, is_exhausted=0,
+                    warehouse_id=default_warehouse_id, location="R8A", tenant_id=1,
+                ))
+                conn.execute(_t_batches.insert().values(
+                    batch_no=f"BR8B-{tag}", material_id=mid, variant="M四",
+                    quantity=9, initial_quantity=9, is_exhausted=0,
+                    warehouse_id=default_warehouse_id, location="R8B", tenant_id=1,
+                ))
+            get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+            for q_text in (f"轴承{tag} M Four", f"轴承{tag}M4"):
+                r_out = admin_client.post("/api/materials/stock-out", json={
+                    "product_name": q_text, "quantity": 1, "reason_category": "consume",
+                    "operator": "tester", "fuzzy": True, "warehouse_id": default_warehouse_id,
+                })
+                assert r_out.status_code == 200
+                body_out = r_out.json()
+                assert body_out["success"] is False and body_out["error"] == "ambiguous_name"
+                assert {c["extra"]["variant"] for c in body_out["candidates"]} == {"M4", "M四"}
+
+                r_in = admin_client.post("/api/materials/stock-in", json={
+                    "product_name": q_text, "quantity": 1, "reason_category": "purchase",
+                    "operator": "tester", "fuzzy": True, "warehouse_id": default_warehouse_id,
+                })
+                assert r_in.status_code == 200
+                body_in = r_in.json()
+                assert body_in["success"] is False and body_in["error"] == "ambiguous_name"
+                assert {c["extra"]["variant"] for c in body_in["candidates"]} == {"M4", "M四"}
+
+            with eng.connect() as conn:
+                qtys = dict(conn.execute(
+                    sa.select(_t_batches.c.batch_no, _t_batches.c.quantity)
+                    .where(_t_batches.c.material_id == mid)
+                ).fetchall())
+                recs = conn.execute(
+                    sa.select(_t_records.c.id).where(_t_records.c.material_id == mid)
+                ).fetchall()
+                bcs = conn.execute(
+                    sa.select(_t_bc.c.id).where(
+                        _t_bc.c.batch_id.in_(
+                            sa.select(_t_batches.c.id).where(_t_batches.c.material_id == mid)
+                        )
+                    )
+                ).fetchall()
+            assert qtys == {f"BR8A-{tag}": 6, f"BR8B-{tag}": 9}
+            assert recs == []
+            assert bcs == []
+        finally:
+            if mid is not None:
+                with eng.begin() as conn:
+                    conn.execute(_t_batches.delete().where(_t_batches.c.material_id == mid))
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id == mid))
+            get_fuzzy_matcher().invalidate_cache(entity_type="material")

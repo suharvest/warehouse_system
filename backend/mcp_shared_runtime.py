@@ -227,6 +227,82 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             },
         })
 
+    # Case 3b (M-R8-03): Oversized clarification ('ask', executed=False).
+    # NEVER drop a clarification response to generic -32002: bound candidate metadata
+    # and say text while preserving ok=False, executed=False, say_kind='ask' and candidate IDs.
+    if (
+        isinstance(payload_obj, dict)
+        and payload_obj.get('say_kind') == 'ask'
+        and payload_obj.get('executed') is False
+    ):
+        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
+        raw_cands = raw_data.get('candidates') if isinstance(raw_data.get('candidates'), list) else []
+        compact_cands = []
+        for c in raw_cands[:3]:
+            if not isinstance(c, dict):
+                continue
+            item = {
+                'name': str(c.get('name') or '')[:80],
+                'sku': str(c.get('sku') or '')[:48],
+                'spec': str(c.get('spec') or '')[:48],
+            }
+            if c.get('entity_id') is not None:
+                item['entity_id'] = c.get('entity_id')
+            compact_cands.append(item)
+
+        def _build_ask_payload(cands_slice: list[dict], say_limit: int) -> dict:
+            if cands_slice:
+                summary = '、'.join(
+                    f"{c['name']}" + (f"（SKU:{c['sku']}）" if c.get('sku') else '')
+                    for c in cands_slice
+                )
+                say_txt = f"存在多个候选：{summary}，请明确具体名称或 SKU。"
+            else:
+                say_txt = str(payload_obj.get('say') or '存在多个候选，请明确具体名称或 SKU。')
+            if len(say_txt) > say_limit:
+                say_txt = say_txt[: max(16, say_limit - 1)] + '…'
+            ask_data = {}
+            if cands_slice:
+                ask_data['candidates'] = cands_slice
+            return {
+                'ok': False,
+                'executed': False,
+                'say': say_txt,
+                'say_kind': 'ask',
+                'data': ask_data,
+                'awaiting_confirm': payload_obj.get('awaiting_confirm')
+                if isinstance(payload_obj.get('awaiting_confirm'), dict)
+                and len(_dump_compact(payload_obj.get('awaiting_confirm')).encode('utf-8')) <= 512
+                else None,
+            }
+
+        for n_cands in (len(compact_cands), min(len(compact_cands), 2), min(len(compact_cands), 1), 0):
+            ask_payload = _build_ask_payload(compact_cands[:n_cands], 240)
+            for include_sc in (True, False):
+                ask_res = {
+                    'content': [{'type': 'text', 'text': _dump_compact(ask_payload)}],
+                    'isError': False,
+                }
+                if include_sc:
+                    ask_res['structuredContent'] = ask_payload
+                ask_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': ask_res})
+                if len(ask_frame.encode('utf-8')) <= max_bytes:
+                    return ask_frame
+        bare_ask = {
+            'ok': False,
+            'executed': False,
+            'say': '存在多个候选，请明确具体名称或 SKU。',
+            'say_kind': 'ask',
+            'data': {},
+            'awaiting_confirm': None,
+        }
+        return _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id if len(_dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False}}).encode('utf-8')) <= max_bytes else None,
+            'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False},
+        })
+
     # Case 4: Any other oversized result frame (e.g. non-vocab read failure or huge id)
     if 'structuredContent' in res:
         res.pop('structuredContent', None)

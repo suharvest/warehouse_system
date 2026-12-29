@@ -653,7 +653,7 @@ async def verify_mcp_face(
     # 对两种 mode 都生效。旧 verify_mode 列 deprecated，代码不再读。
     verify_once = cfg.verify_frequency == "session"
     if pull_device is not None:
-        cache_key = f"t:{tenant_id}:dev:{pull_device.ip}:{pull_device.port}"
+        cache_key = f"t:{tenant_id}:dev:{pull_device.ip}:{pull_device.port}:wh:{warehouse_id}"
     elif session_scope_id is not None:
         if session_scope_id == "":
             # 无可信连接/会话身份时禁用无设备复用，防止跨独立连接串态

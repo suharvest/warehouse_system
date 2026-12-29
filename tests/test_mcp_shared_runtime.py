@@ -693,6 +693,83 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
             assert 'error' not in parsed_ov
             ov_body = json.loads(parsed_ov['result']['content'][0]['text'])
             assert ov_body['ok'] is True and ov_body['executed'] is True
+
+        # M-R8-03: 3 个歧义物料各含 200 个规格（MOD-0000..MOD-0199）时：
+        # 1) _wrap_response 须限制候选规格与播报长度，不爆 WS 帧限；
+        # 2) 即使上游直接塞入超长未截断 ask 响应，_enforce_ws_frame_budget 也必须保留
+        #    ok=False, executed=False, say_kind='ask' 与候选标识，绝不降级成 -32002。
+        warehouse_mcp = mcp_shared_runtime._load_warehouse_mcp()
+        many_variants = [f'MOD-{i:04d}' for i in range(200)]
+        raw_ambig_resp = {
+            'success': False,
+            'error': 'ambiguous_name',
+            'candidates': [
+                {
+                    'name': f'大型工业电机-{idx}',
+                    'entity_id': idx + 1,
+                    'score': 100.0,
+                    'extra': {
+                        'canonical_name': f'大型工业电机-{idx}',
+                        'sku': f'MTR-{idx:03d}',
+                        'variants': many_variants,
+                    },
+                }
+                for idx in range(3)
+            ],
+        }
+        wrapped_ambig = warehouse_mcp._wrap_response('stock_out', raw_ambig_resp)
+        assert wrapped_ambig['ok'] is False and wrapped_ambig['executed'] is False
+        assert wrapped_ambig['say_kind'] == 'ask'
+        assert all(len(c.get('variants') or []) <= 5 for c in wrapped_ambig['data']['candidates'])
+        wrapped_frame = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 91,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(wrapped_ambig, ensure_ascii=False)}],
+                'structuredContent': wrapped_ambig,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(wrapped_frame.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+
+        # 直接构造超 12KB 的 ask 帧校验运行时保底压缩路径
+        oversized_ask = {
+            'ok': False,
+            'executed': False,
+            'say': '候选过多：' + '/'.join(many_variants) * 5,
+            'say_kind': 'ask',
+            'data': {
+                'candidates': [
+                    {
+                        'name': f'大型工业电机-{idx}',
+                        'sku': f'MTR-{idx:03d}',
+                        'entity_id': idx + 1,
+                        'spec': '/'.join(many_variants),
+                        'variants': many_variants,
+                    }
+                    for idx in range(3)
+                ],
+            },
+            'awaiting_confirm': None,
+        }
+        raw_ov_ask = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 92,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(oversized_ask, ensure_ascii=False)}],
+                'structuredContent': oversized_ask,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_ov_ask.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_ask = mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_ask)
+        assert len(bounded_ask.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        parsed_ask = json.loads(bounded_ask)
+        assert 'error' not in parsed_ask and parsed_ask['id'] == 92
+        ask_body = json.loads(parsed_ask['result']['content'][0]['text'])
+        assert ask_body['ok'] is False and ask_body['executed'] is False
+        assert ask_body['say_kind'] == 'ask'
+        assert {c['sku'] for c in ask_body['data']['candidates']} == {'MTR-000', 'MTR-001', 'MTR-002'}
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

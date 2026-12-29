@@ -5001,6 +5001,55 @@ def _lookup_material_exact_with_itn_conflict(
     return merged, has_conflict
 
 
+def _find_same_material_variant_conflicts(row, product_name: str, wh_id: int | None) -> list[dict]:
+    """B-R8-01: 单条字面命中（如 SKU='轴承M4'）在 fuzzy=True 且未显式指定 variant 时，
+    检查该物料自身是否存在 >=2 个不同规格在 ITN/规范化后与输入碰撞（如 M4 vs M四）。"""
+    r_name = getattr(row, "name", "") or ""
+    if not r_name or not product_name:
+        return []
+    target_norms = set()
+    for cand in (product_name, apply_spoken_itn(product_name), normalize_spoken_query(product_name)):
+        n = normalize_for_match(cand)
+        if n:
+            target_norms.add(n)
+    if not target_norms:
+        return []
+
+    preds = [
+        _t_batches.c.material_id == row.id,
+        _t_batches.c.variant.is_not(None),
+        _t_batches.c.variant != "",
+    ]
+    if wh_id is not None:
+        preds.append(_t_batches.c.warehouse_id == wh_id)
+    with get_engine().connect() as sa_conn:
+        v_rows = sa_conn.execute(
+            select(_t_batches.c.variant).where(and_(*preds)).distinct()
+        ).fetchall()
+
+    matched_variants = sorted({
+        vr.variant for vr in v_rows
+        if vr.variant and normalize_for_match(f"{r_name} {vr.variant}") in target_norms
+    })
+    if len(matched_variants) < 2:
+        return []
+    r_sku = getattr(row, "sku", "") or ""
+    return [
+        {
+            "name": f"{r_name} {v}",
+            "score": 100.0,
+            "entity_type": "material",
+            "entity_id": row.id,
+            "extra": {
+                "sku": r_sku,
+                "canonical_name": r_name,
+                "variant": v,
+            },
+        }
+        for v in matched_variants
+    ]
+
+
 def _ambiguous_name_candidates(rows, wh_id):
     """同名多行的候选列表（带 sku 与各自的 active variants，供语音端播报规格）。"""
     return [
@@ -5096,6 +5145,20 @@ async def stock_in(
                          f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
                 ),
                 candidates=cand,
+            )
+    if row is not None and request.fuzzy and not request.variant:
+        same_mat_v_cands = await asyncio.to_thread(
+            _find_same_material_variant_conflicts, row, product_name, wh_id
+        )
+        if same_mat_v_cands:
+            return StockInResponse(
+                success=False,
+                error="ambiguous_name",
+                message=(
+                    f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
+                    f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
+                ),
+                candidates=same_mat_v_cands,
             )
     if row and row.name != product_name:
         resolved_from = product_name
@@ -5339,6 +5402,20 @@ async def stock_out(
                          f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
                 ),
                 candidates=cand,
+            )
+    if row is not None and stock_data.fuzzy and not stock_data.variant and not stock_data.batch_no:
+        same_mat_v_cands = await asyncio.to_thread(
+            _find_same_material_variant_conflicts, row, product_name, wh_id
+        )
+        if same_mat_v_cands:
+            return StockOutResponse(
+                success=False,
+                error="ambiguous_name",
+                message=(
+                    f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
+                    f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
+                ),
+                candidates=same_mat_v_cands,
             )
     if row and row.name != product_name:
         resolved_from = product_name

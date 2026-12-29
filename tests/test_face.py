@@ -684,6 +684,51 @@ def test_lan_session_frequency_caches_after_first_pass(conn, monkeypatch):
             operation="stock_out", image_b64="", session_scope_id="",
         ))
         assert d_anon_2.status == "deny"
+
+        # M-R8-02: 设备拉图路径（pull_device != None）的会话缓存必须按 warehouse_id 隔离：
+        # 同租户仓 7 与仓 9 指向同一设备 IP:port 时，仓 7 通过后的缓存绝不得放行仓 9。
+        from backend.face import device_pull
+        orchestrator._verify_once_cache.clear()
+        fresh_calls = []
+
+        class _PullDev:
+            ip = "192.168.10.50"
+            port = 8080
+
+        async def _fake_pull_speaker(dev, fresh=1):
+            fresh_calls.append(fresh)
+            if fresh == 0:
+                return {"valid": True, "subject_id": sid, "conv_seq": 42}
+            # 第 1 次 fresh=1（仓 7）放行，第 2 次 fresh=1（仓 9）拒认
+            if fresh_calls.count(1) == 1:
+                return {"valid": True, "subject_id": sid, "conv_seq": 42}
+            return {"valid": False, "reason": "no_face"}
+
+        monkeypatch.setattr(device_pull, "pull_current_speaker", _fake_pull_speaker)
+        _set_config(conn, enabled=True, min_confidence=0.5, mode="local", verify_frequency="session")
+
+        d_dev_wh7 = asyncio.run(orchestrator.verify_mcp_face(
+            conn, tenant_id=1, user_id=101, warehouse_id=7,
+            operation="stock_out", pull_device=_PullDev(),
+        ))
+        assert d_dev_wh7.status == "pass"
+        # 同仓 7 走 conv_seq 复用缓存（不再触发 fresh=1 现拍）
+        d_dev_wh7_again = asyncio.run(orchestrator.verify_mcp_face(
+            conn, tenant_id=1, user_id=101, warehouse_id=7,
+            operation="stock_out", pull_device=_PullDev(),
+        ))
+        assert d_dev_wh7_again.status == "pass" and d_dev_wh7_again.failure_reason == "session_cached"
+        assert fresh_calls.count(1) == 1
+
+        # 切到仓 9（同一设备 IP:port）必须重新触发 fresh=1 校验，绝不复用仓 7 缓存
+        d_dev_wh9 = asyncio.run(orchestrator.verify_mcp_face(
+            conn, tenant_id=1, user_id=101, warehouse_id=9,
+            operation="stock_out", pull_device=_PullDev(),
+        ))
+        assert d_dev_wh9.status == "deny"
+        assert fresh_calls.count(1) == 2
+        assert "t:1:dev:192.168.10.50:8080:wh:7" in orchestrator._verify_once_cache
+        assert "t:1:dev:192.168.10.50:8080:wh:9" not in orchestrator._verify_once_cache
     finally:
         orchestrator._verify_once_cache.clear()
 

@@ -639,9 +639,28 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     def _candidates(limit=3):
         out = []
+        max_variants = 5
+        max_spec_chars = 120
         for c in (resp.get("candidates") or [])[:limit]:
             extra = c.get("extra") or {}
-            spec = extra.get("variant") or "/".join(extra.get("variants") or [])
+            variants_list = extra.get("variants")
+            capped_variants = None
+            if isinstance(variants_list, list) and variants_list:
+                str_variants = [str(v) for v in variants_list if v]
+                if str_variants:
+                    capped_variants = str_variants[:max_variants]
+            raw_var = extra.get("variant")
+            if raw_var:
+                spec = str(raw_var)
+            elif capped_variants:
+                total_v = len(variants_list)
+                spec = "/".join(capped_variants)
+                if total_v > max_variants:
+                    spec = f"{spec} 等{total_v}种"
+            else:
+                spec = ""
+            if len(spec) > max_spec_chars:
+                spec = spec[: max_spec_chars - 1] + "…"
             # SKU / name+variant 组合索引条目的 c["name"] 可能是纯 SKU（如 "ELC-CM4"），
             # 优先取 extra.canonical_name 展示真实物料名，避免播报成 "ELC-CM4（ELC-CM4）"。
             name = extra.get("canonical_name") or c.get("name", "")
@@ -657,9 +676,8 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             }
             if c.get("entity_id") is not None:
                 entry["entity_id"] = c.get("entity_id")
-            variants_list = extra.get("variants")
-            if isinstance(variants_list, list) and variants_list:
-                entry["variants"] = list(variants_list)
+            if capped_variants:
+                entry["variants"] = capped_variants
             out.append(entry)
         return out
 
