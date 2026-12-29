@@ -5,7 +5,6 @@ import json
 import logging
 import math
 import time
-from datetime import datetime
 from typing import List, Optional
 
 from sqlalchemy import select, and_
@@ -13,6 +12,7 @@ from sqlalchemy import select, and_
 from db import get_engine
 from database import get_face_enabled
 from metadata import tenant_face_config, tenant_face_operation_rules
+from time_utils import utc_naive_to_db_str, utc_now
 
 from . import endpoint_client
 from .endpoint_client import FaceEndpointError
@@ -237,7 +237,7 @@ def _log_decision(
                 confidence,
                 decision,
                 failure_reason,
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                utc_naive_to_db_str(utc_now()),
             ),
         )
         conn.commit()
@@ -307,7 +307,7 @@ async def ensure_enrollments_for_model(
         conn.rollback()
     if not rows:
         return 0
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = utc_naive_to_db_str(utc_now())
     inserted = 0
     attempted = 0
     total = len(rows)
@@ -552,7 +552,7 @@ async def enroll_face(
 
     # 2) 单次短原子事务：复核 subject 仍属当前租户并一次性落盘
     inserted_ids: List[int] = []
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = utc_naive_to_db_str(utc_now())
     cur = conn.cursor()
     cur.execute(
         "SELECT tenant_id FROM face_subjects WHERE id = ?",

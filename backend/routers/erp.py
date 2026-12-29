@@ -14,7 +14,6 @@ import os
 import sys as _sys
 import threading as _threading
 import json as _json
-from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
@@ -23,6 +22,7 @@ from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from db import get_engine
+from time_utils import format_utc_iso, sqlite_ts_expr, utc_now
 from deps import (
     Action,
     get_mcp_manager,
@@ -86,8 +86,11 @@ async def list_erp_providers(current_user: CurrentUser = Depends(require_permiss
     )
     if preds:
         stmt = stmt.where(and_(*preds))
-    stmt = stmt.order_by(_t_erp_providers.c.created_at.desc())
     with get_engine().connect() as sa_conn:
+        stmt = stmt.order_by(
+            sqlite_ts_expr(_t_erp_providers.c.created_at, sa_conn.dialect.name).desc(),
+            _t_erp_providers.c.id.desc(),
+        )
         rows = sa_conn.execute(stmt).fetchall()
 
     providers = []
@@ -107,12 +110,9 @@ async def list_erp_providers(current_user: CurrentUser = Depends(require_permiss
             p['test_results'] = _json.loads(tr) if tr else None
         else:
             p['test_results'] = tr if tr else None
-        if isinstance(p.get('created_at'), datetime):
-            p['created_at'] = p['created_at'].strftime('%Y-%m-%d %H:%M:%S')
-        if isinstance(p.get('updated_at'), datetime):
-            p['updated_at'] = p['updated_at'].strftime('%Y-%m-%d %H:%M:%S')
-        if isinstance(p.get('test_passed_at'), datetime):
-            p['test_passed_at'] = p['test_passed_at'].strftime('%Y-%m-%d %H:%M:%S')
+        p['created_at'] = format_utc_iso(p.get('created_at'))
+        p['updated_at'] = format_utc_iso(p.get('updated_at'))
+        p['test_passed_at'] = format_utc_iso(p.get('test_passed_at'))
         providers.append(p)
     return {"providers": providers}
 
@@ -176,7 +176,7 @@ async def upload_erp_provider(
     # 进程重启就会加载一个 DB 里根本没有对应记录的 Provider。
     # 同目录 + os.replace 才能保证原子（跨文件系统的 rename 不原子）。
     tmp_dest = None
-    now_dt = datetime.now()
+    now_dt = utc_now()
     # 使用文件名（去掉.py）作为默认显示名
     display_name = file.filename.replace('.py', '')
     try:
@@ -674,7 +674,7 @@ async def import_external_users(
             anchor_by_tenant[_t] = {r.external_warehouse_id: r.id for r in rows}
 
     valid_roles = {"admin", "operate", "view"}
-    now_dt = datetime.now()
+    now_dt = utc_now()
 
     unmatched: set[tuple] = set()      # {(tenant_id, external_user_id, code)}
     # 本条的暂存，每轮循环重置；_grant 往这里写，条目写库成功后才并入 unmatched
@@ -902,6 +902,7 @@ async def import_external_warehouses(
                     external_warehouse_id=ext_id,
                     is_default=0,
                     is_disabled=0,
+                    created_at=utc_now(),
                 )
             )
             created += 1
@@ -960,17 +961,14 @@ def _erp_to_out(row) -> dict:
     p = dict(row._mapping)
     p['config'] = _erp_decode_config(p)
     p['test_results'] = _erp_decode_test_results(p)
-    if isinstance(p.get('created_at'), datetime):
-        p['created_at'] = p['created_at'].strftime('%Y-%m-%d %H:%M:%S')
-    if isinstance(p.get('updated_at'), datetime):
-        p['updated_at'] = p['updated_at'].strftime('%Y-%m-%d %H:%M:%S')
-    if isinstance(p.get('test_passed_at'), datetime):
-        p['test_passed_at'] = p['test_passed_at'].strftime('%Y-%m-%d %H:%M:%S')
+    p['created_at'] = format_utc_iso(p.get('created_at'))
+    p['updated_at'] = format_utc_iso(p.get('updated_at'))
+    p['test_passed_at'] = format_utc_iso(p.get('test_passed_at'))
     return p
 
 
 def _erp_values_for_update(sa_conn, current_user, request: _UpdateERPProviderRequest, row) -> dict:
-    values: dict = {'updated_at': datetime.now()}
+    values: dict = {'updated_at': utc_now()}
     if request.name is not None:
         values['name'] = request.name
     # Preserve original ``if config is not None`` semantics — explicit null
@@ -1064,7 +1062,7 @@ def _load_provider_row_for_run(provider_id: int, current_user: CurrentUser):
 
 def _store_test_results(provider_id: int, key: str, payload: dict):
     """把某一轮结果并进 test_results JSON，并按 level1 的通过情况刷新 test_passed_at。"""
-    now_dt = datetime.now()
+    now_dt = utc_now()
     with get_engine().begin() as sa_conn:
         existing = sa_conn.execute(
             select(_t_erp_providers.c.test_results)
@@ -1224,7 +1222,7 @@ async def activate_erp_provider(
     if not l1.get('all_passed'):
         raise HTTPException(status_code=400, detail="请先通过 Level 1 测试再激活")
 
-    now_dt = datetime.now()
+    now_dt = utc_now()
     # 仅停用同租户的其他 Provider —— 不能误伤其他租户的激活记录
     target_tenant_id = row['tenant_id']
     with get_engine().begin() as sa_conn:
@@ -1277,7 +1275,7 @@ async def deactivate_erp_provider(
             forbidden="无权操作其他租户的 Provider",
         )
 
-    now_dt = datetime.now()
+    now_dt = utc_now()
     with get_engine().begin() as sa_conn:
         sa_conn.execute(
             update(_t_erp_providers)

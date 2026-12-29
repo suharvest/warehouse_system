@@ -1,6 +1,7 @@
 // ============ 进出库记录模块 ============
 import { t } from '../../../i18n.js';
 import { recordsApi, contactsApi, operatorsApi, getCurrentWarehouseId } from '../api.js';
+import { formatDateTime } from '../time.js';
 import {
     recordsCurrentPage, recordsPageSize, recordsTotalPages,
     setRecordsCurrentPage, setRecordsPageSize, setRecordsTotalPages,
@@ -183,7 +184,7 @@ function renderRecordsTable(items) {
         }
 
         tr.innerHTML = `
-            <td>${item.created_at}</td>
+            <td>${escapeHtml(formatDateTime(item.created_at))}</td>
             <td>${escapeHtml(item.material_name)}</td>
             <td>${escapeHtml(item.variant || '-')}</td>
             <td>${escapeHtml(item.material_sku)}</td>

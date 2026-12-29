@@ -2068,6 +2068,20 @@
                     </label>
                     <p id="database-file-name" class="text-sm text-gray-600 mt-2"></p>
                 </div>
+                <div class="form-group">
+                    <label for="database-source-tz" data-i18n="importDatabaseSourceTz">旧版备份源时区（仅导入无 UTC 元数据的旧备份时需指定）</label>
+                    <input type="text" id="database-source-tz" list="database-source-tz-list" class="form-control" autocomplete="off" data-i18n="importDatabaseSourceTzPlaceholder" placeholder="留空自动检测（新版 UTC 备份），或输入/选择 IANA 时区如 Asia/Shanghai">
+                    <datalist id="database-source-tz-list">
+                        <option value="Asia/Shanghai"></option>
+                        <option value="UTC"></option>
+                        <option value="Asia/Tokyo"></option>
+                        <option value="Asia/Kolkata"></option>
+                        <option value="Australia/Sydney"></option>
+                        <option value="Europe/London"></option>
+                        <option value="America/New_York"></option>
+                        <option value="America/Los_Angeles"></option>
+                    </datalist>
+                </div>
                 <div class="form-error" id="import-database-error" style="display:none;"></div>
             </div>
             <div class="modal-footer">

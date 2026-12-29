@@ -41,7 +41,7 @@ import argparse
 import getpass
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -269,7 +269,7 @@ def main(argv: list[str] | None = None) -> None:
                     "UPDATE sessions SET revoked_at = :now "
                     "WHERE user_id = :id AND revoked_at IS NULL"
                 ),
-                {"now": datetime.now(), "id": target["id"]},
+                {"now": datetime.now(timezone.utc).replace(tzinfo=None), "id": target["id"]},
             ).rowcount
     except _UnexpectedRowcount as exc:
         sys.exit(

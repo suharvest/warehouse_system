@@ -68,6 +68,9 @@ def run_migrations_online() -> None:
     connectable = create_engine(url, poolclass=pool.NullPool, future=True)
 
     with connectable.connect() as connection:
+        if url.startswith("mysql"):
+            connection.exec_driver_sql("SET SESSION time_zone = '+00:00'")
+            connection.commit()
         context.configure(
             connection=connection,
             target_metadata=target_metadata,

@@ -12,11 +12,11 @@ batch died on ``UNIQUE constraint failed: batches.batch_no, batches.warehouse_id
 Tests never assume an empty ``batches`` table: the suite shares one DB, so each
 case reads the current max first and asserts relative to it.
 """
-from datetime import datetime
+from time_utils import local_today_str, resolve_timezone
 
 import pytest
 
-TODAY = datetime.now().strftime('%Y%m%d')
+TODAY = local_today_str(resolve_timezone(), '%Y%m%d')
 
 
 def _current_max_seq(warehouse_id):

@@ -3,9 +3,12 @@ import sqlite3
 import os
 import hashlib
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from typing import Optional
+from zoneinfo import ZoneInfo
 import random
+
+from time_utils import local_today_str, resolve_timezone, utc_now
 
 from models import RecordType, RoleName
 
@@ -67,6 +70,27 @@ def _is_sqlite() -> bool:
     return True
 
 
+def _resolve_sqlite_connect_args():
+    """Resolve sqlite3.connect(*args, **kwargs) using SQLAlchemy's exact SQLite dialect logic.
+
+    Ensures raw sqlite3 connections target the exact same database and URI options as
+    ``backend.db.get_engine()`` — including ``sqlite://`` (:memory:) and URI query params.
+    """
+    url = os.environ.get('DATABASE_URL', '')
+    if url and url.startswith('sqlite'):
+        from sqlalchemy.dialects import sqlite as sa_sqlite
+        from sqlalchemy.engine.url import make_url
+        cargs, ckwargs = sa_sqlite.dialect().create_connect_args(make_url(url))
+        return cargs, ckwargs
+    return (os.environ.get('DATABASE_PATH', DATABASE_PATH),), {}
+
+
+def _resolve_sqlite_path() -> str:
+    """Return the resolved SQLite path string (or ':memory:') matching ``backend.db``."""
+    cargs, _ = _resolve_sqlite_connect_args()
+    return str(cargs[0]) if cargs else ':memory:'
+
+
 def get_db_connection():
     """获取数据库连接。
 
@@ -78,7 +102,8 @@ def get_db_connection():
     ``backend.db.get_engine()``。
     """
     if _is_sqlite():
-        conn = sqlite3.connect(DATABASE_PATH)
+        cargs, ckwargs = _resolve_sqlite_connect_args()
+        conn = sqlite3.connect(*cargs, **ckwargs)
         conn.row_factory = sqlite3.Row
 
         # 生产模式下启用优化配置
@@ -310,6 +335,11 @@ def init_database():
         return
     conn = get_db_connection()
     cursor = conn.cursor()
+
+    # 仅在全新空库（sqlite_master 中无任何已有表）上打 fresh UTC 标记；
+    # 已有存量库（legacy DB）不打标，仍交由启动 fail-fast 门禁强制运维确认。
+    cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1")
+    _is_brand_new_db = (cursor.fetchone() is None)
 
     # 创建租户表
     cursor.execute('''
@@ -582,6 +612,18 @@ def init_database():
         INSERT OR IGNORE INTO system_settings (key, value)
         VALUES ('system_mode', 'self_owned')
     ''')
+    if _is_brand_new_db:
+        _fresh_now = utc_now()
+        _fresh_iso = _fresh_now.strftime('%Y-%m-%dT%H:%M:%SZ')
+        _fresh_db_ts = _fresh_now.strftime('%Y-%m-%d %H:%M:%S.%f')
+        cursor.execute(
+            "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ('timestamps_utc_v1', f'fresh:{_fresh_iso}', _fresh_db_ts),
+        )
+        cursor.execute(
+            "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ('timestamps_utc_sessions_revoked_v1', _fresh_iso, _fresh_db_ts),
+        )
 
     # 创建MCP连接表
     cursor.execute('''
@@ -837,7 +879,13 @@ def init_database():
                 WHERE id = (
                     SELECT id FROM users
                     WHERE role = 'admin'
-                    ORDER BY created_at ASC, id ASC
+                    ORDER BY
+                        CASE
+                            WHEN instr(rtrim(replace(created_at, 'T', ' '), 'Z'), '.') > 0
+                            THEN substr(rtrim(replace(created_at, 'T', ' '), 'Z') || '000000', 1, 26)
+                            ELSE rtrim(replace(created_at, 'T', ' '), 'Z') || '.000000'
+                        END ASC,
+                        id ASC
                     LIMIT 1
                 )
             ''')
@@ -1004,7 +1052,13 @@ def get_materials_quantity_map(material_ids):
         return {int(r.material_id): int(r.qty or 0) for r in conn.execute(stmt).fetchall()}
 
 
-def generate_batch_no(material_id: int, warehouse_id: int, cursor=None) -> str:
+def generate_batch_no(
+    material_id: int,
+    warehouse_id: int,
+    cursor=None,
+    tz: Optional[tzinfo] = None,
+    date_prefix: Optional[str] = None,
+) -> str:
     """生成批次号: YYYYMMDD-XXX (warehouse-scoped unique)
 
     传入 cursor 可在同一事务内看到未提交的批次（避免批量创建时序号冲突）。
@@ -1026,7 +1080,11 @@ def generate_batch_no(material_id: int, warehouse_id: int, cursor=None) -> str:
             "(batch_no, warehouse_id) 是复合唯一约束，NULL/0/非整型会绕过 DB 层保护，"
             "可能导致跨租户批次号碰撞。请在调用前通过 require_warehouse_id() 解析。"
         )
-    today = datetime.now().strftime('%Y%m%d')
+    if date_prefix:
+        today = date_prefix
+    else:
+        effective_tz = tz if isinstance(tz, tzinfo) else resolve_timezone()
+        today = local_today_str(effective_tz, '%Y%m%d')
     like_pat = f'{today}-%'
 
     if cursor is not None:
@@ -1195,6 +1253,26 @@ def generate_mock_data():
     conn = get_db_connection()
     cursor = conn.cursor()
 
+    # 仅允许在已确认完成 UTC 切换的数据库上生成 UTC 模拟数据，避免启动脚本在
+    # 存量未切换库（有 users 但无 materials）上提前灌入 UTC 批次污染历史时间戳。
+    from migrate_timestamps_to_utc import UTC_MARKER_KEY, is_utc_marker_completed
+
+    cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings' LIMIT 1"
+    )
+    _utc_marker = None
+    if cursor.fetchone():
+        cursor.execute(
+            'SELECT value FROM system_settings WHERE "key" = ?',
+            (UTC_MARKER_KEY,),
+        )
+        _mrow = cursor.fetchone()
+        _utc_marker = _mrow[0] if _mrow else None
+    if not is_utc_marker_completed(_utc_marker):
+        logger.warning("Skipping generate_mock_data: database has no completed UTC timestamp marker.")
+        conn.close()
+        return
+
     # 检查是否已有数据
     cursor.execute('SELECT COUNT(*) as count FROM materials')
     if cursor.fetchone()['count'] > 0:
@@ -1266,7 +1344,7 @@ def generate_mock_data():
     # 缓存列（与 import-excel 路径一致写 0）。每个 mock 物料建一条初始批次
     # 承载库存，并配套一条带 batch_id 的入库记录——保证 mock 环境与真实
     # 业务入口（stock-in / import-excel）产出的数据形态一致，不存在无批次物料。
-    seed_date = datetime.now() - timedelta(days=30)
+    seed_date = utc_now() - timedelta(days=30)
     seed_batch_prefix = seed_date.strftime('%Y%m%d')
     seed_time_str = seed_date.replace(hour=10, minute=0, second=0).strftime('%Y-%m-%d %H:%M:%S')
     for seq, material in enumerate(materials_data, start=1):
@@ -1321,7 +1399,7 @@ def generate_mock_data():
 
     # 生成过去7天的记录
     for day_offset in range(7, 0, -1):
-        record_date = datetime.now() - timedelta(days=day_offset)
+        record_date = utc_now() - timedelta(days=day_offset)
         # 每天5-15条记录
         num_records = random.randint(5, 15)
 
@@ -1343,7 +1421,7 @@ def generate_mock_data():
             ''', (material_id, record_type, quantity, operator, reason_category, reason_note, record_time.strftime('%Y-%m-%d %H:%M:%S')))
 
     # 生成今天的记录（更多一些）
-    today = datetime.now()
+    today = utc_now()
     num_today_records = random.randint(15, 25)
 
     for _ in range(num_today_records):
@@ -1354,7 +1432,7 @@ def generate_mock_data():
         reason_category, reason_note = _pick_reason(record_type)
 
         # 今天的随机时间
-        hour = random.randint(8, datetime.now().hour if datetime.now().hour > 8 else 9)
+        hour = random.randint(0, today.hour)
         minute = random.randint(0, 59)
         record_time = today.replace(hour=hour, minute=minute)
 

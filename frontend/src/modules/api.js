@@ -1,6 +1,7 @@
 // ============ API 请求封装 ============
 
 import { getCurrentWarehouse } from './state.js';
+import { getBrowserTimeZone } from './time.js';
 
 export const API_BASE_URL = '/api';
 
@@ -34,18 +35,17 @@ function injectWarehouseParam(url) {
 
 // 通用请求封装
 async function request(url, options = {}) {
-  const defaultOptions = {
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...options.headers
-    }
+  const mergedHeaders = {
+    'Content-Type': 'application/json',
+    'X-Timezone': getBrowserTimeZone(),
+    ...options.headers
   };
 
   const finalUrl = injectWarehouseParam(url);
   const response = await fetch(`${API_BASE_URL}${finalUrl}`, {
-    ...defaultOptions,
-    ...options
+    credentials: 'include',
+    ...options,
+    headers: mergedHeaders
   });
 
   return response;

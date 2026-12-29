@@ -13,6 +13,8 @@ from typing import Dict, Optional
 from datetime import datetime
 from collections import deque
 
+from time_utils import format_in_tz, resolve_timezone, utc_now
+
 logger = logging.getLogger('warehouse.mcp')
 
 MAX_RESTART_COUNT = 5
@@ -262,7 +264,7 @@ class MCPProcessManager:
                 process=process,
                 status='running',
                 websocket_status='connecting',
-                started_at=datetime.now(),
+                started_at=utc_now(),
                 restart_count=0,
                 debug_mode=effective_debug,
                 log_context=log_context,
@@ -319,7 +321,7 @@ class MCPProcessManager:
                 api_key=api_key,
                 status='running',
                 websocket_status='connecting',
-                started_at=datetime.now(),
+                started_at=utc_now(),
                 restart_count=0,
                 debug_mode=debug_mode,
                 log_context=log_context,
@@ -330,7 +332,7 @@ class MCPProcessManager:
             def event_callback(event: str, message: str):
                 if self.connections.get(conn_id) is not mcp_proc:
                     return
-                timestamp = datetime.now().strftime('%H:%M:%S')
+                timestamp = format_in_tz(utc_now(), resolve_timezone(), '%H:%M:%S')
                 mcp_proc.logs.append(f"[{timestamp}] {event.upper()} {message}")
                 self._update_shared_runtime_status(mcp_proc, event, message)
 
@@ -631,7 +633,7 @@ class MCPProcessManager:
 
         uptime = None
         if proc.started_at and proc.status == 'running':
-            uptime = int((datetime.now() - proc.started_at).total_seconds())
+            uptime = max(0, int((utc_now() - proc.started_at).total_seconds()))
 
         return {
             'status': proc.status,
@@ -717,7 +719,7 @@ class MCPProcessManager:
                     if not line:
                         break
                     text = line.decode('utf-8', errors='replace').rstrip()
-                    timestamp = datetime.now().strftime('%H:%M:%S')
+                    timestamp = format_in_tz(utc_now(), resolve_timezone(), '%H:%M:%S')
                     proc.logs.append(f"[{timestamp}] {prefix} {text}")
                     self._update_websocket_status_from_log(proc, text)
                     if _mcp_debug and prefix == 'ERR':
@@ -858,7 +860,7 @@ class MCPProcessManager:
                         status=status,
                         error_message=error_message,
                         restart_count=restart_count,
-                        updated_at=datetime.now().isoformat(),
+                        updated_at=utc_now().isoformat() + "Z",
                     )
                 )
         except Exception as e:

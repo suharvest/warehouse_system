@@ -1,6 +1,16 @@
 // ============ API 密钥管理模块 ============
 import { t } from '../../../i18n.js';
 import { apiKeysApi, warehousesApi } from '../api.js';
+import { formatDateTime } from '../time.js';
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
 
 // 仓库下拉的数据源。密钥列表与两个模态框共用，避免每次开框都打一次接口。
 let warehouseOptions = [];
@@ -60,8 +70,8 @@ function renderApiKeysTable(keys) {
             <td><span class="user-role-badge ${key.role}">${t('role' + key.role.charAt(0).toUpperCase() + key.role.slice(1))}</span></td>
             <td>${renderWarehouseCell(key)}</td>
             <td>${key.is_disabled ? `<span style="color:#ff4d4f;">${t('disabled')}</span>` : `<span style="color:#52c41a;">${t('enabled')}</span>`}</td>
-            <td>${key.created_at}</td>
-            <td>${key.last_used_at || t('never')}</td>
+            <td>${escapeHtml(formatDateTime(key.created_at))}</td>
+            <td>${key.last_used_at ? escapeHtml(formatDateTime(key.last_used_at)) : t('never')}</td>
             <td>
                 <button class="action-btn-small" data-action="showEditApiKeyModal" data-key-id="${key.id}" data-key-name="${key.name}" data-key-role="${key.role}" data-warehouse-id="${key.warehouse_id == null ? '' : key.warehouse_id}">${t('edit')}</button>
                 ${key.is_disabled

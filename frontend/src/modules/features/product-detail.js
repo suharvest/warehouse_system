@@ -2,6 +2,7 @@
 import * as echarts from 'echarts';
 import { t } from '../../../i18n.js';
 import { productApi } from '../api.js';
+import { formatDateTime } from '../time.js';
 
 // 用户可控字段经 innerHTML 拼接前必须转义，防存储型 XSS。
 function escapeHtml(value) {
@@ -218,7 +219,7 @@ async function loadProductBatches() {
                 <td>${batch.quantity != null ? batch.quantity : '-'}</td>
                 <td>${escapeHtml(batch.location || '-')}</td>
                 <td>${escapeHtml(batch.contact_name || '-')}</td>
-                <td>${escapeHtml(batch.created_at || '-')}</td>
+                <td>${escapeHtml(formatDateTime(batch.created_at))}</td>
             `;
             tbody.appendChild(tr);
         });
@@ -256,7 +257,7 @@ function renderDetailRecordsTable(items) {
         const categoryLabel = _getReasonLabel(item.reason_category);
 
         tr.innerHTML = `
-            <td>${item.created_at}</td>
+            <td>${escapeHtml(formatDateTime(item.created_at))}</td>
             <td><span class="type-badge ${typeClass}">${typeText}</span></td>
             <td>${escapeHtml(item.variant || '-')}</td>
             <td><strong>${item.quantity}</strong></td>

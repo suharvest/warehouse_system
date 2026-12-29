@@ -2,6 +2,7 @@
 import { t } from '../../../i18n.js';
 import { usersApi, authApi } from '../api.js';
 import { getCurrentUser, getDeployMode } from '../state.js';
+import { formatDate, formatDateTime } from '../time.js';
 
 // 回调函数引用
 let checkAuthStatusFn = null;
@@ -77,7 +78,7 @@ function renderUsersTable(users) {
             <td>${user.display_name || '-'}</td>
             <td><span class="user-role-badge ${user.role}">${t('role' + user.role.charAt(0).toUpperCase() + user.role.slice(1))}</span></td>
             <td>${user.is_disabled ? `<span style="color:#ff4d4f;">${t('disabled')}</span>` : `<span style="color:#52c41a;">${t('enabled')}</span>`}</td>
-            <td>${user.created_at}</td>
+            <td>${escapeHtml(formatDateTime(user.created_at))}</td>
             <td>
                 <button class="action-btn-small" data-action="showEditUserModal" data-user-id="${user.id}" data-username="${user.username}" data-display-name="${displayNameEscaped}" data-role="${user.role}">
                     ${t('edit')}
@@ -300,7 +301,7 @@ export async function loadTenantInfo() {
         const isDisabled = tenant.is_disabled || tenant.is_active === false;
         const statusText = isDisabled ? t('disabled') : t('enabled');
         const statusClass = isDisabled ? 'status-disabled' : 'status-normal';
-        const createdAt = escapeHtml(tenant.created_at ? tenant.created_at.split('T')[0] : '-');
+        const createdAt = escapeHtml(formatDate(tenant.created_at));
         container.innerHTML = `
             <div class="tenant-info-card">
                 <div class="tenant-info-header">
