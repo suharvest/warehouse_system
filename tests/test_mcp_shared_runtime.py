@@ -385,6 +385,14 @@ async def test_domain_vocabulary_tool_and_resource_over_mcp_protocol(monkeypatch
         '_load_provider_from_db_or_default',
         lambda config: _VocabProviderStub(config['auth']['key']),
     )
+    # get_domain_vocabulary 与 warehouse://vocabulary* 资源均受 _enforce_face("query")
+    # 保护；本用例验证 MCP 协议路由与响应结构，session state 指向不可达的 127.0.0.1:9，
+    # 将人脸闸门桩为 skipped（与 test_two_websocket_sessions_do_not_cross_tenant_provider 一致）。
+    monkeypatch.setattr(
+        runtime._warehouse_mcp,
+        '_face_guard',
+        lambda *args, **kwargs: {'status': 'skipped', 'failure_reason': 'feature_disabled'},
+    )
 
     observed = {}
     finished = asyncio.Event()
