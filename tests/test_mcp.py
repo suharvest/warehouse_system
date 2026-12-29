@@ -3707,8 +3707,8 @@ class TestMCPDomainVocabulary:
             from unittest.mock import patch
 
             class _FakeResp:
-                def __init__(self, payload, raise_val=False):
-                    self.status_code = 200
+                def __init__(self, payload, raise_val=False, status_code=200):
+                    self.status_code = status_code
                     self._payload = payload
                     self._raise_val = raise_val
 
@@ -3719,15 +3719,20 @@ class TestMCPDomainVocabulary:
 
             bp_post = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
             for resp_obj in (
-                _FakeResp(None, raise_val=True),
-                _FakeResp(None),
-                _FakeResp({}),
-                _FakeResp({"success": "false"}),
+                _FakeResp(None, raise_val=True, status_code=200),
+                _FakeResp(None, status_code=200),
+                _FakeResp({}, status_code=200),
+                _FakeResp({"success": "false"}, status_code=200),
+                # M-R13-01: 网关 502/503/504（无论 HTML 非 JSON 或 JSON）均不得误报"未执行"
+                _FakeResp(None, raise_val=True, status_code=504),
+                _FakeResp({"detail": "Gateway Timeout"}, status_code=504),
+                _FakeResp({"detail": "Bad Gateway"}, status_code=502),
             ):
                 with patch("providers.base.requests.post", return_value=resp_obj):
                     for op_name, call_fn in (
                         ("stock_out", lambda: bp_post.stock_out("螺母", 1, "consume", "", "op", False)),
                         ("stock_in", lambda: bp_post.stock_in("螺母", 1, "purchase", "", "op", False)),
+                        ("move_batch_location", lambda: bp_post.move_batch_location("B1", "A1")),
                     ):
                         raw_ack = call_fn()
                         assert raw_ack["success"] is False and raw_ack.get("executed") == "unknown"
@@ -3735,7 +3740,37 @@ class TestMCPDomainVocabulary:
                         assert wrapped_u["ok"] is False and wrapped_u["executed"] == "unknown"
                         assert "没有扣任何库存" not in wrapped_u["say"]
                         assert "没有入库" not in wrapped_u["say"]
+                        assert "没有移动批次" not in wrapped_u["say"]
                         assert "执行结果未知" in wrapped_u["say"]
+
+            # M-R13-02: 外部 ERP 词表 items 字段 schema 漂移（非 list 如 dict {"records": [...]}）
+            # 必须返回结构化失败，而合法空列表 [] 照常成功返回空词表。
+            from providers.base import BaseProvider
+
+            class _ExtVocabDriftProvider(BaseProvider):
+                TRUST_PROVIDER_SEARCH_SCOPE = True
+
+                def __init__(self, search_resp):
+                    super().__init__({"external_tenant_id": "T1", "external_warehouse_id": "W1"})
+                    self._search_resp = search_resp
+
+                def query_stock(self, *a, **k): return {}
+                def stock_in(self, *a, **k): return {}
+                def stock_out(self, *a, **k): return {}
+                def resolve_name(self, *a, **k): return {}
+                def get_today_statistics(self, *a, **k): return {}
+
+                def search(self, *a, **k):
+                    return self._search_resp
+
+            drifted = _ExtVocabDriftProvider(
+                {"success": True, "items": {"records": [{"name": "轴承"}]}, "total": 1}
+            ).get_domain_vocabulary()
+            assert drifted["success"] is False and drifted["error"] == "invalid_vocabulary_items"
+            legit_empty = _ExtVocabDriftProvider(
+                {"success": True, "items": [], "total": 0}
+            ).get_domain_vocabulary()
+            assert legit_empty["success"] is True and legit_empty["terms"] == [] and legit_empty["total"] == 0
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):

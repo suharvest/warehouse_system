@@ -786,6 +786,14 @@ class DefaultProvider(BaseProvider):
         if resp.get("executed") == "unknown":
             return resp
         sc = resp.get("status_code")
+        if isinstance(sc, int) and sc in (502, 503, 504):
+            out = dict(resp)
+            out["success"] = False
+            out["executed"] = "unknown"
+            out["message"] = (
+                f"网关返回 {sc}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+            )
+            return out
         if isinstance(sc, int) and sc >= 400:
             return resp
         if not isinstance(resp.get("success"), bool):

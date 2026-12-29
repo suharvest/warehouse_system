@@ -252,23 +252,29 @@ class BaseProvider(ABC):
                     "error": f"invalid_json_response:{e}",
                     "message": f"API 返回非 JSON 响应 ({status_code})",
                 }
-                # M-R11-02: 写请求收到 2xx 但响应体非有效 JSON 时，无法证实未执行，
-                # 必须标记 executed="unknown" 防止调用方误播报"未扣库"并重复重试。
-                if 200 <= status_code < 300:
+                # M-R11-02 / M-R13-01: 写请求收到 2xx 非 JSON 或 502/503/504 网关异常时，
+                # 无法证实未执行，必须标记 executed="unknown" 防止调用方误播报"未扣库"并重复重试。
+                if 200 <= status_code < 300 or status_code in (502, 503, 504):
                     err_resp["executed"] = "unknown"
                     err_resp["message"] = (
-                        f"API 返回 {status_code} 但响应体非有效 JSON，执行结果未知，请到系统核对后再决定是否重试"
+                        f"API 返回 {status_code} 且无法确认执行结果，请先到系统核对库存后再决定是否重试"
                     )
                 return err_resp
             if status_code >= 400:
                 detail = resp_data.get("detail", str(resp_data)) if isinstance(resp_data, dict) else str(resp_data)
-                return {
+                err_resp = {
                     "success": False,
                     "status_code": status_code,
                     "error": detail,
                     "detail": resp_data.get("detail") if isinstance(resp_data, dict) else None,
                     "message": f"API 返回错误 ({status_code})",
                 }
+                if status_code in (502, 503, 504):
+                    err_resp["executed"] = "unknown"
+                    err_resp["message"] = (
+                        f"网关返回 {status_code}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+                    )
+                return err_resp
             # M-R12-02: 2xx 响应体若非 JSON 对象（如 null/list/str），无法确认写操作是否执行
             if not isinstance(resp_data, dict):
                 return {
@@ -623,8 +629,14 @@ class BaseProvider(ABC):
     ) -> dict:
         """从物料记录提取去重词表，按活跃库存优先 + 数量/名称确定性排序，
         并受单条 UTF-8 字节上限、limit 与 FastMCP 双份 JSON-RPC 帧 10240 B 预算约束。"""
+        if not isinstance(items, (list, tuple)):
+            return {
+                "success": False,
+                "error": "invalid_vocabulary_items",
+                "message": "物料列表格式异常，无法构建领域词表",
+            }
         stats: dict[str, list[int]] = {}  # term -> [occurrences, total_qty]
-        for item in items or []:
+        for item in items:
             if not isinstance(item, dict):
                 continue
             if cls._is_inactive_vocab_item(item):
@@ -763,7 +775,15 @@ class BaseProvider(ABC):
             err = (resp.get("error") if isinstance(resp, dict) else None) or "vocabulary_fetch_failed"
             msg = (resp.get("message") if isinstance(resp, dict) else None) or "获取领域词表失败"
             return {"success": False, "error": str(err)[:120], "message": str(msg)[:200]}
-        raw_items = resp.get("items") or []
+        # M-R13-02: 校验 items 必须为 list，防止外部 ERP schema 漂移（如 dict {"records": [...]}）
+        # 被静默当成空词表并误报 success=True；合法空列表 [] 照常返回空词表。
+        raw_items = resp.get("items")
+        if not isinstance(raw_items, list):
+            return {
+                "success": False,
+                "error": "invalid_vocabulary_items",
+                "message": "外部 ERP 返回的物料列表格式异常，无法构建领域词表",
+            }
         result = self._build_vocabulary_result(
             raw_items,
             eff_limit,
@@ -772,7 +792,12 @@ class BaseProvider(ABC):
             expected_warehouse_id=ext_wh,
             strict_scope_fields=not self.TRUST_PROVIDER_SEARCH_SCOPE,
         )
-        reported_total = int(resp.get("total") or 0)
+        if not result.get("success"):
+            return result
+        try:
+            reported_total = int(resp.get("total") or 0)
+        except (TypeError, ValueError):
+            reported_total = 0
         if (
             bool(resp.get("truncated"))
             or reported_total > len(raw_items)
