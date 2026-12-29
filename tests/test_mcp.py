@@ -3982,6 +3982,22 @@ class TestMCPDomainVocabulary:
             qb_res = _BatchAlt504Provider().query_batch("b一二三")
             assert qb_res["success"] is False and qb_res["error"] == "Gateway Timeout"
 
+            # M-R20-01: 备选批次查询返回 {"success": True} 缺 batch 载荷时必须报 invalid_batch_response
+            class _BatchMalformed200Provider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    bn = (params or {}).get("batch_no")
+                    if bn == "b123":
+                        return {"success": False, "status_code": 404, "error": "批次不存在"}
+                    if bn == "B123":
+                        return {"success": True}
+                    return {"success": False, "status_code": 404, "error": "批次不存在"}
+
+            qb_bad = _BatchMalformed200Provider().query_batch("b123")
+            assert qb_bad["success"] is False and qb_bad["error"] == "invalid_batch_response"
+
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):
                 def __init__(self, fm_resp):

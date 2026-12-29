@@ -681,12 +681,21 @@ class FuzzyMatcher:
         confident = self._judge_confident(scored)
         return {"best_match": best, "confident": confident, "candidates": scored[:5]}
 
-    def resolve_variant_in_scope(self, material_id: int, warehouse_id: int | None,
-                                  query: str) -> dict:
-        """按产品（+可选仓库）作用域对 variant 做模糊匹配（绕过全局索引）。
+    def resolve_variant_in_scope(
+        self,
+        material_id: int,
+        warehouse_id: int | None,
+        query: str,
+        *,
+        tenant_id: int | None = None,
+        include_exhausted: bool = False,
+    ) -> dict:
+        """按产品（+可选租户/仓库）作用域对 variant 做模糊匹配（绕过全局索引）。
 
         用于把语音表述的规格（"黑色 10 毫米"）归一到库内实际值（"黑色 10mm"）。
-        warehouse_id 为 None 时不过滤仓库。
+        - ``tenant_id`` 非 None 时强制按租户隔离（B-R20-03）；
+        - ``include_exhausted=True`` 时包含已耗尽历史批次（供补货入库保留历史规格，B-R20-01/02）；
+        - ``warehouse_id`` 为 None 时不过滤仓库。
         """
         if not query:
             return {"best_match": None, "confident": False, "candidates": []}
@@ -694,11 +703,14 @@ class FuzzyMatcher:
         engine = get_engine()
         preds = [
             batches.c.material_id == material_id,
-            batches.c.is_exhausted == 0,
-            batches.c.quantity > 0,
             batches.c.variant.isnot(None),
             batches.c.variant != "",
         ]
+        if not include_exhausted:
+            preds.append(batches.c.is_exhausted == 0)
+            preds.append(batches.c.quantity > 0)
+        if tenant_id is not None:
+            preds.append(batches.c.tenant_id == tenant_id)
         if warehouse_id is not None:
             preds.append(batches.c.warehouse_id == warehouse_id)
         stmt = select(batches.c.variant).where(and_(*preds)).distinct()

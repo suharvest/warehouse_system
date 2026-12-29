@@ -4878,10 +4878,17 @@ def _list_active_variants(material_id: int, warehouse_id: Optional[int]) -> list
         ).fetchall()})
 
 
-def _disambiguate_rows_by_variant(rows, wh_id, variant):
+def _disambiguate_rows_by_variant(
+    rows,
+    wh_id,
+    variant,
+    *,
+    tenant_id: int | None = None,
+    include_exhausted: bool = False,
+):
     """同名多行 + 用户给了 variant：逐行做规格归一。
 
-    B-R4-01：仅当恰好一行 confident 命中、且没有任何其他行存在同等或近分
+    B-R4-01 / B-R20-02 / B-R20-03：仅当恰好一行 confident 命中、且没有任何其他行存在同等或近分
     竞争候选（含内部变体平分导致的 confident=False 竞争）时才选定；否则返回
     (None, None) 强制人工澄清，绝不丢弃内部有竞争变体的行而误选另一物料。
     """
@@ -4889,7 +4896,13 @@ def _disambiguate_rows_by_variant(rows, wh_id, variant):
     confident_matches = []
     competing_scores = []
     for r in rows:
-        vres = matcher.resolve_variant_in_scope(r.id, wh_id, variant)
+        vres = matcher.resolve_variant_in_scope(
+            r.id,
+            wh_id,
+            variant,
+            tenant_id=tenant_id,
+            include_exhausted=include_exhausted,
+        )
         cands = vres.get("candidates") or []
         top_score = float(cands[0]["score"]) if cands else 0.0
         if vres.get("confident") and vres.get("best_match"):
@@ -5136,10 +5149,16 @@ async def stock_in(
     )
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
-        # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清
+        # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清；
+        # 入库消歧须纳入授权租户/仓库下的历史（含已耗尽）变体（B-R20-02 / B-R20-03）。
         if not itn_conflict and request.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
-                exact_rows, wh_id, request.variant)
+                exact_rows,
+                wh_id,
+                request.variant,
+                tenant_id=current_user.tenant_id,
+                include_exhausted=True,
+            )
         if row is None:
             cand = _ambiguous_name_candidates(exact_rows, wh_id)
             return StockInResponse(
@@ -5265,7 +5284,7 @@ async def stock_in(
         hist_norm_matches = [
             v for v in hist_variants if cand_norm and normalize_for_match(v) == cand_norm
         ]
-        if len(hist_norm_matches) > 1 and not request.variant:
+        if len(hist_norm_matches) > 1 and candidate_variant not in hist_variants:
             return StockInResponse(
                 success=False,
                 error="variant_ambiguous",
@@ -5284,9 +5303,19 @@ async def stock_in(
         if candidate_variant in hist_variants:
             # 精确命中本仓授权历史规格（含已耗尽补货场景），直接保留，不被其他活跃规格替换
             effective_variant = candidate_variant
+        elif len(hist_norm_matches) == 1:
+            # B-R20-01: 显式传入归一化等价的历史规格（如 'M Four' / 'm4' / 'Ｍ４' -> 已耗尽 'M4'）
+            # 须在调用模糊匹配前直接保留唯一历史规格，避免被活跃 'M40' 以 96.7 分替换。
+            effective_variant = hist_norm_matches[0]
         else:
+            # B-R20-03: 强制按当前租户与仓库隔离，并包含已耗尽历史变体
             vres = get_fuzzy_matcher().resolve_variant_in_scope(
-                material_id, wh_id, candidate_variant)
+                material_id,
+                wh_id,
+                candidate_variant,
+                tenant_id=current_user.tenant_id,
+                include_exhausted=True,
+            )
             if vres['confident'] and vres['best_match']:
                 effective_variant = vres['best_match']['name']
             elif vres['candidates'] and not request.allow_new_variant:
@@ -5444,7 +5473,12 @@ async def stock_out(
         # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定
         if not itn_conflict and stock_data.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
-                exact_rows, wh_id, stock_data.variant)
+                exact_rows,
+                wh_id,
+                stock_data.variant,
+                tenant_id=current_user.tenant_id,
+                include_exhausted=False,
+            )
         if not itn_conflict and row is None and stock_data.batch_no:
             # 带 batch_no 时批次已能唯一定位物料：批次归属恰是同名行之一 → 选定该行
             with get_engine().connect() as sa_conn:
@@ -5546,7 +5580,8 @@ async def stock_out(
     # 无候选 → 保持原值（走既有的"库存不足/0"报错路径）。
     if effective_variant and not normalized_variant:
         vres = get_fuzzy_matcher().resolve_variant_in_scope(
-            material_id, wh_id, effective_variant)
+            material_id, wh_id, effective_variant, tenant_id=current_user.tenant_id
+        )
         if vres['confident'] and vres['best_match']:
             effective_variant = vres['best_match']['name']
         elif vres['candidates']:

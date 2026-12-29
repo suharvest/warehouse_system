@@ -937,6 +937,67 @@ class TestSpokenSpecFuzzyResolution:
                     body_rep = r_rep.json()
                     assert body_rep["success"] is True
                     assert body_rep["batch"]["variant"] == "M4"
+
+                    # B-R20-01: 显式传归一化历史规格（'M Four' / 'm4' / 'Ｍ４'）且仅有已耗尽 M4 + 活跃 M40，
+                    # 必须保留历史规格 M4，绝不得被 M40 覆盖。
+                    with eng.begin() as conn:
+                        conn.execute(_t_batches.update().where(
+                            _t_batches.c.material_id == m_rep, _t_batches.c.variant == "M4"
+                        ).values(quantity=0, is_exhausted=1))
+                    for exp_v in ("M Four", "m4", "Ｍ４"):
+                        r_ev = admin_client.post("/api/materials/stock-in", json={
+                            "product_name": f"补货螺栓{tag}", "variant": exp_v, "quantity": 2,
+                            "reason_category": "purchase", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_ev.status_code == 200
+                        assert r_ev.json()["success"] is True
+                        assert r_ev.json()["batch"]["variant"] == "M4"
+                        with eng.begin() as conn:
+                            conn.execute(_t_batches.update().where(
+                                _t_batches.c.material_id == m_rep, _t_batches.c.variant == "M4"
+                            ).values(quantity=0, is_exhausted=1))
+
+                    # B-R20-02: 同名两料（料 A 含已耗尽 M4、料 B 含活跃 M40），入库指定同名 + variant='M4'
+                    # 绝不得越过料 A 直接把货入到料 B 的 M40！
+                    m_dup_a = m_dup_b = None
+                    try:
+                        with eng.begin() as conn:
+                            m_dup_a = conn.execute(_t_materials.insert().values(
+                                name=f"同名螺钉{tag}", sku=f"DA-{tag}", category="T", quantity=0,
+                                unit="个", safe_stock=0, location="",
+                                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+                            )).inserted_primary_key[0]
+                            m_dup_b = conn.execute(_t_materials.insert().values(
+                                name=f"同名螺钉{tag}", sku=f"DB-{tag}", category="T", quantity=0,
+                                unit="个", safe_stock=0, location="",
+                                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+                            )).inserted_primary_key[0]
+                            conn.execute(_t_batches.insert().values(
+                                batch_no=f"BDA-{tag}", material_id=m_dup_a, variant="M4",
+                                quantity=0, initial_quantity=5, is_exhausted=1,
+                                warehouse_id=default_warehouse_id, location="DA1", tenant_id=1,
+                            ))
+                            conn.execute(_t_batches.insert().values(
+                                batch_no=f"BDB-{tag}", material_id=m_dup_b, variant="M40",
+                                quantity=8, initial_quantity=8, is_exhausted=0,
+                                warehouse_id=default_warehouse_id, location="DB1", tenant_id=1,
+                            ))
+                        r_dup = admin_client.post("/api/materials/stock-in", json={
+                            "product_name": f"同名螺钉{tag}", "variant": "M4", "quantity": 3,
+                            "reason_category": "purchase", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_dup.status_code == 200
+                        body_dup = r_dup.json()
+                        assert body_dup["success"] is False and body_dup["error"] == "ambiguous_name"
+                    finally:
+                        with eng.begin() as conn:
+                            for did in (m_dup_a, m_dup_b):
+                                if did is not None:
+                                    conn.execute(_t_records.delete().where(_t_records.c.material_id == did))
+                                    conn.execute(_t_batches.delete().where(_t_batches.c.material_id == did))
+                                    conn.execute(_t_materials.delete().where(_t_materials.c.id == did))
                 finally:
                     if m_rep is not None:
                         with eng.begin() as conn:
@@ -968,6 +1029,26 @@ class TestSpokenSpecFuzzyResolution:
                     assert app_mod._find_same_material_variant_conflicts(
                         row_stub, f"隔离料{tag}M4", default_warehouse_id, tenant_id=1
                     ) == []
+
+                    # B-R20-03: 跨租户批次（tenant=other_tid, variant='M40'）绝不得被本租户显式 variant='M4' 模糊回退选中
+                    with eng.begin() as conn:
+                        conn.execute(_t_batches.delete().where(_t_batches.c.material_id == m_iso2))
+                        conn.execute(_t_batches.insert().values(
+                            batch_no=f"BISO-T2-M40-{tag}", material_id=m_iso2, variant="M40",
+                            quantity=5, initial_quantity=5, is_exhausted=0,
+                            warehouse_id=default_warehouse_id, location="T2M40", tenant_id=other_tid,
+                        ))
+                    r_t_var = admin_client.post("/api/materials/stock-in", json={
+                        "product_name": f"隔离料{tag}", "variant": "M4", "quantity": 1,
+                        "reason_category": "purchase", "operator": "tester",
+                        "fuzzy": True, "warehouse_id": default_warehouse_id,
+                    })
+                    assert r_t_var.status_code == 200
+                    body_tv = r_t_var.json()
+                    assert body_tv["success"] is True
+                    assert body_tv["batch"]["variant"] == "M4"
+                    with eng.begin() as conn:
+                        conn.execute(_t_records.delete().where(_t_records.c.material_id == m_iso2))
                 finally:
                     with eng.begin() as conn:
                         conn.execute(_t_batches.delete().where(_t_batches.c.material_id == m_iso2))

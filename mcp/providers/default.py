@@ -1247,6 +1247,17 @@ class DefaultProvider(BaseProvider):
                 "message": f"查询统计数据失败: {e}",
             }
 
+    @staticmethod
+    def _is_valid_batch_hit(resp) -> bool:
+        """M-R20-01: 校验 /batches/by-no 成功响应包含有效 batch 对象与非空 batch_no。"""
+        if not isinstance(resp, dict) or resp.get("success") is not True:
+            return False
+        batch = resp.get("batch")
+        if not isinstance(batch, dict):
+            return False
+        bno = batch.get("batch_no")
+        return isinstance(bno, str) and bool(bno.strip())
+
     def query_batch(self, batch_no, _routing_fallback=False):
         raw_bn = batch_no.strip() if isinstance(batch_no, str) else batch_no
         # 首次查询严格使用字面批次号，避免 "A 1" 绕过自身直接命中 "A-1"
@@ -1256,7 +1267,13 @@ class DefaultProvider(BaseProvider):
         )
         if _routing_fallback:
             return resp
-        if isinstance(resp, dict) and resp.get("success"):
+        if isinstance(resp, dict) and resp.get("success") is True:
+            if not self._is_valid_batch_hit(resp):
+                return {
+                    "success": False,
+                    "error": "invalid_batch_response",
+                    "message": "批次查询响应格式异常，缺少有效批次信息",
+                }
             return resp
         # 仅在字面未命中（明确不存在）时做只读归一化回退，且仅当唯一命中时才返回
         if self._is_confirmed_not_found(resp):
@@ -1274,6 +1291,12 @@ class DefaultProvider(BaseProvider):
                     params={"batch_no": alt_bn, "include_exhausted": True},
                 )
                 if isinstance(alt_resp, dict) and alt_resp.get("success") is True:
+                    if not self._is_valid_batch_hit(alt_resp):
+                        return {
+                            "success": False,
+                            "error": "invalid_batch_response",
+                            "message": "备选批次查询响应格式异常，缺少有效批次信息",
+                        }
                     hits.append(alt_resp)
                 elif not self._is_confirmed_not_found(alt_resp):
                     # M-R19-03: 任一备选批次查询返回非确认不存在故障（如 504/超时）时，
