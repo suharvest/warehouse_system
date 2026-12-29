@@ -651,11 +651,13 @@ class SharedMCPRuntime:
                         self._emit(log_target, event_callback, 'protocol', f"RPC cloud->server {summary}")
                         if kind == 'request':
                             id_bytes = _measure_jsonrpc_id_bytes(request_id)
-                            if id_bytes is None or id_bytes > MAX_JSONRPC_ID_BYTES:
+                            # M-R26-02: 显式拒收 id=null 请求（MCP SDK 会将其解析成无响应 Notification，
+                            # 若记入 pending_requests[None] 将导致 60s 看门狗误断连）。
+                            if request_id is None or id_bytes is None or id_bytes > MAX_JSONRPC_ID_BYTES:
                                 err_frame = _bounded_error_frame(
                                     None,
                                     -32600,
-                                    f'Invalid Request: JSON-RPC id is invalid or exceeds {MAX_JSONRPC_ID_BYTES} bytes',
+                                    f'Invalid Request: JSON-RPC id is invalid, null, or exceeds {MAX_JSONRPC_ID_BYTES} bytes',
                                 )
                                 await websocket.send(err_frame)
                                 continue

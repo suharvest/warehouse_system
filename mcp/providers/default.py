@@ -1317,44 +1317,47 @@ class DefaultProvider(BaseProvider):
             return resp
         if _routing_fallback:
             return resp
+        # M-R26-01: 主批次查询若非确认领域级不存在（如 504 / 超时 / 非 JSON / 路由缺失 404），
+        # 立即返回原始故障，绝不继续回退备选批次或商品库存查询以掩盖网关故障。
+        if not self._is_confirmed_not_found(resp):
+            return resp
         # 仅在字面未命中（明确不存在）时做只读归一化回退，且仅当唯一命中时才返回
-        if self._is_confirmed_not_found(resp):
-            alt_candidates = []
-            for cand in (
-                _normalize_batch_no(raw_bn) if isinstance(raw_bn, str) else None,
-                _normalize_batch_no(normalize_query(raw_bn)) if isinstance(raw_bn, str) else None,
-            ):
-                if cand and cand != raw_bn and cand not in alt_candidates:
-                    alt_candidates.append(cand)
-            hits = []
-            for alt_bn in alt_candidates:
-                alt_resp = self.http_get(
-                    "/batches/by-no",
-                    params={"batch_no": alt_bn, "include_exhausted": True},
-                )
-                alt_bad = self._validate_batch_response(alt_resp)
-                if alt_bad is not None:
-                    return alt_bad
-                if self._is_valid_batch_hit(alt_resp):
-                    hits.append(alt_resp)
-                elif not self._is_confirmed_not_found(alt_resp):
-                    # M-R19-03: 任一备选批次查询返回非确认不存在故障（如 504/超时）时，
-                    # 绝不得将其静默丢弃并误判剩余命中唯一
-                    return {
-                        "success": False,
-                        "error": (alt_resp.get("error") if isinstance(alt_resp, dict) else None)
-                        or "batch_lookup_failed",
-                        "message": (alt_resp.get("message") if isinstance(alt_resp, dict) else None)
-                        or "备选批次查询失败，无法确认唯一批次，请稍后重试",
-                    }
-            if len(hits) == 1:
-                return hits[0]
-            if len(hits) > 1:
+        alt_candidates = []
+        for cand in (
+            _normalize_batch_no(raw_bn) if isinstance(raw_bn, str) else None,
+            _normalize_batch_no(normalize_query(raw_bn)) if isinstance(raw_bn, str) else None,
+        ):
+            if cand and cand != raw_bn and cand not in alt_candidates:
+                alt_candidates.append(cand)
+        hits = []
+        for alt_bn in alt_candidates:
+            alt_resp = self.http_get(
+                "/batches/by-no",
+                params={"batch_no": alt_bn, "include_exhausted": True},
+            )
+            alt_bad = self._validate_batch_response(alt_resp)
+            if alt_bad is not None:
+                return alt_bad
+            if self._is_valid_batch_hit(alt_resp):
+                hits.append(alt_resp)
+            elif not self._is_confirmed_not_found(alt_resp):
+                # M-R19-03: 任一备选批次查询返回非确认不存在故障（如 504/超时）时，
+                # 绝不得将其静默丢弃并误判剩余命中唯一
                 return {
                     "success": False,
-                    "error": "ambiguous_batch",
-                    "message": f"批次号 '{raw_bn}' 匹配到多个候选批次，请明确完整批次号",
+                    "error": (alt_resp.get("error") if isinstance(alt_resp, dict) else None)
+                    or "batch_lookup_failed",
+                    "message": (alt_resp.get("message") if isinstance(alt_resp, dict) else None)
+                    or "备选批次查询失败，无法确认唯一批次，请稍后重试",
                 }
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return {
+                "success": False,
+                "error": "ambiguous_batch",
+                "message": f"批次号 '{raw_bn}' 匹配到多个候选批次，请明确完整批次号",
+            }
         text = str(batch_no or "").strip()
         looks_like_product = bool(re.search(r"[\u4e00-\u9fff]", text)) or not _BATCH_NO_RE.fullmatch(
             _normalize_batch_no(text)

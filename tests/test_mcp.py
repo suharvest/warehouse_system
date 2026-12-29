@@ -3883,6 +3883,38 @@ class TestMCPDomainVocabulary:
                 assert wrapped_tls["ok"] is False and wrapped_tls["executed"] == "unknown"
                 assert "执行结果未知" in wrapped_tls["say"]
 
+            # B-R26-01: 写请求收到 HTTP 302（含畸形非 UTF-8 Location 头 /caf\xe9）时，
+            # 经过真实 requests.Session 重定向处理逻辑也必须因 allow_redirects=False 返回 executed="unknown"，
+            # 绝不自动跟随重定向或抛 UnicodeDecodeError 被误报未执行。
+            class _Redirect302Adapter(_req_exc.adapters.BaseAdapter):
+                def __init__(self):
+                    super().__init__()
+                    self.calls = 0
+
+                def send(self, request, **kwargs):
+                    self.calls += 1
+                    r = _req_exc.Response()
+                    r.status_code = 302
+                    r.url = request.url
+                    r.headers["Location"] = "/caf\xe9"
+                    r._content = b""
+                    return r
+
+                def close(self):
+                    pass
+
+            sess_302 = _req_exc.Session()
+            adp_302 = _Redirect302Adapter()
+            sess_302.mount("http://", adp_302)
+            bp_302 = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
+            with patch("providers.base.requests.post", side_effect=sess_302.post):
+                raw_302 = bp_302.stock_out("螺母", 1, "consume", "", "op", False)
+            assert adp_302.calls == 1
+            assert raw_302["success"] is False and raw_302.get("executed") == "unknown"
+            wrapped_302 = warehouse_mcp._wrap_response("stock_out", raw_302)
+            assert wrapped_302["ok"] is False and wrapped_302["executed"] == "unknown"
+            assert "执行结果未知" in wrapped_302["say"]
+
             # M-R13-02 / M-R14-02 / M-R14-03: 外部 ERP 词表 schema 漂移（非 list items、
             # 非布尔 success="false"、记录级改名 productName）必须返回结构化失败；
             # 合法空列表 [] 与全停用/异仓过滤仍正常返回成功空词表。
@@ -3947,6 +3979,18 @@ class TestMCPDomainVocabulary:
                 ], "total": 2}
             ).get_domain_vocabulary()
             assert with_surrogate["success"] is True and with_surrogate["terms"] == ["正常词条"]
+            # m-R26-01: 外部 ERP 返回 JSON float('inf')（如 1e400）的 quantity 或 total 时不抛 OverflowError
+            with_inf = _ExtVocabDriftProvider(
+                {
+                    "success": True,
+                    "items": [
+                        {"name": "溢出词条", "quantity": float("inf"), "tenant_id": "T1", "warehouse_id": "W1"},
+                        {"name": "正常词条", "quantity": 2, "tenant_id": "T1", "warehouse_id": "W1"},
+                    ],
+                    "total": float("inf"),
+                }
+            ).get_domain_vocabulary()
+            assert with_inf["success"] is True and set(with_inf["terms"]) == {"溢出词条", "正常词条"}
 
             # m-R15-01: DefaultProvider /materials/all 瞬态返回畸形 [{}] 绝不写入 30s 缓存，恢复后立刻成功
             transient_calls = {"n": 0}
@@ -4063,6 +4107,32 @@ class TestMCPDomainVocabulary:
             p_vb = _RoutedBatchMalformed200Provider(valid_batch_with_null_err)
             assert p_vb.query_batch("20250101-1")["success"] is True
             assert p_vb.query_stock("20250101-1")["success"] is True
+
+            # M-R26-01: 直接调用 query_batch("螺母") 时 /batches/by-no 返回 504/超时/非 JSON/通用 404，
+            # 必须立即返回原始故障，绝不得回退到 query_stock("螺母") 掩盖批次网关故障。
+            class _BatchDirectGwErrProvider(DefaultProvider):
+                def __init__(self, batch_err):
+                    super().__init__({})
+                    self._batch_err = batch_err
+
+                def http_get(self, path, params=None):
+                    if path == "/batches/by-no":
+                        return self._batch_err
+                    if path == "/materials/product-stats":
+                        return {"name": "螺母", "sku": "NM", "material_id": 1, "current_stock": 10, "unit": "个"}
+                    if path == "/fuzzy-match":
+                        c = {"name": "螺母", "entity_id": 1, "score": 100.0, "extra": {"canonical_name": "螺母", "sku": "NM"}}
+                        return {"confident": True, "best_match": c, "candidates": [c]}
+                    return {"batches": []}
+
+            for direct_gw_err in (
+                {"success": False, "status_code": 504, "error": "Gateway Timeout"},
+                {"success": False, "error": "backend_timeout", "message": "后端响应超时"},
+                {"success": False, "status_code": 502, "error": "invalid_json_response:html"},
+                {"success": False, "status_code": 404, "error": "Not Found"},
+            ):
+                r_direct = _BatchDirectGwErrProvider(direct_gw_err).query_batch("螺母")
+                assert r_direct["success"] is False and r_direct["error"] == direct_gw_err["error"]
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):

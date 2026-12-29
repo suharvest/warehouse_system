@@ -338,6 +338,7 @@ class BaseProvider(ABC):
             _U3InvalidHeader,
             _U3HeaderParsingError,
             http.client.HTTPException,
+            UnicodeDecodeError,
         )
         return any(isinstance(n, post_send_types) for n in nodes)
 
@@ -354,18 +355,28 @@ class BaseProvider(ABC):
         response = None
         try:
             headers = self.get_auth_headers()
-            # M-R18-01: 使用 stream=True 先确认收到响应头（got_response=True）再消费响应体，
-            # 从而把 TLS 建连握手失败（got_response=False）与响应体读取期 TLS/断连失败
-            # （got_response=True -> executed="unknown"）彻底解耦，并在 finally 中可靠关闭连接。
+            # M-R18-01 / B-R26-01: 使用 stream=True 先确认收到响应头再消费响应体，
+            # 并禁用自动重定向（allow_redirects=False）防止写请求在 3xx 跳转或畸形 Location 头
+            # 下重复提交或抛出 UnicodeDecodeError 被误判为未执行。
             response = requests.post(
                 f"{self.base_url}{endpoint}",
                 json=data,
                 headers=headers,
                 timeout=self.timeout,
                 stream=True,
+                allow_redirects=False,
             )
             status_code = response.status_code
             got_response = True
+            # B-R26-01: 写请求收到 3xx 重定向时无法证实原站是否已处理，保守标记 executed="unknown"
+            if 300 <= status_code < 400:
+                return {
+                    "success": False,
+                    "status_code": status_code,
+                    "executed": "unknown",
+                    "error": f"unexpected_redirect:{status_code}",
+                    "message": f"服务端或网关返回重定向 ({status_code})，写操作执行结果未知，请先到系统核对库存后再决定是否重试",
+                }
             try:
                 resp_data = response.json()
             except ValueError as e:
@@ -838,7 +849,7 @@ class BaseProvider(ABC):
                 raw_qty = item.get("current_stock")
             try:
                 qty = max(0, int(raw_qty or 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 qty = 0
             entry = stats.get(term)
             if entry is None:
@@ -976,7 +987,7 @@ class BaseProvider(ABC):
             return result
         try:
             reported_total = int(resp.get("total") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             reported_total = 0
         if (
             bool(resp.get("truncated"))

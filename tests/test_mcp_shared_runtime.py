@@ -608,6 +608,13 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         observed['surrogate_bytes'] = len(raw_surrogate_resp.encode('utf-8'))
         observed['surrogate_parsed'] = json.loads(raw_surrogate_resp)
 
+        # M-R26-02: 显式 id=null 的请求不得记入 pending_requests，须直接回 -32600 且后续合法请求仍正常响应
+        await websocket.send(json.dumps({
+            'jsonrpc': '2.0', 'id': None, 'method': 'tools/list',
+        }))
+        raw_null_id_resp = await websocket.recv()
+        observed['null_id_parsed'] = json.loads(raw_null_id_resp)
+
         # 会话仍存活：紧接着发一条合法请求必须正常响应
         await websocket.send(json.dumps({
             'jsonrpc': '2.0', 'id': 199, 'method': 'tools/call',
@@ -647,6 +654,8 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         assert observed['surrogate_bytes'] <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
         assert observed['surrogate_parsed']['id'] is None
         assert observed['surrogate_parsed']['error']['code'] == -32600
+        assert observed['null_id_parsed']['id'] is None
+        assert observed['null_id_parsed']['error']['code'] == -32600
         assert observed['post_surrogate_ok']['id'] == 199
         assert json.loads(observed['post_surrogate_ok']['result']['content'][0]['text'])['ok'] is True
 
