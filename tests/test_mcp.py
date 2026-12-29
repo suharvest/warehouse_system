@@ -3883,37 +3883,39 @@ class TestMCPDomainVocabulary:
                 assert wrapped_tls["ok"] is False and wrapped_tls["executed"] == "unknown"
                 assert "执行结果未知" in wrapped_tls["say"]
 
-            # B-R26-01: 写请求收到 HTTP 302（含畸形非 UTF-8 Location 头 /caf\xe9）时，
-            # 经过真实 requests.Session 重定向处理逻辑也必须因 allow_redirects=False 返回 executed="unknown"，
-            # 绝不自动跟随重定向或抛 UnicodeDecodeError 被误报未执行。
+            # B-R26-01 / B-R27-01: 写请求收到 HTTP 302（含畸形非 UTF-8 Location 头 /caf\xe9
+            # 或畸形 IPv6 重定向 URL http://[::1 触发 ValueError: Invalid IPv6 URL）时，
+            # 经过真实 requests.Session 重定向准备逻辑均必须返回 executed="unknown"。
             class _Redirect302Adapter(_req_exc.adapters.BaseAdapter):
-                def __init__(self):
+                def __init__(self, location: str):
                     super().__init__()
                     self.calls = 0
+                    self._location = location
 
                 def send(self, request, **kwargs):
                     self.calls += 1
                     r = _req_exc.Response()
                     r.status_code = 302
                     r.url = request.url
-                    r.headers["Location"] = "/caf\xe9"
+                    r.headers["Location"] = self._location
                     r._content = b""
                     return r
 
                 def close(self):
                     pass
 
-            sess_302 = _req_exc.Session()
-            adp_302 = _Redirect302Adapter()
-            sess_302.mount("http://", adp_302)
-            bp_302 = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
-            with patch("providers.base.requests.post", side_effect=sess_302.post):
-                raw_302 = bp_302.stock_out("螺母", 1, "consume", "", "op", False)
-            assert adp_302.calls == 1
-            assert raw_302["success"] is False and raw_302.get("executed") == "unknown"
-            wrapped_302 = warehouse_mcp._wrap_response("stock_out", raw_302)
-            assert wrapped_302["ok"] is False and wrapped_302["executed"] == "unknown"
-            assert "执行结果未知" in wrapped_302["say"]
+            for bad_loc in ("/caf\xe9", "/ok", "http://[::1"):
+                sess_302 = _req_exc.Session()
+                adp_302 = _Redirect302Adapter(bad_loc)
+                sess_302.mount("http://", adp_302)
+                bp_302 = DefaultProvider({"api_base_url": "http://127.0.0.1:1"})
+                with patch("providers.base.requests.post", side_effect=sess_302.post):
+                    raw_302 = bp_302.stock_out("螺母", 1, "consume", "", "op", False)
+                assert adp_302.calls == 1
+                assert raw_302["success"] is False and raw_302.get("executed") == "unknown"
+                wrapped_302 = warehouse_mcp._wrap_response("stock_out", raw_302)
+                assert wrapped_302["ok"] is False and wrapped_302["executed"] == "unknown"
+                assert "执行结果未知" in wrapped_302["say"]
 
             # M-R13-02 / M-R14-02 / M-R14-03: 外部 ERP 词表 schema 漂移（非 list items、
             # 非布尔 success="false"、记录级改名 productName）必须返回结构化失败；

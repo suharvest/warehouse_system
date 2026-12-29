@@ -353,11 +353,20 @@ class BaseProvider(ABC):
         got_response = False
         status_code = None
         response = None
+
+        def _on_response(resp_obj, *_a, **_kw):
+            # B-R27-01: requests 在 resolve_redirects / Response._next 构造成形前即派发 response hook；
+            # 提前记录已收到服务端响应对象与状态码，确保任何重定向头解析异常（如 Invalid IPv6 URL）
+            # 都能准确识别为发包后异常（executed="unknown"）并在 finally 中可靠关闭连接。
+            nonlocal got_response, status_code, response
+            got_response = True
+            status_code = getattr(resp_obj, "status_code", None)
+            response = resp_obj
+
         try:
             headers = self.get_auth_headers()
-            # M-R18-01 / B-R26-01: 使用 stream=True 先确认收到响应头再消费响应体，
-            # 并禁用自动重定向（allow_redirects=False）防止写请求在 3xx 跳转或畸形 Location 头
-            # 下重复提交或抛出 UnicodeDecodeError 被误判为未执行。
+            # M-R18-01 / B-R26-01 / B-R27-01: 使用 stream=True + allow_redirects=False + response hook，
+            # 在任何响应体消费与重定向 URL 解析之前记录响应到达，彻底隔离发包前/发包后异常。
             response = requests.post(
                 f"{self.base_url}{endpoint}",
                 json=data,
@@ -365,6 +374,7 @@ class BaseProvider(ABC):
                 timeout=self.timeout,
                 stream=True,
                 allow_redirects=False,
+                hooks={"response": _on_response},
             )
             status_code = response.status_code
             got_response = True
@@ -437,7 +447,7 @@ class BaseProvider(ABC):
             # 一律标记 executed="unknown"；建连超时与 TLS 握手失败保持 backend_unreachable。
             if (
                 got_response
-                and (status_code is None or 200 <= status_code < 300 or status_code == 408 or status_code >= 500)
+                and (status_code is None or 200 <= status_code < 400 or status_code == 408 or status_code >= 500)
             ) or self._is_post_send_response_error(e):
                 err_resp = dict(err_resp)
                 err_resp["executed"] = "unknown"
@@ -449,10 +459,11 @@ class BaseProvider(ABC):
                 "error": str(e),
                 "message": f"API 请求失败: {e}",
             }
-            # M-R16-01 / M-R18-01 / M-R19-01: 发包后响应头解析失败或读体期异常均须标 executed="unknown"
+            # M-R16-01 / M-R18-01 / M-R19-01 / B-R27-01: 发包后响应头解析、重定向 URL 解析
+            # 或读体期异常均须标 executed="unknown"
             if (
                 got_response
-                and (status_code is None or 200 <= status_code < 300 or status_code == 408 or status_code >= 500)
+                and (status_code is None or 200 <= status_code < 400 or status_code == 408 or status_code >= 500)
             ) or self._is_post_send_response_error(e):
                 err_resp["executed"] = "unknown"
                 err_resp["message"] = f"响应解析或读取异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
