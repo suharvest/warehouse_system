@@ -13,7 +13,7 @@ from collections import OrderedDict
 
 from rapidfuzz import fuzz
 from pypinyin import lazy_pinyin, Style
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, or_
 
 from db import get_engine
 from metadata import materials, contacts, users, batches
@@ -164,6 +164,15 @@ class FuzzyMatcher:
                         materials.c.is_disabled == 0,
                         batches.c.variant.isnot(None),
                         batches.c.variant != "",
+                        # B-R19-02: 仅索引与物料主表同租户、同仓库的批次变体，防异仓变体污染本地仓库索引
+                        or_(
+                            materials.c.tenant_id.is_(None),
+                            batches.c.tenant_id == materials.c.tenant_id,
+                        ),
+                        or_(
+                            materials.c.warehouse_id.is_(None),
+                            batches.c.warehouse_id == materials.c.warehouse_id,
+                        ),
                     )
                 ).distinct()
                 variant_rows = conn.execute(variant_stmt).fetchall()

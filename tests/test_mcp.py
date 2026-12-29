@@ -3723,10 +3723,13 @@ class TestMCPDomainVocabulary:
                 _FakeResp(None, status_code=200),
                 _FakeResp({}, status_code=200),
                 _FakeResp({"success": "false"}, status_code=200),
-                # M-R13-01: 网关 502/503/504（无论 HTML 非 JSON 或 JSON）均不得误报"未执行"
+                # M-R13-01 / M-R19-02: 任意 5xx（含 502/504/524 等）与 408 无论 HTML 或 JSON 均须标 executed="unknown"
                 _FakeResp(None, raise_val=True, status_code=504),
                 _FakeResp({"detail": "Gateway Timeout"}, status_code=504),
                 _FakeResp({"detail": "Bad Gateway"}, status_code=502),
+                _FakeResp(None, raise_val=True, status_code=524),
+                _FakeResp({"detail": "Origin Timeout"}, status_code=524),
+                _FakeResp({"detail": "Request Timeout"}, status_code=408),
             ):
                 with patch("providers.base.requests.post", return_value=resp_obj):
                     for op_name, call_fn in (
@@ -3778,6 +3781,10 @@ class TestMCPDomainVocabulary:
                     _Urllib3InvalidHeader("Content-Length contained multiple unmatching values (16, 17)")
                 )},
                 {"side_effect": _Urllib3InvalidHeader("Content-Length contained multiple unmatching values (16, 17)")},
+                # M-R19-01: 响应头阶段的 TLS 记录解密失败（非握手错误，requests.post 未返回前抛出）仍须标 executed="unknown"
+                {"side_effect": _req_exc.exceptions.SSLError(
+                    _Urllib3MaxRetryError(None, "/api/materials/stock-out", reason=Exception("DECRYPTION_FAILED_OR_BAD_RECORD_MAC"))
+                )},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ConnectionError("body drop"))},
                 {"return_value": _InterruptedBodyResp(_req_exc.exceptions.ReadTimeout("body timeout"))},
             ):
@@ -3956,6 +3963,24 @@ class TestMCPDomainVocabulary:
             r_rec_t = tvp.get_domain_vocabulary()
             assert r_rec_t["success"] is True and r_rec_t["terms"] == ["恢复词条"]
             assert transient_calls["n"] == 2
+
+            # M-R19-03: query_batch 备选批次之一返回 504 故障、另一备选命中时，绝不得忽略故障并误判唯一命中
+            class _BatchAlt504Provider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    bn = (params or {}).get("batch_no")
+                    if bn == "b一二三":
+                        return {"success": False, "status_code": 404, "error": "批次不存在"}
+                    if bn == "B一二三":
+                        return {"success": False, "status_code": 504, "error": "Gateway Timeout"}
+                    if bn == "B123":
+                        return {"success": True, "batch": {"batch_no": "B123", "material_name": "螺母", "quantity": 5}}
+                    return {"success": False, "status_code": 404, "error": "批次不存在"}
+
+            qb_res = _BatchAlt504Provider().query_batch("b一二三")
+            assert qb_res["success"] is False and qb_res["error"] == "Gateway Timeout"
 
             # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
             class _NullableExtraProvider(DefaultProvider):

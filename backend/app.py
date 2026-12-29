@@ -5227,23 +5227,76 @@ async def stock_in(
     material_id = row.id
     unit = row.unit
 
-    # variant 归一：material 已存在且带 variant（含组合索引推导出的 resolved_variant）时，
-    # 统一在当前物料/仓库作用域内做规格校验，防止 M4/M四 同分碰撞或误选错误变体。
+    # variant 归一（B-R19-01 / B-R19-02）：
+    # 1) 先查当前租户 + 当前仓库下该物料的全部历史规格（含已耗尽批次），避免补货已耗尽规格
+    #    （如 M4）时被仅查活跃批次的 resolve_variant_in_scope 静默覆盖成另一活跃规格（如 M40）；
+    # 2) 若 resolved_variant 来自模糊组合索引而非显式 request.variant，必须核验其属于本仓历史规格，
+    #    防止异仓变体泄漏到当前仓库入库。
     candidate_variant = request.variant or resolved_variant
     effective_variant = normalized_variant or candidate_variant
     if candidate_variant and not normalized_variant:
-        vres = get_fuzzy_matcher().resolve_variant_in_scope(
-            material_id, wh_id, candidate_variant)
-        if vres['confident'] and vres['best_match']:
-            effective_variant = vres['best_match']['name']
-        elif vres['candidates'] and not request.allow_new_variant:
-            v_names = [c['name'] for c in vres['candidates'][:5]]
+        hist_preds = [
+            _t_batches.c.material_id == material_id,
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if current_user.tenant_id is not None:
+            hist_preds.append(_t_batches.c.tenant_id == current_user.tenant_id)
+        if wh_id is not None:
+            hist_preds.append(_t_batches.c.warehouse_id == wh_id)
+        with get_engine().connect() as sa_conn:
+            hist_variants = sorted({
+                r.variant
+                for r in sa_conn.execute(
+                    select(_t_batches.c.variant).where(and_(*hist_preds)).distinct()
+                ).fetchall()
+                if r.variant
+            })
+
+        if resolved_variant and not request.variant and resolved_variant not in hist_variants:
             return StockInResponse(
-                success=False, error="variant_ambiguous",
-                message=f"库里已有相近规格：{'、'.join(v_names)}。"
-                        f"你要的是其中一个，还是新建规格 '{candidate_variant}'？",
-                candidates=vres['candidates'],
+                success=False,
+                error="variant_ambiguous",
+                message=f"当前仓库未找到规格 '{resolved_variant}'，请明确规格后再入库",
+                candidates=[],
             )
+
+        cand_norm = normalize_for_match(candidate_variant)
+        hist_norm_matches = [
+            v for v in hist_variants if cand_norm and normalize_for_match(v) == cand_norm
+        ]
+        if len(hist_norm_matches) > 1 and not request.variant:
+            return StockInResponse(
+                success=False,
+                error="variant_ambiguous",
+                message=f"库里已有多个规范化等价规格：{'、'.join(hist_norm_matches)}，请明确具体规格",
+                candidates=[
+                    {
+                        "name": v,
+                        "score": 100.0,
+                        "entity_type": "variant",
+                        "entity_id": None,
+                        "extra": {"variant": v},
+                    }
+                    for v in hist_norm_matches[:5]
+                ],
+            )
+        if candidate_variant in hist_variants:
+            # 精确命中本仓授权历史规格（含已耗尽补货场景），直接保留，不被其他活跃规格替换
+            effective_variant = candidate_variant
+        else:
+            vres = get_fuzzy_matcher().resolve_variant_in_scope(
+                material_id, wh_id, candidate_variant)
+            if vres['confident'] and vres['best_match']:
+                effective_variant = vres['best_match']['name']
+            elif vres['candidates'] and not request.allow_new_variant:
+                v_names = [c['name'] for c in vres['candidates'][:5]]
+                return StockInResponse(
+                    success=False, error="variant_ambiguous",
+                    message=f"库里已有相近规格：{'、'.join(v_names)}。"
+                            f"你要的是其中一个，还是新建规格 '{candidate_variant}'？",
+                    candidates=vres['candidates'],
+                )
 
     record_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
     effective_tz = request_tz if isinstance(request_tz, tzinfo) else resolve_timezone()

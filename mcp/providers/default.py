@@ -786,12 +786,12 @@ class DefaultProvider(BaseProvider):
         if resp.get("executed") == "unknown":
             return resp
         sc = resp.get("status_code")
-        if isinstance(sc, int) and sc in (502, 503, 504):
+        if isinstance(sc, int) and (sc == 408 or sc >= 500):
             out = dict(resp)
             out["success"] = False
             out["executed"] = "unknown"
             out["message"] = (
-                f"网关返回 {sc}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+                f"服务端或网关返回 {sc}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
             )
             return out
         if isinstance(sc, int) and sc >= 400:
@@ -1273,8 +1273,18 @@ class DefaultProvider(BaseProvider):
                     "/batches/by-no",
                     params={"batch_no": alt_bn, "include_exhausted": True},
                 )
-                if isinstance(alt_resp, dict) and alt_resp.get("success"):
+                if isinstance(alt_resp, dict) and alt_resp.get("success") is True:
                     hits.append(alt_resp)
+                elif not self._is_confirmed_not_found(alt_resp):
+                    # M-R19-03: 任一备选批次查询返回非确认不存在故障（如 504/超时）时，
+                    # 绝不得将其静默丢弃并误判剩余命中唯一
+                    return {
+                        "success": False,
+                        "error": (alt_resp.get("error") if isinstance(alt_resp, dict) else None)
+                        or "batch_lookup_failed",
+                        "message": (alt_resp.get("message") if isinstance(alt_resp, dict) else None)
+                        or "备选批次查询失败，无法确认唯一批次，请稍后重试",
+                    }
             if len(hits) == 1:
                 return hits[0]
             if len(hits) > 1:

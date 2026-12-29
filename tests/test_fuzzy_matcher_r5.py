@@ -885,6 +885,66 @@ class TestSpokenSpecFuzzyResolution:
                 assert [r.id for r in rows_iso] == [m_iso1]
                 assert has_conf_iso is False
 
+                # B-R19-02: 异仓批次变体绝不得进入本仓 FuzzyMatcher 组合索引，也不得引导本仓模糊入库写入异仓规格
+                r_f_match = get_fuzzy_matcher().resolve(
+                    f"隔离料{tag} M4", entity_type="material",
+                    tenant_id=1, warehouse_id=default_warehouse_id,
+                )
+                assert not (
+                    r_f_match.get("best_match")
+                    and (r_f_match["best_match"].get("extra") or {}).get("variant") == "M4"
+                )
+                r_foreign = admin_client.post("/api/materials/stock-in", json={
+                    "product_name": f"隔离料{tag} M4", "quantity": 1, "reason_category": "purchase",
+                    "operator": "tester", "fuzzy": True, "warehouse_id": default_warehouse_id,
+                })
+                assert r_foreign.status_code == 200
+                body_foreign = r_foreign.json()
+                if body_foreign.get("success"):
+                    assert (body_foreign.get("batch") or {}).get("variant") != "M4"
+                    with eng.begin() as conn:
+                        conn.execute(_t_records.delete().where(_t_records.c.material_id.in_([m_iso1, m_iso2])))
+                        conn.execute(_t_batches.delete().where(
+                            sa.and_(_t_batches.c.material_id.in_([m_iso1, m_iso2]), _t_batches.c.warehouse_id == default_warehouse_id)
+                        ))
+
+                # B-R19-01: 补货已耗尽规格 M4（同时存在活跃规格 M40）时，模糊入库 '补货螺栓 M Four'
+                # 必须保留授权历史规格 M4，绝不得被仅查活跃批次的 resolve_variant_in_scope 静默改写成 M40。
+                m_rep = None
+                try:
+                    with eng.begin() as conn:
+                        m_rep = conn.execute(_t_materials.insert().values(
+                            name=f"补货螺栓{tag}", sku=f"REP-{tag}", category="T", quantity=0,
+                            unit="个", safe_stock=0, location="",
+                            warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+                        )).inserted_primary_key[0]
+                        conn.execute(_t_batches.insert().values(
+                            batch_no=f"BREP-M4-{tag}", material_id=m_rep, variant="M4",
+                            quantity=0, initial_quantity=5, is_exhausted=1,
+                            warehouse_id=default_warehouse_id, location="P1", tenant_id=1,
+                        ))
+                        conn.execute(_t_batches.insert().values(
+                            batch_no=f"BREP-M40-{tag}", material_id=m_rep, variant="M40",
+                            quantity=10, initial_quantity=10, is_exhausted=0,
+                            warehouse_id=default_warehouse_id, location="P2", tenant_id=1,
+                        ))
+                    get_fuzzy_matcher().invalidate_cache(entity_type="material")
+                    r_rep = admin_client.post("/api/materials/stock-in", json={
+                        "product_name": f"补货螺栓{tag} M Four", "quantity": 4, "reason_category": "purchase",
+                        "operator": "tester", "fuzzy": True, "warehouse_id": default_warehouse_id,
+                    })
+                    assert r_rep.status_code == 200
+                    body_rep = r_rep.json()
+                    assert body_rep["success"] is True
+                    assert body_rep["batch"]["variant"] == "M4"
+                finally:
+                    if m_rep is not None:
+                        with eng.begin() as conn:
+                            conn.execute(_t_records.delete().where(_t_records.c.material_id == m_rep))
+                            conn.execute(_t_batches.delete().where(_t_batches.c.material_id == m_rep))
+                            conn.execute(_t_materials.delete().where(_t_materials.c.id == m_rep))
+                        get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
                 # M-R12-03: _find_same_material_variant_conflicts 同样按 tenant_id 隔离，
                 # 跨租户批次变体绝不得污染当前租户的同料规格冲突检测。
                 from metadata import tenants as _t_tenants

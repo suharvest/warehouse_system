@@ -227,16 +227,47 @@ class BaseProvider(ABC):
             }
 
     @staticmethod
-    def _is_post_send_response_error(exc: BaseException) -> bool:
-        """M-R14-01 / M-R15-01 / M-R16-01 / m-R16-01: 区分建连前失败与发包后响应/解析失败。
+    def _is_confirmed_tls_handshake_error(exc: BaseException) -> bool:
+        """M-R19-01: 仅当异常明确表明 TLS 握手/证书校验失败（发包前）时返回 True；
+        发包后响应头/响应体阶段的 TLS 记录异常（如 DECRYPTION_FAILED_OR_BAD_RECORD_MAC /
+        SSLEOFError）返回 False，保守按 executed="unknown" 处理。"""
+        import ssl
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        reason = str(getattr(exc, "reason", "") or "").upper()
+        msg = str(exc or "").upper()
+        handshake_tokens = (
+            "CERTIFICATE_VERIFY_FAILED",
+            "HANDSHAKE_FAILURE",
+            "WRONG_VERSION_NUMBER",
+            "UNKNOWN_PROTOCOL",
+            "UNSUPPORTED_PROTOCOL",
+            "NO_SHARED_CIPHER",
+            "ALERT_PROTOCOL_VERSION",
+            "ALERT_UNRECOGNIZED_NAME",
+            "ALERT_HANDSHAKE_FAILURE",
+            "ALERT_BAD_CERTIFICATE",
+            "ALERT_UNKNOWN_CA",
+            "HOSTNAME_MISMATCH",
+            "TLS HANDSHAKE FAILED",
+            "SSL HANDSHAKE",
+        )
+        return any(tok in reason or tok in msg for tok in handshake_tokens)
 
-        - 先判定建连前错误（ConnectTimeout / ConnectTimeoutError / NewConnectionError /
-          NameResolutionError / SSLError / 客户端 InvalidURL 等）：请求未发出，返回 False；
-        - 再判定发包后的响应读取与响应头解析失败（ReadTimeoutError / ProtocolError /
+    @classmethod
+    def _is_post_send_response_error(cls, exc: BaseException) -> bool:
+        """M-R14-01 / M-R15-01 / M-R16-01 / M-R17-01 / M-R19-01 / m-R16-01:
+        区分确认发包前失败与发包后响应/解析失败。
+
+        - 先判定确认建连/发包前错误（ConnectTimeout / NewConnectionError / NameResolutionError /
+          ConnectionRefusedError / 客户端 URL 错误 / 确认 TLS 握手失败）：请求未发出，返回 False；
+        - 再判定发包后的响应读取、响应头解析及非握手 TLS 异常（ReadTimeoutError / ProtocolError /
           DecodeError / ResponseError / urllib3 InvalidHeader / HeaderParsingError /
-          http.client.HTTPException / ChunkedEncodingError / ContentDecodingError）：返回 True。
+          http.client.HTTPException / ChunkedEncodingError / ContentDecodingError /
+          非握手 ssl.SSLError）：返回 True。
         """
         import http.client
+        import ssl
         from urllib3.exceptions import (
             ConnectTimeoutError as _U3ConnectTimeout,
             DecodeError as _U3DecodeError,
@@ -272,18 +303,26 @@ class BaseProvider(ABC):
 
         pre_send_types = (
             requests.exceptions.ConnectTimeout,
-            requests.exceptions.SSLError,
             requests.exceptions.InvalidURL,
             requests.exceptions.MissingSchema,
             requests.exceptions.InvalidSchema,
             _U3ConnectTimeout,
             _U3NewConnectionError,
             _U3NameResolutionError,
-            _U3SSLError,
             ConnectionRefusedError,
         )
         if any(isinstance(n, pre_send_types) for n in nodes):
             return False
+
+        # M-R19-01: SSL 异常细分为「确认握手/证书校验失败 -> False」vs「其他/响应阶段 TLS 失败 -> True」
+        ssl_nodes = [
+            n for n in nodes
+            if isinstance(n, (requests.exceptions.SSLError, _U3SSLError, ssl.SSLError))
+        ]
+        if ssl_nodes:
+            if any(cls._is_confirmed_tls_handshake_error(n) for n in ssl_nodes):
+                return False
+            return True
 
         # 注意：requests.exceptions.InvalidHeader 既可由客户端出站非法头触发（不包裹 urllib3 异常，
         # 不命中 post_send_types → 返回 False），也可由 requests.HTTPAdapter 包装服务端畸形响应头
@@ -336,9 +375,9 @@ class BaseProvider(ABC):
                     "error": f"invalid_json_response:{e}",
                     "message": f"API 返回非 JSON 响应 ({status_code})",
                 }
-                # M-R11-02 / M-R13-01: 写请求收到 2xx 非 JSON 或 502/503/504 网关异常时，
-                # 无法证实未执行，必须标记 executed="unknown" 防止调用方误播报"未扣库"并重复重试。
-                if 200 <= status_code < 300 or status_code in (502, 503, 504):
+                # M-R11-02 / M-R13-01 / M-R19-02: 写请求收到 2xx 非 JSON、408 或任意 5xx（含 500/502/503/504/524 等）
+                # 均无法证实未执行，必须标记 executed="unknown" 防止调用方误播报"未扣库"并重复重试。
+                if 200 <= status_code < 300 or status_code == 408 or status_code >= 500:
                     err_resp["executed"] = "unknown"
                     err_resp["message"] = (
                         f"API 返回 {status_code} 且无法确认执行结果，请先到系统核对库存后再决定是否重试"
@@ -353,10 +392,10 @@ class BaseProvider(ABC):
                     "detail": resp_data.get("detail") if isinstance(resp_data, dict) else None,
                     "message": f"API 返回错误 ({status_code})",
                 }
-                if status_code in (502, 503, 504):
+                if status_code == 408 or status_code >= 500:
                     err_resp["executed"] = "unknown"
                     err_resp["message"] = (
-                        f"网关返回 {status_code}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
+                        f"服务端或网关返回 {status_code}，写操作执行结果未知，请先到系统核对库存后再决定是否重试"
                     )
                 return err_resp
             # M-R12-02: 2xx 响应体若非 JSON 对象（如 null/list/str），无法确认写操作是否执行
@@ -387,7 +426,7 @@ class BaseProvider(ABC):
             # 一律标记 executed="unknown"；建连超时与 TLS 握手失败保持 backend_unreachable。
             if (
                 got_response
-                and (status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504))
+                and (status_code is None or 200 <= status_code < 300 or status_code == 408 or status_code >= 500)
             ) or self._is_post_send_response_error(e):
                 err_resp = dict(err_resp)
                 err_resp["executed"] = "unknown"
@@ -399,10 +438,10 @@ class BaseProvider(ABC):
                 "error": str(e),
                 "message": f"API 请求失败: {e}",
             }
-            # M-R16-01 / M-R18-01: 发包后响应头解析失败或读体期异常（含 ssl.SSLError）均须标 executed="unknown"
+            # M-R16-01 / M-R18-01 / M-R19-01: 发包后响应头解析失败或读体期异常均须标 executed="unknown"
             if (
                 got_response
-                and (status_code is None or 200 <= status_code < 300 or status_code in (502, 503, 504))
+                and (status_code is None or 200 <= status_code < 300 or status_code == 408 or status_code >= 500)
             ) or self._is_post_send_response_error(e):
                 err_resp["executed"] = "unknown"
                 err_resp["message"] = f"响应解析或读取异常 ({e})，写操作执行结果未知，请先到系统核对库存后再决定是否重试"

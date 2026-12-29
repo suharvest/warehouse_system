@@ -56,20 +56,38 @@ def _dump_compact(obj: dict) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
 
 
+def _measure_jsonrpc_id_bytes(request_id) -> int | None:
+    """M-R19-04: 校验 JSON-RPC id 类型与 UTF-8 可编码性（拒收孤立代理项如 \\ud800），返回字节数或 None。"""
+    if request_id is None:
+        return 4
+    if isinstance(request_id, bool) or not isinstance(request_id, (str, int)):
+        return None
+    try:
+        return len(json.dumps(request_id, ensure_ascii=False).encode('utf-8'))
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None
+
+
+def _safe_jsonrpc_id(request_id):
+    id_bytes = _measure_jsonrpc_id_bytes(request_id)
+    return request_id if (id_bytes is not None and id_bytes <= MAX_JSONRPC_ID_BYTES) else None
+
+
 def _bounded_error_frame(request_id, code: int, message: str, max_bytes: int = MAX_WS_FRAME_BYTES) -> str:
     """Emit a JSON-RPC error frame guaranteed <= max_bytes.
 
-    Preserves ``request_id`` whenever it fits within ``MAX_JSONRPC_ID_BYTES``;
+    Preserves ``request_id`` whenever it is valid UTF-8 and fits within ``MAX_JSONRPC_ID_BYTES``;
     falls back to ``id: null`` (RFC/JSON-RPC invalid-request correlation) when
-    the caller sent a pathologically huge request ID.
+    the caller sent an invalid, non-encodable, or pathologically huge request ID.
     """
-    safe_id = request_id
-    if len(json.dumps(request_id, ensure_ascii=False).encode('utf-8')) > MAX_JSONRPC_ID_BYTES:
-        safe_id = None
+    safe_id = _safe_jsonrpc_id(request_id)
     msg = str(message or '请求或响应超出大小上限')[:200]
-    frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': code, 'message': msg}})
-    if len(frame.encode('utf-8')) <= max_bytes:
-        return frame
+    try:
+        frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': code, 'message': msg}})
+        if len(frame.encode('utf-8')) <= max_bytes:
+            return frame
+    except UnicodeEncodeError:
+        pass
     return _dump_compact({'jsonrpc': '2.0', 'id': None, 'error': {'code': code, 'message': 'Frame size limit exceeded'}})
 
 
@@ -188,7 +206,7 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             'data': compact_data,
             'awaiting_confirm': None,
         }
-        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        safe_id = _safe_jsonrpc_id(req_id)
         for include_sc in (True, False):
             ack_result = {
                 'content': [{'type': 'text', 'text': _dump_compact(minimal_ack)}],
@@ -230,7 +248,7 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
     # Case 3a-unknown (M-R12-04): Oversized unknown-execution write acknowledgement (executed='unknown').
     # NEVER downgrade to -32002 (which would mislead the caller into retrying an uncertain write).
     if isinstance(payload_obj, dict) and payload_obj.get('executed') == 'unknown':
-        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        safe_id = _safe_jsonrpc_id(req_id)
         raw_notice = str(payload_obj.get('notice') or '')
         compact_notice = (
             raw_notice[:160] + ('…' if len(raw_notice) > 160 else '')
@@ -285,7 +303,7 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
         and payload_obj.get('say_kind') == 'ask'
         and payload_obj.get('executed') is False
     ):
-        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        safe_id = _safe_jsonrpc_id(req_id)
         raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
         raw_cands = raw_data.get('candidates') if isinstance(raw_data.get('candidates'), list) else []
         compact_cands = []
@@ -361,7 +379,7 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
         and payload_obj.get('executed') is False
         and payload_obj.get('say_kind') == 'tell'
     ):
-        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        safe_id = _safe_jsonrpc_id(req_id)
         raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
         raw_say = str(payload_obj.get('say') or '')
         compact_say = (raw_say[:240] + '…') if len(raw_say) > 240 else raw_say
@@ -632,12 +650,12 @@ class SharedMCPRuntime:
                         protocol_trace['last_cloud'] = summary
                         self._emit(log_target, event_callback, 'protocol', f"RPC cloud->server {summary}")
                         if kind == 'request':
-                            id_bytes = len(json.dumps(request_id, ensure_ascii=False).encode('utf-8'))
-                            if id_bytes > MAX_JSONRPC_ID_BYTES:
+                            id_bytes = _measure_jsonrpc_id_bytes(request_id)
+                            if id_bytes is None or id_bytes > MAX_JSONRPC_ID_BYTES:
                                 err_frame = _bounded_error_frame(
-                                    request_id,
+                                    None,
                                     -32600,
-                                    f'Invalid Request: JSON-RPC id exceeds {MAX_JSONRPC_ID_BYTES} bytes',
+                                    f'Invalid Request: JSON-RPC id is invalid or exceeds {MAX_JSONRPC_ID_BYTES} bytes',
                                 )
                                 await websocket.send(err_frame)
                                 continue
