@@ -4986,17 +4986,15 @@ def _lookup_material_exact_with_itn_conflict(
             continue
         r_name = getattr(r, "name", "") or ""
         r_sku = getattr(r, "sku", "") or ""
-        r_name_norm = normalize_for_match(r_name)
-        r_sku_norm = normalize_for_match(r_sku)
-        hit = (bool(r_name_norm) and r_name_norm in target_norms) or (
-            bool(r_sku_norm) and r_sku_norm in target_norms
-        )
-        if not hit and r_name:
+        # 权威核验全部 5 类 FuzzyMatcher 索引形式（name / sku / sku+name / name+sku / name+variant）
+        cand_forms = [r_name, r_sku]
+        if r_sku and r_sku != r_name and r_name:
+            cand_forms.append(f"{r_sku} {r_name}")
+            cand_forms.append(f"{r_name} {r_sku}")
+        if r_name:
             for v in variants_by_mid.get(r.id, ()):
-                if normalize_for_match(f"{r_name} {v}") in target_norms:
-                    hit = True
-                    break
-        if hit:
+                cand_forms.append(f"{r_name} {v}")
+        if any(normalize_for_match(form) in target_norms for form in cand_forms if form):
             seen_ids.add(r.id)
             merged.append(r)
             has_conflict = True

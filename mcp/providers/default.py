@@ -18,7 +18,7 @@ from datetime import datetime, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .base import BaseProvider
-from .normalize import apply_synonyms, normalize_query
+from .normalize import apply_synonyms, get_synonyms, normalize_query
 
 # DefaultProvider 领域词表短 TTL 缓存（按 (tenant_id, warehouse_id) 分桶，实例级隔离）。
 _VOCAB_CACHE_TTL_SEC = 30.0
@@ -242,8 +242,7 @@ class DefaultProvider(BaseProvider):
 
             syn_hit_conflict = False
             if check_synonym:
-                syn_name = apply_synonyms(lookup_name)
-                if syn_name and syn_name != lookup_name:
+                for syn_name in self._synonym_variants(lookup_name):
                     syn_data = self.http_get("/materials/product-stats", params={"name": syn_name})
                     if isinstance(syn_data, dict) and "error" not in syn_data:
                         syn_mid = syn_data.get("material_id")
@@ -268,7 +267,7 @@ class DefaultProvider(BaseProvider):
                             "error": syn_data.get("error", "lookup_failed"),
                             "message": syn_data.get("message") or "同音词冲突校验失败，已中止查询",
                         }
-                    # M-R5-01: 即使同音词未精确命中 product-stats，也须检查同音词经 ITN/模糊的强命中冲突
+                    # M-R5-01 / B-R6-02: 即使同音词未精确命中 product-stats，也须检查其经 ITN/模糊的强命中冲突
                     syn_fm, syn_fm_err = self._fuzzy_match_materials(syn_name)
                     if syn_fm_err is not None:
                         return syn_fm_err
@@ -304,32 +303,42 @@ class DefaultProvider(BaseProvider):
             if ambig is not None:
                 return ambig
 
-        # 精确查询确认 404 时，若配置了同音词且同音词命中，须联合校验原文归一化候选与同音词多义；
+        # 精确查询确认 404 时，若配置了同音词（含 ITN 后触发的同音键），须联合校验原文与全部同音候选；
         # 非 404 错误（5xx/超时/鉴权失败）绝不静默改查同音词。
         if "error" in data and self._is_confirmed_not_found(data):
-            syn_name = apply_synonyms(product_name)
-            if syn_name and syn_name != product_name:
-                syn_data = self.http_get("/materials/product-stats", params={"name": syn_name})
-                if isinstance(syn_data, dict) and "error" not in syn_data:
-                    ambig = _check_exact_ambiguity(syn_name, syn_data, check_synonym=False)
-                    if ambig is not None:
-                        return ambig
+            syn_variants = self._synonym_variants(product_name)
+            if syn_variants:
+                syn_hits: list[tuple[str, dict]] = []
+                for syn_name in syn_variants:
+                    syn_data = self.http_get("/materials/product-stats", params={"name": syn_name})
+                    if isinstance(syn_data, dict) and "error" not in syn_data:
+                        ambig = _check_exact_ambiguity(syn_name, syn_data, check_synonym=False)
+                        if ambig is not None:
+                            return ambig
+                        syn_hits.append((syn_name, syn_data))
+                    elif isinstance(syn_data, dict) and not self._is_confirmed_not_found(syn_data):
+                        return {
+                            "success": False,
+                            "error": syn_data.get("error", "lookup_failed"),
+                            "message": syn_data.get("message") or "查询产品失败，请稍后重试",
+                        }
+                if syn_hits:
                     orig_fm, orig_fm_err = self._fuzzy_match_materials(product_name)
                     if orig_fm_err is not None:
                         return orig_fm_err
-                    syn_mid = syn_data.get("material_id")
-                    competing = self._collect_strong_candidates(orig_fm)
-                    syn_entry = {
-                        "name": syn_data.get("name", syn_name),
-                        "score": 100.0,
-                        "entity_type": "material",
-                        "entity_id": syn_mid,
-                        "extra": {
-                            "sku": syn_data.get("sku", ""),
-                            "canonical_name": syn_data.get("name", syn_name),
-                        },
-                    }
-                    merged_cands = self._merge_distinct_candidates([syn_entry] + competing)
+                    competing = list(self._collect_strong_candidates(orig_fm))
+                    for s_name, s_data in syn_hits:
+                        competing.append({
+                            "name": s_data.get("name", s_name),
+                            "score": 100.0,
+                            "entity_type": "material",
+                            "entity_id": s_data.get("material_id"),
+                            "extra": {
+                                "sku": s_data.get("sku", ""),
+                                "canonical_name": s_data.get("name", s_name),
+                            },
+                        })
+                    merged_cands = self._merge_distinct_candidates(competing)
                     if len(merged_cands) > 1:
                         items = "、".join(_fmt(c) for c in merged_cands[:6])
                         return {
@@ -337,19 +346,13 @@ class DefaultProvider(BaseProvider):
                             "error": "ambiguous_name",
                             "candidates": merged_cands[:6],
                             "message": (
-                                f"'{product_name}' 与同音词 '{syn_name}' 同时命中 {len(merged_cands)} 个不同产品：{items}。"
+                                f"'{product_name}' 与同音词同时命中 {len(merged_cands)} 个不同产品：{items}。"
                                 "请告知需要查询哪个（可指定规格或 SKU）"
                             ),
                         }
-                    data = syn_data
-                    resolved_material_id = syn_mid
+                    data = syn_hits[0][1]
+                    resolved_material_id = data.get("material_id")
                     data["resolved_from"] = product_name
-                elif isinstance(syn_data, dict) and not self._is_confirmed_not_found(syn_data):
-                    return {
-                        "success": False,
-                        "error": syn_data.get("error", "lookup_failed"),
-                        "message": syn_data.get("message") or "查询产品失败，请稍后重试",
-                    }
 
         if "error" in data:
             if not self._is_confirmed_not_found(data) and data.get("status_code") is not None:
@@ -361,17 +364,21 @@ class DefaultProvider(BaseProvider):
             resolve_result, fm_err = self._fuzzy_match_materials(product_name)
             if fm_err is not None:
                 return fm_err
-            # M-R5-01: 无论原文模糊结果是否 confident，配置了同音词且产出不同词时
-            # 均须对称评估同音词，合并不同 material_id 的强命中以防漏检歧义。
-            syn_name = apply_synonyms(product_name)
-            if syn_name and syn_name != product_name:
-                syn_res, syn_fm_err = self._fuzzy_match_materials(syn_name)
-                if syn_fm_err is not None:
-                    return syn_fm_err
-                merged = self._merge_distinct_candidates(
-                    self._collect_strong_candidates(resolve_result)
-                    + self._collect_strong_candidates(syn_res)
-                )
+            # M-R5-01 / B-R6-02: 无论原文模糊结果是否 confident，均对称评估全部同音变体（字面+ITN后）
+            syn_variants = self._synonym_variants(product_name)
+            if syn_variants:
+                strong_all = list(self._collect_strong_candidates(resolve_result))
+                best_syn_res = None
+                for syn_name in syn_variants:
+                    syn_res, syn_fm_err = self._fuzzy_match_materials(syn_name)
+                    if syn_fm_err is not None:
+                        return syn_fm_err
+                    strong_all.extend(self._collect_strong_candidates(syn_res))
+                    if best_syn_res is None or (
+                        syn_res.get("confident") and not best_syn_res.get("confident")
+                    ):
+                        best_syn_res = syn_res
+                merged = self._merge_distinct_candidates(strong_all)
                 if len(merged) > 1:
                     items = "、".join(_fmt(c) for c in merged[:6])
                     return {
@@ -379,15 +386,15 @@ class DefaultProvider(BaseProvider):
                         "error": "ambiguous_name",
                         "candidates": merged[:6],
                         "message": (
-                            f"'{product_name}' 与同音词 '{syn_name}' 同时命中 {len(merged)} 个不同产品：{items}。"
+                            f"'{product_name}' 与同音词同时命中 {len(merged)} 个不同产品：{items}。"
                             "请告知需要查询哪个（可指定规格或 SKU）"
                         ),
                     }
-                if not resolve_result.get("confident") and (
-                    syn_res.get("confident")
-                    or (not resolve_result.get("candidates") and syn_res.get("candidates"))
+                if not resolve_result.get("confident") and best_syn_res is not None and (
+                    best_syn_res.get("confident")
+                    or (not resolve_result.get("candidates") and best_syn_res.get("candidates"))
                 ):
-                    resolve_result = syn_res
+                    resolve_result = best_syn_res
 
             if resolve_result.get("confident") and resolve_result.get("best_match"):
                 best = resolve_result["best_match"]
@@ -554,6 +561,31 @@ class DefaultProvider(BaseProvider):
         )
 
     @staticmethod
+    def _synonym_variants(text: str) -> list[str]:
+        """生成与原文不同的同音词候选（B-R6-02：同时覆盖字面同音与 ITN/规整后触发的同音键）。"""
+        if not isinstance(text, str) or not text:
+            return []
+        if not get_synonyms():
+            return []
+        out: list[str] = []
+        raw_syn = apply_synonyms(text)
+        if raw_syn and raw_syn != text:
+            out.append(raw_syn)
+        norm_no_syn = normalize_query(text, synonyms={})
+        norm_syn = normalize_query(text)
+        if norm_syn and norm_syn != norm_no_syn and norm_syn != text and norm_syn not in out:
+            out.append(norm_syn)
+        return out
+
+    @staticmethod
+    def _candidate_identity(item: dict) -> tuple:
+        extra = item.get("extra") or {}
+        eid = item.get("entity_id")
+        name = item.get("name") or ""
+        canon = extra.get("canonical_name") or name
+        return (eid, name, canon)
+
+    @staticmethod
     def _is_valid_candidate_item(item) -> bool:
         if not isinstance(item, dict):
             return False
@@ -570,8 +602,8 @@ class DefaultProvider(BaseProvider):
         return True
 
     def _fuzzy_match_materials(self, q: str) -> tuple[dict | None, dict | None]:
-        """调用 /fuzzy-match 并严格 fail-closed（M-R5-02）：
-        校验顶层失败标记、候选元素结构、有限数值 score 及 confident/best_match 一致性。"""
+        """调用 /fuzzy-match 并严格 fail-closed（M-R5-02 / M-R6-01）：
+        校验顶层失败标记、候选元素结构、有限数值 score 及 best_match 与 candidates[0] 的一致性。"""
         res = self.http_get("/fuzzy-match", params={"q": q, "entity_type": "material"})
         if (
             not isinstance(res, dict)
@@ -604,12 +636,23 @@ class DefaultProvider(BaseProvider):
                     "error": "invalid_ambiguity_response",
                     "message": "物料歧义校验返回格式异常，已中止操作",
                 }
-        elif best is not None and not self._is_valid_candidate_item(best):
-            return None, {
-                "success": False,
-                "error": "invalid_ambiguity_response",
-                "message": "物料歧义校验返回格式异常，已中止操作",
-            }
+        if best is not None:
+            if not self._is_valid_candidate_item(best) or not cands:
+                return None, {
+                    "success": False,
+                    "error": "invalid_ambiguity_response",
+                    "message": "物料歧义校验返回格式异常，已中止操作",
+                }
+            # M-R6-01: best_match 必须与 candidates[0] 在身份与分数上完全一致
+            if (
+                self._candidate_identity(best) != self._candidate_identity(cands[0])
+                or float(best["score"]) != float(cands[0]["score"])
+            ):
+                return None, {
+                    "success": False,
+                    "error": "invalid_ambiguity_response",
+                    "message": "物料歧义校验返回自相矛盾，已中止操作",
+                }
         return res, None
 
     @staticmethod
@@ -642,17 +685,19 @@ class DefaultProvider(BaseProvider):
         return merged
 
     def _resolve_synonym_for_write(self, product_name: str, fuzzy: bool) -> tuple[str, dict | None]:
-        """B-R4-02：联合评估原文（字面 + 规范化）与同音词候选集合。
+        """B-R4-02 / B-R6-02 / M-R6-02：联合评估原文与全部同音变体（字面 + ITN 后）。
 
         - 任何非 404 后端故障（5xx/超时/鉴权失败）或 /fuzzy-match 校验失败均直接中止；
-        - 原文与同音词的强命中候选跨多个不同 material_id（如 丝通M4 vs 四通M四）时
-          直接返回 ambiguous_name，绝不单边替换丢弃原输入解释。
+        - 原文与同音变体的强命中候选跨多个不同 material_id 时直接返回 ambiguous_name；
+        - 当原文无强命中且唯一强命中来自某同音变体（无论精确或模糊）时，在 fuzzy=True 下
+          将该唯一验证过的同音变体透传给后端执行（保持读写一致性）。
         """
         if not isinstance(product_name, str) or not product_name:
             return product_name, None
-        syn_name = apply_synonyms(product_name)
-        if not syn_name or syn_name == product_name:
+        syn_variants = self._synonym_variants(product_name)
+        if not syn_variants:
             return product_name, None
+
         lit = self.http_get("/materials/product-stats", params={"name": product_name})
         lit_ok = isinstance(lit, dict) and "error" not in lit
         if not lit_ok and not self._is_confirmed_not_found(lit):
@@ -662,60 +707,73 @@ class DefaultProvider(BaseProvider):
                 "message": (lit.get("message") if isinstance(lit, dict) else None)
                 or "查询字面物料状态失败，已中止写操作",
             }
-        syn = self.http_get("/materials/product-stats", params={"name": syn_name})
-        syn_ok = isinstance(syn, dict) and "error" not in syn
-        if not syn_ok and not self._is_confirmed_not_found(syn):
-            return product_name, {
-                "success": False,
-                "error": (syn.get("error") if isinstance(syn, dict) else None) or "lookup_failed",
-                "message": (syn.get("message") if isinstance(syn, dict) else None)
-                or "同音词冲突检查失败，已中止写操作",
-            }
 
-        collected: list[dict] = []
+        orig_collected: list[dict] = []
         if lit_ok:
-            collected.append({
+            orig_collected.append({
                 "name": lit.get("name", product_name),
                 "score": 100.0,
                 "entity_type": "material",
                 "entity_id": lit.get("material_id"),
                 "extra": {"sku": lit.get("sku", ""), "canonical_name": lit.get("name", product_name)},
             })
-        if syn_ok:
-            collected.append({
-                "name": syn.get("name", syn_name),
-                "score": 100.0,
-                "entity_type": "material",
-                "entity_id": syn.get("material_id"),
-                "extra": {"sku": syn.get("sku", ""), "canonical_name": syn.get("name", syn_name)},
-            })
 
-        # 联合拉取原文与同音词的归一化/模糊强命中（防 丝通M四 -> 丝通M4 被单边替换为 四通M四）
         if fuzzy:
             orig_fm, orig_fm_err = self._fuzzy_match_materials(product_name)
             if orig_fm_err is not None:
                 return product_name, orig_fm_err
-            syn_fm, syn_fm_err = self._fuzzy_match_materials(syn_name)
-            if syn_fm_err is not None:
-                return product_name, syn_fm_err
-            collected.extend(self._collect_strong_candidates(orig_fm))
-            collected.extend(self._collect_strong_candidates(syn_fm))
+            orig_collected.extend(self._collect_strong_candidates(orig_fm))
 
-        merged = self._merge_distinct_candidates(collected)
+        syn_exact_hit: str | None = None
+        syn_fuzzy_hit: str | None = None
+        syn_collected: list[dict] = []
+        for syn_name in syn_variants:
+            syn = self.http_get("/materials/product-stats", params={"name": syn_name})
+            syn_ok = isinstance(syn, dict) and "error" not in syn
+            if not syn_ok and not self._is_confirmed_not_found(syn):
+                return product_name, {
+                    "success": False,
+                    "error": (syn.get("error") if isinstance(syn, dict) else None) or "lookup_failed",
+                    "message": (syn.get("message") if isinstance(syn, dict) else None)
+                    or "同音词冲突检查失败，已中止写操作",
+                }
+            if syn_ok:
+                if syn_exact_hit is None:
+                    syn_exact_hit = syn_name
+                syn_collected.append({
+                    "name": syn.get("name", syn_name),
+                    "score": 100.0,
+                    "entity_type": "material",
+                    "entity_id": syn.get("material_id"),
+                    "extra": {"sku": syn.get("sku", ""), "canonical_name": syn.get("name", syn_name)},
+                })
+            if fuzzy:
+                syn_fm, syn_fm_err = self._fuzzy_match_materials(syn_name)
+                if syn_fm_err is not None:
+                    return product_name, syn_fm_err
+                strong_syn = self._collect_strong_candidates(syn_fm)
+                if strong_syn and syn_fuzzy_hit is None:
+                    syn_fuzzy_hit = syn_name
+                syn_collected.extend(strong_syn)
+
+        merged = self._merge_distinct_candidates(orig_collected + syn_collected)
         if len(merged) > 1:
             return product_name, {
                 "success": False,
                 "error": "ambiguous_name",
                 "candidates": merged[:6],
                 "message": (
-                    f"'{product_name}' 与同音词 '{syn_name}' 同时命中多个不同产品，"
+                    f"'{product_name}' 与同音词同时命中多个不同产品，"
                     "请明确具体名称或 SKU"
                 ),
             }
         if lit_ok:
             return product_name, None
-        if fuzzy and syn_ok:
-            return syn_name, None
+        if fuzzy:
+            if syn_exact_hit is not None:
+                return syn_exact_hit, None
+            if not orig_collected and len(merged) == 1 and syn_fuzzy_hit is not None:
+                return syn_fuzzy_hit, None
         return product_name, None
 
     def stock_in(self, product_name, quantity, reason_category, reason_note,

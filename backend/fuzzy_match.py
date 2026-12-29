@@ -127,10 +127,23 @@ class FuzzyMatcher:
 
     # ---- index construction --------------------------------------------
 
-    def _add_entry(self, entity_type: str, entity_id: int, entry: dict,
-                   bucket: list[dict]):
+    def _add_entry(
+        self,
+        entity_type: str,
+        entity_id: int,
+        entry: dict,
+        bucket: list[dict],
+        *,
+        norm_index: dict[str, set[int]] | None = None,
+        norm_keys_by_id: dict[int, set[str]] | None = None,
+    ):
         bucket.append(entry)
         self._by_entity.setdefault((entity_type, entity_id), []).append(entry)
+        if entity_type == "material" and norm_index is not None and norm_keys_by_id is not None:
+            nk = self._normalize(entry.get("name") or "")
+            if nk:
+                norm_index.setdefault(nk, set()).add(entity_id)
+                norm_keys_by_id.setdefault(entity_id, set()).add(nk)
 
     def _build_partition(self, entity_type: str) -> list[dict]:
         """重建单个分区。调用方负责加锁。"""
@@ -166,17 +179,12 @@ class FuzzyMatcher:
                 ).where(materials.c.is_disabled == 0)
                 norm_index: dict[str, set[int]] = {}
                 norm_keys_by_id: dict[int, set[str]] = {}
+                idx_kw = {"norm_index": norm_index, "norm_keys_by_id": norm_keys_by_id}
                 for row in conn.execute(stmt).fetchall():
                     mid, name, sku, category = row.id, row.name, row.sku, row.category
                     tid, whid = row.tenant_id, row.warehouse_id
                     norm_name = self._normalize(name)
-                    if norm_name:
-                        norm_index.setdefault(norm_name, set()).add(mid)
-                        norm_keys_by_id.setdefault(mid, set()).add(norm_name)
                     norm_sku = self._normalize(sku) if sku else ""
-                    if norm_sku:
-                        norm_index.setdefault(norm_sku, set()).add(mid)
-                        norm_keys_by_id.setdefault(mid, set()).add(norm_sku)
                     extra = {"sku": sku, "category": category, "canonical_name": name,
                              "variants": variants_by_mid.get(mid, [])}
                     self._add_entry("material", mid, {
@@ -184,14 +192,14 @@ class FuzzyMatcher:
                         "tenant_id": tid, "warehouse_id": whid, "extra": extra,
                         "tokens": self._tokenize(name),
                         "pinyin": self._get_pinyin(norm_name),
-                    }, bucket)
+                    }, bucket, **idx_kw)
                     if sku and sku != name:
                         self._add_entry("material", mid, {
                             "name": sku, "entity_type": "material", "entity_id": mid,
                             "tenant_id": tid, "warehouse_id": whid, "extra": extra,
                             "tokens": self._tokenize(sku),
                             "pinyin": self._get_pinyin(norm_sku),
-                        }, bucket)
+                        }, bucket, **idx_kw)
                         combined = f"{sku} {name}"
                         self._add_entry("material", mid, {
                             "name": combined, "entity_type": "material", "entity_id": mid,
@@ -199,7 +207,7 @@ class FuzzyMatcher:
                             "extra": extra,
                             "tokens": self._tokenize(combined),
                             "pinyin": self._get_pinyin(self._normalize(combined)),
-                        }, bucket)
+                        }, bucket, **idx_kw)
                         combined_rev = f"{name} {sku}"
                         self._add_entry("material", mid, {
                             "name": combined_rev, "entity_type": "material", "entity_id": mid,
@@ -207,19 +215,15 @@ class FuzzyMatcher:
                             "extra": extra,
                             "tokens": self._tokenize(combined_rev),
                             "pinyin": self._get_pinyin(self._normalize(combined_rev)),
-                        }, bucket)
-                # 索引 "name + variant" 组合（复用上面查好的 variant_rows），
-                # 同步写入 _material_norm_index 保证精确写路径与模糊匹配冲突口径完全一致（B-R5-01）。
+                        }, bucket, **idx_kw)
+                # 索引 "name + variant" 组合（复用上面查好的 variant_rows）；
+                # 全部 5 类物料条目均经 _add_entry 统一写入 _material_norm_index，彻底消除口径漂移（B-R6-01）。
                 for row in variant_rows:
                     mid, name, sku, category, tid, whid, variant = (
                         row.id, row.name, row.sku, row.category,
                         row.tenant_id, row.warehouse_id, row.variant,
                     )
                     combined = f"{name} {variant}"
-                    norm_comb = self._normalize(combined)
-                    if norm_comb:
-                        norm_index.setdefault(norm_comb, set()).add(mid)
-                        norm_keys_by_id.setdefault(mid, set()).add(norm_comb)
                     self._add_entry("material", mid, {
                         "name": combined, "entity_type": "material", "entity_id": mid,
                         "tenant_id": tid, "warehouse_id": whid,
@@ -229,8 +233,8 @@ class FuzzyMatcher:
                             "variants": variants_by_mid.get(mid, []),
                         },
                         "tokens": self._tokenize(combined),
-                        "pinyin": self._get_pinyin(norm_comb),
-                    }, bucket)
+                        "pinyin": self._get_pinyin(self._normalize(combined)),
+                    }, bucket, **idx_kw)
                 self._material_norm_index = norm_index
                 self._material_norm_keys_by_id = norm_keys_by_id
 

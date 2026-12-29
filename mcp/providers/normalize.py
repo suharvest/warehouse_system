@@ -155,7 +155,7 @@ def normalize_query_literal(text, synonyms: dict = None):
 
 
 def normalize_query(text, synonyms: dict = None):
-    """MCP 工具入口的查询词归一化。
+    """Provider/匹配层非破坏性候选生成用查询词归一化（MCP 工具入口使用 ``normalize_query_literal``，仅去首尾空白）。
 
     顺序有讲究：
 

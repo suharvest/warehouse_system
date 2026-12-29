@@ -3114,6 +3114,69 @@ class TestMCPDomainVocabulary:
                 warehouse_id=default_warehouse_id, location="R2", tenant_id=1,
             ))
 
+            # m-R6-01: 专用于精确+ITN 校验：原文精确命中 '丝通五瓦-{tag}'，
+            # 同音词 '四通五瓦-{tag}' 在 product-stats 明确 404，仅经 ITN 命中 '四通5W-{tag}'
+            mid_ex_itn1 = conn.execute(_t_materials.insert().values(
+                name=f"丝通五瓦-{tag}", sku=f"EXI1-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_ex_itn1)
+            mid_ex_itn2 = conn.execute(_t_materials.insert().values(
+                name=f"四通5W-{tag}", sku=f"EXI2-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_ex_itn2)
+
+            # B-R6-01: name+SKU 与 SKU+name 两种顺序碰撞
+            mid_ns1 = conn.execute(_t_materials.insert().values(
+                name="垫片M四", sku=f"NSX1-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_ns1)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BNS1-{tag}", material_id=mid_ns1,
+                quantity=5, initial_quantity=5, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="NS1", tenant_id=1,
+            ))
+            mid_ns2 = conn.execute(_t_materials.insert().values(
+                name="垫片", sku="M4", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_ns2)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BNS2-{tag}", material_id=mid_ns2,
+                quantity=8, initial_quantity=8, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="NS2", tenant_id=1,
+            ))
+            mid_sn1 = conn.execute(_t_materials.insert().values(
+                name="M四 垫片", sku=f"SNX1-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_sn1)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BSN1-{tag}", material_id=mid_sn1,
+                quantity=4, initial_quantity=4, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="SN1", tenant_id=1,
+            ))
+
+            # M-R6-02: 唯一同音模糊命中写路径测试（错词M四 -> 轴承M四 -> 轴承M4）
+            mid_brg = conn.execute(_t_materials.insert().values(
+                name=f"轴承M4-{tag}", sku=f"BRG-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_brg)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BBRG-{tag}", material_id=mid_brg,
+                quantity=9, initial_quantity=9, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="BRG1", tenant_id=1,
+            ))
+
         get_fuzzy_matcher().invalidate_cache(entity_type="material")
 
         class _LiveProvider(DefaultProvider):
@@ -3154,14 +3217,42 @@ class TestMCPDomainVocabulary:
             q_both_itn = asyncio.run(qs_fn(product_name=f"丝通M四-{tag}"))
             assert q_both_itn["ok"] is False and q_both_itn["say_kind"] == "ask"
             assert {mid_st4, mid_4t4}.issubset({c.get("entity_id") for c in q_both_itn["data"]["candidates"]})
-            # 2b) 原文精确命中 + 同音走 ITN：丝通M4-{tag} vs 四通M4-{tag}
-            q_exact_plus_syn = asyncio.run(qs_fn(product_name=f"丝通M4-{tag}"))
+            # 2b) m-R6-01: 真正的 原文精确命中 + 同音词精确 404 但 ITN 命中
+            r_syn_404 = admin_client.get(
+                "/api/materials/product-stats", params={"name": f"四通五瓦-{tag}"}
+            )
+            assert r_syn_404.status_code == 404
+            q_exact_plus_syn = asyncio.run(qs_fn(product_name=f"丝通五瓦-{tag}"))
             assert q_exact_plus_syn["ok"] is False and q_exact_plus_syn["say_kind"] == "ask"
-            assert {mid_st4, mid_4t4}.issubset({c.get("entity_id") for c in q_exact_plus_syn["data"]["candidates"]})
+            assert {mid_ex_itn1, mid_ex_itn2}.issubset(
+                {c.get("entity_id") for c in q_exact_plus_syn["data"]["candidates"]}
+            )
             # 写操作也零改动
             o_both_itn = asyncio.run(o_fn(product_name=f"丝通M四-{tag}", quantity=1))
             assert o_both_itn["ok"] is False and o_both_itn["executed"] is False and o_both_itn["say_kind"] == "ask"
+
+            # 2c) B-R6-02: 同音键需先经 ITN 才能触发（asr_synonyms={"丝通M4": "四通M4"}）
+            configure_synonyms({f"丝通M4-{tag}": f"四通M4-{tag}"})
+            for resp in (
+                asyncio.run(qs_fn(product_name=f"丝通M四-{tag}")),
+                asyncio.run(o_fn(product_name=f"丝通M四-{tag}", quantity=1)),
+                asyncio.run(i_fn(product_name=f"丝通M四-{tag}", quantity=1)),
+            ):
+                assert resp["ok"] is False and resp["executed"] is False and resp["say_kind"] == "ask"
+                assert {mid_st4, mid_4t4}.issubset({c.get("entity_id") for c in resp["data"]["candidates"]})
             configure_synonyms({})
+
+            # 2d) B-R6-01: name+SKU ('垫片M四' vs '垫片'/M4) 与 SKU+name ('M四 垫片' vs M4/'垫片') 双顺序零变更
+            for q_word, exp_ids in (
+                ("垫片M四", {mid_ns1, mid_ns2}),
+                ("M四 垫片", {mid_sn1, mid_ns2}),
+            ):
+                for resp in (
+                    asyncio.run(o_fn(product_name=q_word, quantity=1)),
+                    asyncio.run(i_fn(product_name=q_word, quantity=1)),
+                ):
+                    assert resp["ok"] is False and resp["executed"] is False and resp["say_kind"] == "ask"
+                    assert exp_ids.issubset({c.get("entity_id") for c in resp["data"]["candidates"]})
 
             with eng.connect() as conn:
                 qtys = dict(conn.execute(
@@ -3180,11 +3271,20 @@ class TestMCPDomainVocabulary:
                 ).fetchall()
             assert qtys == {
                 f"BNV1-{tag}": 5, f"BNV2-{tag}": 7, f"BR5ST-{tag}": 3, f"BR54T-{tag}": 6,
+                f"BNS1-{tag}": 5, f"BNS2-{tag}": 8, f"BSN1-{tag}": 4, f"BBRG-{tag}": 9,
             }
             assert rec_cnt == []
             assert bc_cnt == []
 
-            # 3) M-R5-02: 各类畸形 /fuzzy-match 响应一律结构化 fail-closed，绝不发写请求或抛异常
+            # 2e) M-R6-02: 唯一强命中仅属于同音模糊分支时（错词M四 -> 轴承M四 -> 轴承M4），写操作正常执行
+            configure_synonyms({"错词": "轴承"})
+            o_syn_unique = asyncio.run(o_fn(product_name=f"错词M四-{tag}", quantity=2))
+            assert o_syn_unique["ok"] is True and o_syn_unique["executed"] is True
+            assert o_syn_unique["data"]["name"] == f"轴承M4-{tag}"
+            assert o_syn_unique["data"]["after"] == 7
+            configure_synonyms({})
+
+            # 3) M-R5-02 / M-R6-01: 各类畸形或自相矛盾的 /fuzzy-match 响应一律结构化 fail-closed
             configure_synonyms({"丝通": "四通"})
             bad_payloads = [
                 {"success": False, "candidates": []},
@@ -3192,6 +3292,17 @@ class TestMCPDomainVocabulary:
                 {"candidates": [{"name": "x", "score": "invalid"}]},
                 {"candidates": [{"name": "x", "score": float("nan")}]},
                 {"confident": True, "best_match": None, "candidates": []},
+                # M-R6-01: best_match 与 candidates 矛盾
+                {
+                    "confident": False,
+                    "best_match": {"name": "丝通M4", "entity_id": 1, "score": 100},
+                    "candidates": [],
+                },
+                {
+                    "confident": True,
+                    "best_match": {"name": "丝通M4", "entity_id": 1, "score": 100},
+                    "candidates": [{"name": "四通M4", "entity_id": 2, "score": 100}],
+                },
             ]
             for bad_fm in bad_payloads:
                 posted = []
