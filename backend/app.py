@@ -4898,6 +4898,7 @@ def _disambiguate_rows_by_variant(
       绝不让近似变体（如活跃 M40）替用户选定同名物料并覆盖显式新规格。
     """
     matcher = get_fuzzy_matcher()
+    var_norm = normalize_for_match(variant)
     confident_matches = []
     competing_scores = []
     for r in rows:
@@ -4905,9 +4906,10 @@ def _disambiguate_rows_by_variant(
             vres_hist = matcher.resolve_variant_in_scope(
                 r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=include_exhausted
             )
+            # B-R24-01: 直接比对非空规范化字符串，避免长串相似度 round(..., 1) 舍入成 100.0 误判等价
             exact_hist = [
                 c for c in (vres_hist.get("candidates") or [])
-                if float(c.get("score") or 0.0) >= 100.0
+                if var_norm and normalize_for_match(c.get("name") or "") == var_norm
             ]
             if len(exact_hist) == 1:
                 confident_matches.append((r, exact_hist[0]["name"], 100.0))

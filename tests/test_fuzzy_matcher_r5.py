@@ -1028,6 +1028,23 @@ class TestSpokenSpecFuzzyResolution:
                         assert r_dup3.status_code == 200
                         body_d3 = r_dup3.json()
                         assert body_d3["success"] is False and body_d3["error"] == "ambiguous_name"
+
+                        # B-R24-01: 长规格串（"A"*198+"M40" vs "A"*198+"M4"）在 round(score, 1) 舍入成 100.0 时，
+                        # 规范化字符串并不相等，allow_new_variant=True 下绝不得替用户选中料 A 并覆盖新规格。
+                        long_prefix = "A" * 198
+                        with eng.begin() as conn:
+                            conn.execute(_t_batches.update().where(
+                                _t_batches.c.material_id == m_dup_a, _t_batches.c.variant == "M40"
+                            ).values(variant=f"{long_prefix}M40"))
+                        r_dup4 = admin_client.post("/api/materials/stock-in", json={
+                            "product_name": f"同名螺钉{tag}", "variant": f"{long_prefix}M4", "quantity": 3,
+                            "allow_new_variant": True,
+                            "reason_category": "purchase", "operator": "tester",
+                            "fuzzy": True, "warehouse_id": default_warehouse_id,
+                        })
+                        assert r_dup4.status_code == 200
+                        body_d4 = r_dup4.json()
+                        assert body_d4["success"] is False and body_d4["error"] == "ambiguous_name"
                         with eng.connect() as conn:
                             assert conn.execute(
                                 sa.select(_t_records.c.id).where(_t_records.c.material_id.in_([m_dup_a, m_dup_b]))

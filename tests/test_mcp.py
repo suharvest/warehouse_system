@@ -4020,6 +4020,8 @@ class TestMCPDomainVocabulary:
                 {"success": "false"},
                 {"success": "false", "error": "gateway_error"},  # M-R23-01
                 {"success": 1, "error": None},                   # M-R23-01
+                {"success": True, "error": "not_found"},         # M-R24-01
+                {"success": True, "error": "批次不存在"},         # M-R24-01
             ):
                 p_b = _RoutedBatchMalformed200Provider(bad_batch_env)
                 qs_bad_batch = p_b.query_stock("20250101-1")

@@ -1282,17 +1282,25 @@ class DefaultProvider(BaseProvider):
                 "error": "invalid_batch_response",
                 "message": "批次查询响应 success 字段格式异常",
             }
+        # M-R24-01: 凡声明 success=True 的响应必须先满足合法 batch 载荷且不得夹带 error，
+        # 绝不因携带 error="not_found"/"批次不存在" 而跳过校验。
+        if resp.get("success") is True:
+            if "error" in resp or not cls._is_valid_batch_hit(resp):
+                return {
+                    "success": False,
+                    "error": "invalid_batch_response",
+                    "message": "批次查询响应格式异常，缺少有效批次信息",
+                }
+            return None
         if cls._is_confirmed_not_found(resp):
             return None
-        if resp.get("success") is False or ("error" in resp and resp.get("success") is not True):
+        if resp.get("success") is False or "error" in resp:
             return None
-        if not cls._is_valid_batch_hit(resp):
-            return {
-                "success": False,
-                "error": "invalid_batch_response",
-                "message": "批次查询响应格式异常，缺少有效批次信息",
-            }
-        return None
+        return {
+            "success": False,
+            "error": "invalid_batch_response",
+            "message": "批次查询响应格式异常，缺少有效批次信息",
+        }
 
     def query_batch(self, batch_no, _routing_fallback=False):
         raw_bn = batch_no.strip() if isinstance(batch_no, str) else batch_no
