@@ -258,7 +258,7 @@ class DefaultProvider(BaseProvider):
             if check_synonym:
                 for syn_name in self._synonym_variants(lookup_name):
                     syn_data = self.http_get("/materials/product-stats", params={"name": syn_name})
-                    if isinstance(syn_data, dict) and "error" not in syn_data:
+                    if self._is_stats_hit(syn_data):
                         stats_err = self._validate_stats_payload(syn_data)
                         if stats_err is not None:
                             return stats_err
@@ -275,11 +275,12 @@ class DefaultProvider(BaseProvider):
                         if self._candidate_key(syn_entry) != exact_key:
                             exact_raw.append(syn_entry)
                             syn_hit_conflict = True
-                    elif isinstance(syn_data, dict) and not self._is_confirmed_not_found(syn_data):
+                    elif not self._is_confirmed_not_found(syn_data):
                         return {
                             "success": False,
-                            "error": syn_data.get("error", "lookup_failed"),
-                            "message": syn_data.get("message") or "同音词冲突校验失败，已中止查询",
+                            "error": (syn_data.get("error") if isinstance(syn_data, dict) else None) or "lookup_failed",
+                            "message": (syn_data.get("message") if isinstance(syn_data, dict) else None)
+                            or "同音词冲突校验失败，已中止查询",
                         }
                     # M-R5-01 / B-R6-02 / B-R7-01: 即使同音词未精确命中 product-stats，
                     # 也须检查其经 ITN/模糊的强命中（含同物料不同规格）冲突
@@ -307,7 +308,7 @@ class DefaultProvider(BaseProvider):
             return None
 
         # 精确查询成功时，仍需检查是否存在同名多条或字面/ITN/同音词冲突（精确匹配只返回第一条）
-        if "error" not in data:
+        if self._is_stats_hit(data):
             stats_err = self._validate_stats_payload(data)
             if stats_err is not None:
                 return stats_err
@@ -321,7 +322,7 @@ class DefaultProvider(BaseProvider):
         pre_orig_fm = None
         pre_best_syn_res = None
         syn_evaluated = False
-        if "error" in data and self._is_confirmed_not_found(data):
+        if not self._is_stats_hit(data) and self._is_confirmed_not_found(data):
             syn_variants = self._synonym_variants(product_name)
             if syn_variants:
                 syn_evaluated = True
@@ -332,16 +333,17 @@ class DefaultProvider(BaseProvider):
                 syn_hits: list[tuple[str, dict]] = []
                 for syn_name in syn_variants:
                     syn_data = self.http_get("/materials/product-stats", params={"name": syn_name})
-                    syn_exact_ok = isinstance(syn_data, dict) and "error" not in syn_data
+                    syn_exact_ok = self._is_stats_hit(syn_data)
                     if syn_exact_ok:
                         stats_err = self._validate_stats_payload(syn_data)
                         if stats_err is not None:
                             return stats_err
-                    elif isinstance(syn_data, dict) and not self._is_confirmed_not_found(syn_data):
+                    elif not self._is_confirmed_not_found(syn_data):
                         return {
                             "success": False,
-                            "error": syn_data.get("error", "lookup_failed"),
-                            "message": syn_data.get("message") or "查询产品失败，请稍后重试",
+                            "error": (syn_data.get("error") if isinstance(syn_data, dict) else None) or "lookup_failed",
+                            "message": (syn_data.get("message") if isinstance(syn_data, dict) else None)
+                            or "查询产品失败，请稍后重试",
                         }
                     syn_res, syn_fm_err = self._fuzzy_match_materials(syn_name)
                     if syn_fm_err is not None:
@@ -383,12 +385,17 @@ class DefaultProvider(BaseProvider):
                     resolved_material_id = data.get("material_id")
                     data["resolved_from"] = product_name
 
-        if "error" in data:
-            if not self._is_confirmed_not_found(data) and data.get("status_code") is not None:
+        if not self._is_stats_hit(data):
+            if not self._is_confirmed_not_found(data) and (
+                not isinstance(data, dict)
+                or data.get("status_code") is not None
+                or data.get("success") is False
+            ):
                 return {
                     "success": False,
-                    "error": data.get("error", "lookup_failed"),
-                    "message": data.get("message") or "查询产品失败，请稍后重试",
+                    "error": (data.get("error") if isinstance(data, dict) else None) or "lookup_failed",
+                    "message": (data.get("message") if isinstance(data, dict) else None)
+                    or "查询产品失败，请稍后重试",
                 }
             if syn_evaluated and pre_orig_fm is not None:
                 resolve_result = self._pick_better_fuzzy_result(pre_orig_fm, pre_best_syn_res)
@@ -423,7 +430,7 @@ class DefaultProvider(BaseProvider):
 
             if resolve_result.get("confident") and resolve_result.get("best_match"):
                 best = resolve_result["best_match"]
-                extra = best.get("extra", {})
+                extra = best.get("extra") or {}
                 resolved_variant = extra.get("variant")
                 resolved_name = extra.get("canonical_name")
                 # name+variant 组合匹配时，用原始物料名查询
@@ -438,10 +445,10 @@ class DefaultProvider(BaseProvider):
                 else:
                     stats_params = {"name": resolved_name}
                 data = self.http_get("/materials/product-stats", params=stats_params)
-                if "error" in data:
+                if not self._is_stats_hit(data):
                     return _batch_fallback({
                         "success": False,
-                        "error": data["error"],
+                        "error": (data.get("error") if isinstance(data, dict) else None) or "lookup_failed",
                         "message": f"产品 '{resolved_name}' 查询失败",
                     })
                 # 标记名称经过了模糊解析
@@ -458,7 +465,7 @@ class DefaultProvider(BaseProvider):
                         score = c["score"]
                         if spec:
                             return f"{disp_name}（{spec}，{score}分）"
-                        sku = c.get("extra", {}).get("sku", "")
+                        sku = (c.get("extra") or {}).get("sku", "")
                         if sku and sku != disp_name:
                             return f"{disp_name}（SKU: {sku}，{score}分）"
                         return f"{disp_name}（{score}分）"
@@ -629,13 +636,24 @@ class DefaultProvider(BaseProvider):
         )
 
     @staticmethod
+    def _is_stats_hit(stats_data) -> bool:
+        """B-R10-01: 判定 /materials/product-stats 是否为有效精确命中（显式拒绝 success=False 失败包络）。"""
+        return (
+            isinstance(stats_data, dict)
+            and "error" not in stats_data
+            and stats_data.get("success") is not False
+        )
+
+    @staticmethod
     def _validate_stats_payload(stats_data) -> dict | None:
-        """m-R9-02: 校验 /materials/product-stats 响应中的 material_id/name/sku 合法性，防不可哈希 ID 泄漏 TypeError。"""
-        if not isinstance(stats_data, dict):
+        """m-R9-02 / B-R10-01: 校验 /materials/product-stats 响应合法性，拒绝失败包络、缺身份包及不可哈希 ID。"""
+        if not isinstance(stats_data, dict) or stats_data.get("success") is False:
             return {
                 "success": False,
-                "error": "invalid_lookup_response",
-                "message": "物料查询返回格式异常，已中止操作",
+                "error": (stats_data.get("error") if isinstance(stats_data, dict) else None)
+                or "invalid_lookup_response",
+                "message": (stats_data.get("message") if isinstance(stats_data, dict) else None)
+                or "物料查询返回失败或格式异常，已中止操作",
             }
         mid = stats_data.get("material_id")
         if mid is not None and (isinstance(mid, bool) or not isinstance(mid, (int, str))):
@@ -652,16 +670,26 @@ class DefaultProvider(BaseProvider):
                     "error": "invalid_lookup_response",
                     "message": "物料查询返回字段格式异常，已中止操作",
                 }
+        raw_name = stats_data.get("name")
+        if mid is None and not (isinstance(raw_name, str) and raw_name.strip()):
+            return {
+                "success": False,
+                "error": "invalid_lookup_response",
+                "message": "物料查询响应缺少有效物料标识，已中止操作",
+            }
         return None
 
     @classmethod
     def _candidate_sort_key(cls, item: dict) -> tuple:
-        """m-R9-01: 确定性排序键（分数降序 + 具体目标身份升序），保证多解释同分截断顺序无关。"""
+        """m-R9-01 / m-R10-01: 确定性全序键（分数降序 + ID 类型判别 + 具体目标身份升序）。"""
         extra = item.get("extra") or {}
         eid = item.get("entity_id")
+        eid_type = 0 if (isinstance(eid, int) and not isinstance(eid, bool)) else (
+            1 if isinstance(eid, str) else 2
+        )
         return (
             -float(item.get("score") or 0.0),
-            0 if eid is not None else 1,
+            eid_type,
             str(eid) if eid is not None else "",
             str(extra.get("canonical_name") or item.get("name") or ""),
             str(extra.get("variant") or "").strip(),
@@ -684,6 +712,11 @@ class DefaultProvider(BaseProvider):
         for opt_k in ("variant", "sku", "canonical_name"):
             v = extra_dict.get(opt_k)
             if v is not None and not isinstance(v, str):
+                return False
+        # m-R10-02: 校验 extra.variants 元素必须全为 str，防澄清格式化 join 抛 TypeError
+        variants = extra_dict.get("variants")
+        if variants is not None:
+            if not isinstance(variants, list) or not all(isinstance(v, str) for v in variants):
                 return False
         canon = extra_dict.get("canonical_name")
         if not (isinstance(name, str) and name) and not (isinstance(canon, str) and canon):
@@ -843,7 +876,7 @@ class DefaultProvider(BaseProvider):
             return product_name, None
 
         lit = self.http_get("/materials/product-stats", params={"name": product_name})
-        lit_ok = isinstance(lit, dict) and "error" not in lit
+        lit_ok = self._is_stats_hit(lit)
         if lit_ok:
             stats_err = self._validate_stats_payload(lit)
             if stats_err is not None:
@@ -877,7 +910,7 @@ class DefaultProvider(BaseProvider):
         syn_collected: list[dict] = []
         for syn_name in syn_variants:
             syn = self.http_get("/materials/product-stats", params={"name": syn_name})
-            syn_ok = isinstance(syn, dict) and "error" not in syn
+            syn_ok = self._is_stats_hit(syn)
             if syn_ok:
                 stats_err = self._validate_stats_payload(syn)
                 if stats_err is not None:

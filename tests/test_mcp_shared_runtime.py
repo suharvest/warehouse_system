@@ -806,6 +806,72 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
             },
         }, ensure_ascii=False)
         assert len(res_frame.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+
+        # M-R10-01: 5 条单条超长多字节中文规格（每条 850 汉字）经 _wrap_response 与 _enforce_ws_frame_budget
+        # 均须严格 <= MAX_WS_FRAME_BYTES，且保留物料身份、SKU、ok=True 与截断标记，绝不降级成 -32002。
+        long_cn_variants = [('规' * 850) + str(i) for i in range(5)]
+        raw_resolve_long_cn = {
+            'confident': True,
+            'best_match': {
+                'name': '精密伺服电机',
+                'entity_id': 100,
+                'score': 100.0,
+                'extra': {
+                    'canonical_name': '精密伺服电机',
+                    'sku': 'SRV-CN5',
+                    'variants': long_cn_variants,
+                },
+            },
+            'candidates': [],
+        }
+        wrapped_cn = warehouse_mcp._wrap_response('resolve_name', raw_resolve_long_cn)
+        assert wrapped_cn['ok'] is True and wrapped_cn['say_kind'] == 'tell'
+        assert wrapped_cn['data']['name'] == '精密伺服电机'
+        assert wrapped_cn['data']['sku'] == 'SRV-CN5'
+        assert wrapped_cn['data']['variants_truncated'] is True
+        assert wrapped_cn['data']['variants_total'] == 5
+        cn_frame = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 94,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(wrapped_cn, ensure_ascii=False)}],
+                'structuredContent': wrapped_cn,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        bounded_cn = mcp_shared_runtime._enforce_ws_frame_budget(cn_frame)
+        assert len(bounded_cn.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        parsed_cn = json.loads(bounded_cn)
+        assert 'error' not in parsed_cn and parsed_cn['id'] == 94
+        cn_body = json.loads(parsed_cn['result']['content'][0]['text'])
+        assert cn_body['ok'] is True and cn_body['data']['sku'] == 'SRV-CN5'
+
+        # 直接塞入超长未裁剪 tell 帧验证运行时 Case 3c 兜底不降级成 -32002
+        ov_tell = {
+            'ok': True,
+            'executed': False,
+            'say': '我识别为精密伺服电机。',
+            'say_kind': 'tell',
+            'data': {'name': '精密伺服电机', 'sku': 'SRV-CN5', 'entity_id': 100, 'variants': long_cn_variants},
+            'awaiting_confirm': None,
+        }
+        raw_ov_tell = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 95,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(ov_tell, ensure_ascii=False)}],
+                'structuredContent': ov_tell,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_ov_tell.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_tell = mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_tell)
+        assert len(bounded_tell.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        parsed_tell = json.loads(bounded_tell)
+        assert 'error' not in parsed_tell and parsed_tell['id'] == 95
+        tell_body = json.loads(parsed_tell['result']['content'][0]['text'])
+        assert tell_body['ok'] is True and tell_body['data']['sku'] == 'SRV-CN5'
+        assert tell_body['data']['variants_truncated'] is True
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

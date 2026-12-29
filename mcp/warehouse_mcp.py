@@ -637,8 +637,31 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         """Provider 实际给了多少候选（可能已被它自己截断，见 _clarify_tail）。"""
         return len(resp.get("candidates") or [])
 
-    def _bounded_spec_and_variants(extra: dict, max_variants: int = 5, max_spec_chars: int = 120):
-        """M-R8-03 / M-R9-02: 统一限制规格串与 variants 列表尺寸，防超 WS 12KB 帧限。"""
+    def _truncate_utf8(s: str, max_bytes: int) -> tuple[str, bool]:
+        if len(s.encode("utf-8")) <= max_bytes:
+            return s, False
+        ell = "…"
+        ell_b = len(ell.encode("utf-8"))
+        budget = max(0, max_bytes - ell_b)
+        out_chars = []
+        used = 0
+        for ch in s:
+            cb = len(ch.encode("utf-8"))
+            if used + cb > budget:
+                break
+            out_chars.append(ch)
+            used += cb
+        return "".join(out_chars) + ell, True
+
+    def _bounded_spec_and_variants(
+        extra: dict,
+        max_variants: int = 5,
+        max_spec_chars: int = 120,
+        max_spec_bytes: int = 240,
+        max_variant_bytes: int = 180,
+        max_variants_total_bytes: int = 720,
+    ):
+        """M-R8-03 / M-R9-02 / M-R10-01: 按条目数与 UTF-8 字节预算限制规格串与 variants 列表尺寸。"""
         variants_list = extra.get("variants")
         str_variants = (
             [str(v) for v in variants_list if v]
@@ -646,8 +669,22 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             else []
         )
         total_v = len(str_variants)
-        capped_variants = str_variants[:max_variants] if str_variants else None
         truncated = total_v > max_variants
+        capped_variants: list[str] | None = None
+        if str_variants:
+            kept: list[str] = []
+            used_bytes = 0
+            for v in str_variants[:max_variants]:
+                clipped, was_clipped = _truncate_utf8(v, max_variant_bytes)
+                if was_clipped:
+                    truncated = True
+                vb = len(clipped.encode("utf-8"))
+                if kept and used_bytes + vb > max_variants_total_bytes:
+                    truncated = True
+                    break
+                kept.append(clipped)
+                used_bytes += vb
+            capped_variants = kept or None
         raw_var = extra.get("variant")
         if raw_var:
             spec = str(raw_var)
@@ -659,6 +696,9 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             spec = ""
         if len(spec) > max_spec_chars:
             spec = spec[: max_spec_chars - 1] + "…"
+            truncated = True
+        spec, spec_clipped = _truncate_utf8(spec, max_spec_bytes)
+        if spec_clipped:
             truncated = True
         return spec, capped_variants, truncated, total_v
 

@@ -3547,30 +3547,87 @@ class TestMCPDomainVocabulary:
             assert [c["entity_id"] for c in r_ab["candidates"]] == [c["entity_id"] for c in r_ba["candidates"]]
             assert len(r_ab["candidates"]) == 5
 
-            # 3g) m-R9-02: /materials/product-stats 返回不可哈希 material_id（如 dict）必须返回结构化错误且零写入
+            # m-R10-01: 混合 int/str entity_id（如 5 与 "5"）在同分截断时必须顺序无关
+            mixed_ids = [1, 2, 3, 4, 5, "5"]
+            mk_c = lambda eid: {
+                "name": "同料", "entity_id": eid, "score": 95.0,
+                "extra": {"canonical_name": "同料", "sku": "S"},
+            }
+            fwd_m = DefaultProvider._pick_better_fuzzy_result(
+                {"confident": False, "best_match": mk_c(1), "candidates": [mk_c(x) for x in mixed_ids[:3]]},
+                {"confident": False, "best_match": mk_c(4), "candidates": [mk_c(x) for x in mixed_ids[3:]]},
+            )
+            rev_m = DefaultProvider._pick_better_fuzzy_result(
+                {"confident": False, "best_match": mk_c("5"), "candidates": [mk_c(x) for x in reversed(mixed_ids[3:])]},
+                {"confident": False, "best_match": mk_c(3), "candidates": [mk_c(x) for x in reversed(mixed_ids[:3])]},
+            )
+            assert [c["entity_id"] for c in fwd_m["candidates"]] == [1, 2, 3, 4, 5]
+            assert [c["entity_id"] for c in rev_m["candidates"]] == [1, 2, 3, 4, 5]
+
+            # 3g) m-R9-02 / B-R10-01: /materials/product-stats 返回不可哈希 material_id 或 {"success": False} 失败包络
+            # 绝不得当成精确命中或放行改写后的出入库写操作
             configure_synonyms({"丝通": "四通"})
             bad_stats_posts = []
 
             class _BadStatsProvider(DefaultProvider):
-                def __init__(self):
+                def __init__(self, syn_resp):
                     super().__init__({})
+                    self._syn_resp = syn_resp
 
                 def http_get(self, path, params=None):
+                    params = params or {}
                     if path == "/materials/product-stats":
-                        return {"name": "轴承", "material_id": {"id": 1}, "sku": "BR-1"}
+                        if params.get("name") == "丝通":
+                            return {"success": False, "status_code": 404, "error": "not_found"}
+                        return self._syn_resp
                     return {"confident": False, "best_match": None, "candidates": []}
 
                 def http_post(self, path, data=None):
                     bad_stats_posts.append((path, data))
                     return {"success": True}
 
-            bsp = _BadStatsProvider()
-            q_bs = bsp.query_stock("丝通")
-            w_bs = bsp.stock_out("丝通", 1, "consume", "", "op", True)
-            assert q_bs["success"] is False and q_bs["error"] == "invalid_lookup_response"
-            assert w_bs["success"] is False and w_bs["error"] == "invalid_lookup_response"
+            for bad_stats in (
+                {"name": "轴承", "material_id": {"id": 1}, "sku": "BR-1"},
+                {"success": False},  # B-R10-01: 无 error 键的显式失败包络
+                {},                  # 缺身份空包
+            ):
+                bsp = _BadStatsProvider(bad_stats)
+                q_bs = bsp.query_stock("丝通")
+                w_out_bs = bsp.stock_out("丝通", 1, "consume", "", "op", True)
+                w_in_bs = bsp.stock_in("丝通", 1, "purchase", "", "op", True)
+                assert q_bs["success"] is False
+                assert w_out_bs["success"] is False
+                assert w_in_bs["success"] is False
             assert bad_stats_posts == []
             configure_synonyms({})
+
+            # 3h) m-R10-02: extra=None 与 extra.variants 含非字符串元素绝不得在澄清格式化时抛异常
+            class _NullableExtraProvider(DefaultProvider):
+                def __init__(self, fm_resp):
+                    super().__init__({})
+                    self._fm_resp = fm_resp
+
+                def http_get(self, path, params=None):
+                    if path == "/materials/product-stats":
+                        return {"success": False, "status_code": 404, "error": "not_found"}
+                    if path == "/fuzzy-match":
+                        return self._fm_resp
+                    return {"error": "unexpected"}
+
+            q_null_extra = _NullableExtraProvider({
+                "confident": False,
+                "best_match": {"name": "A", "entity_id": 1, "score": 95, "extra": None},
+                "candidates": [{"name": "A", "entity_id": 1, "score": 95, "extra": None}],
+            }).query_stock("A")
+            assert q_null_extra["success"] is False
+            assert q_null_extra["candidates"][0]["name"] == "A"
+
+            q_bad_vars = _NullableExtraProvider({
+                "confident": False,
+                "best_match": {"name": "A", "entity_id": 1, "score": 95, "extra": {"variants": [1]}},
+                "candidates": [{"name": "A", "entity_id": 1, "score": 95, "extra": {"variants": [1]}}],
+            }).query_stock("A")
+            assert q_bad_vars["success"] is False and q_bad_vars["error"] == "invalid_ambiguity_response"
 
             # 4) M-R5-03: 每次调用实时重校验 /auth/me，改绑与吊销立即生效并清空词表缓存
             auth_state = {"me": {"id": 5, "tenant_id": 2, "warehouse_id": 7}, "calls": 0}

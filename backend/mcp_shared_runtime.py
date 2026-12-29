@@ -303,6 +303,48 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False},
         })
 
+    # Case 3c (M-R10-01): Oversized successful read/resolution (ok=True, executed=False, say_kind='tell').
+    # Preserve material identity, SKU, ok=True, and truncation metadata instead of degrading to -32002.
+    if (
+        isinstance(payload_obj, dict)
+        and payload_obj.get('ok') is True
+        and payload_obj.get('executed') is False
+        and payload_obj.get('say_kind') == 'tell'
+    ):
+        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
+        compact_data = {}
+        for k, limit in (('name', 120), ('sku', 64), ('spec', 120)):
+            val = raw_data.get(k)
+            if isinstance(val, str) and val:
+                compact_data[k] = val[:limit] + ('…' if len(val) > limit else '')
+        if raw_data.get('entity_id') is not None:
+            compact_data['entity_id'] = raw_data.get('entity_id')
+        compact_data['truncated'] = True
+        if isinstance(raw_data.get('variants'), list):
+            compact_data['variants_truncated'] = True
+            compact_data['variants_total'] = raw_data.get('variants_total') or len(raw_data['variants'])
+        raw_say = str(payload_obj.get('say') or '')
+        compact_say = (raw_say[:240] + '…') if len(raw_say) > 240 else raw_say
+        compact_tell = {
+            'ok': True,
+            'executed': False,
+            'say': compact_say,
+            'say_kind': 'tell',
+            'data': compact_data,
+            'awaiting_confirm': None,
+        }
+        for include_sc in (True, False):
+            tell_res = {
+                'content': [{'type': 'text', 'text': _dump_compact(compact_tell)}],
+                'isError': False,
+            }
+            if include_sc:
+                tell_res['structuredContent'] = compact_tell
+            tell_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': tell_res})
+            if len(tell_frame.encode('utf-8')) <= max_bytes:
+                return tell_frame
+
     # Case 4: Any other oversized result frame (e.g. non-vocab read failure or huge id)
     if 'structuredContent' in res:
         res.pop('structuredContent', None)
