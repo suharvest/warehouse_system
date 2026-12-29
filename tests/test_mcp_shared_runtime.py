@@ -667,6 +667,32 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         ack_body = json.loads(parsed_ack['result']['content'][0]['text'])
         assert ack_body['ok'] is True and ack_body['executed'] is True
         assert ack_body['data']['name'] == '螺母' and ack_body['data']['out_qty'] == 400
+
+        # M-R5-04: name / unit / batch_no / to_location 各自超大时仍必须保底返回 ok=True/executed=True
+        for field_name in ('name', 'unit', 'batch_no', 'to_location'):
+            oversized_ack = {
+                'ok': True,
+                'executed': True,
+                'say': '出' * 5000,
+                'say_kind': 'tell',
+                'data': {field_name: '料' * 5000, 'out_qty': 1, 'after': 9},
+                'awaiting_confirm': None,
+            }
+            raw_ov = json.dumps({
+                'jsonrpc': '2.0',
+                'id': 88,
+                'result': {
+                    'content': [{'type': 'text', 'text': json.dumps(oversized_ack, ensure_ascii=False)}],
+                    'structuredContent': oversized_ack,
+                    'isError': False,
+                },
+            }, ensure_ascii=False)
+            bounded_ov = mcp_shared_runtime._enforce_ws_frame_budget(raw_ov)
+            assert len(bounded_ov.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+            parsed_ov = json.loads(bounded_ov)
+            assert 'error' not in parsed_ov
+            ov_body = json.loads(parsed_ov['result']['content'][0]['text'])
+            assert ov_body['ok'] is True and ov_body['executed'] is True
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

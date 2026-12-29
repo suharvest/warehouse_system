@@ -1,25 +1,18 @@
-"""查询词归一化 —— 与后端无关的公共前置处理。
+"""查询词归一化 —— 共享原语与非破坏性入口契约。
 
-语音链路送进来的查询词有两类固定噪声，跟 WMS 是本地库还是外部 ERP 无关：
+语音链路送进来的查询词常见两类噪声（ASR 中文数字/口语规格、LLM 引导前缀与同音词）。
+为避免在精确 SQL/ERP 查询前误改真实物料名（如 ``B一二三`` vs ``B123``、
+``M四`` vs ``M4``、``三安光电``）或绕过字面-vs-ITN 冲突检测，系统实行两层职责分离：
 
-1. **中文数字**：ASR 把编号逐字转写成 "一零零二零一" / "幺零零二零一"，
-   而所有 WMS 里存的都是 "100201"。
-2. **提示性前缀**：LLM 把用户话里的引导词一起塞进参数，
-   "按型号100201查" → ``product_name="型号100201"``。
+1. **MCP 工具入口（``normalize_query_literal``）**：仅做非破坏性首尾去空，
+   原样透传原始字面值；``batch_no`` / ``new_location`` 不经通用查询装饰器。
+2. **Provider / 后端匹配层（``normalize_query`` / ``normalize_for_match``）**：
+   先做字面精确匹配，再将 ITN、引导前缀剥离与同音词作为**非破坏性候选/冲突召回**
+   参与匹配与歧义检测（自有后端 ``DefaultProvider`` + ``FuzzyMatcher`` 与继承
+   ``LocalMatchMixin`` 的外部 ERP Provider 均已内置；自定义未继承 ``LocalMatchMixin``
+   的外部 Provider 若需口语归一化，应在其非精确匹配分支显式调用 ``normalize_query``）。
 
-这两件事在每个 Provider 里各修一遍是重复劳动，且实现必然漂移 —— 本地
-``FuzzyMatcher`` 有拼音容错和 SKU boost，``parts_wms`` 只有 difflib，同样的
-输入在两边表现完全不同。所以统一在 MCP 工具入口做一次，所有 Provider
-（包括客户自己写的）拿到的都是已经规整过的词，**客户 Provider 无需任何改动**。
-
-**边界**：这里只做「还原用户本意」，不做匹配用的激进归一化。去括号、去横杠、
-拆 token 那些会改变字面值，而归一化结果要原样传给 Provider —— ``parts_wms``
-在拉全量列表失败时会退化成拿这个词直接调 ERP 的精确查询接口
-(``parts_wms.py`` 的 ``_locate`` 退化分支)，字面值被破坏就查不到了。
-去标点属于各 Provider 匹配层的事，由它们自己决定（本地模式的
-``FuzzyMatcher._normalize`` 就在匹配时去标点，那是对的）。
-
-所有函数都是纯函数且幂等：``f(f(x)) == f(x)``。
+所有纯函数均委托唯一共享实现 ``backend/spoken_itn.py`` 并满足幂等性：``f(f(x)) == f(x)``。
 """
 
 import importlib.util

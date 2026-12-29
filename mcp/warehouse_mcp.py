@@ -1084,21 +1084,17 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
 
 def _normalize_query_args(*param_names: str):
-    """装饰器：把指定参数做查询词归一化后再交给 Provider。
+    """装饰器：在 MCP 工具入口对指定参数执行非破坏性字面透传（仅去除首尾空白）。
 
-    语音链路的两类固定噪声（ASR 的中文数字、LLM 塞进来的「型号」前缀）与
-    后端是谁无关，所以在工具入口统一处理一次，而不是让每个 Provider 各修
-    一遍 —— 本地 FuzzyMatcher 有拼音容错、parts_wms 只有 difflib，各修必然
-    行为不一致。放在这里，**客户自己写的 Provider 一行不用改**就能受益。
+    严禁在精确 SQL / ERP 查询前覆写中文数字、单位、引导前缀或同音词；
+    ITN、前缀剥离与同音词均在 Provider/后端层作为非破坏性候选与冲突校验执行
+    （``DefaultProvider`` / ``FuzzyMatcher`` 与 ``LocalMatchMixin`` 已内置；
+    自定义未继承 ``LocalMatchMixin`` 的外部 Provider 可在模糊分支按需调用
+    ``providers.normalize.normalize_query``）。
 
-    位置必须在 ``_antihallucination`` 之上、``log_mcp_call`` 之下：前者要拿到
-    已归一化的参数，后者是 async wrapper（FastMCP 2.13 用 to_thread 跑同步
-    工具），归一化是纯计算，放同步层即可。
-
-    用 ``signature.bind_partial`` 而不是直接翻 kwargs：MCP 过来的都是 kwargs，
-    但内部/测试可能用位置参数，绑定后两种都覆盖到。绑定失败（LLM 传了
-    schema 外的参数）不在这里报错，原样透传给 ``_antihallucination``，由它
-    的 TypeError 分支给出结构化提示。
+    位置必须在 ``_antihallucination`` 之上、``log_mcp_call`` 之下；
+    用 ``signature.bind_partial`` 同时兼容位置与关键字参数，绑定失败原样透传
+    给 ``_antihallucination`` 的 TypeError 分支。
     """
     def deco(fn):
         sig = inspect.signature(fn)
@@ -1399,8 +1395,8 @@ def get_today_statistics() -> dict:
         return _tool_error("统计查询", e)
 
 
-def _resolve_vocab_gate_scope(provider) -> tuple[int | None, dict | None]:
-    """解析词表导出将访问的本地仓库 ID，供人脸门禁在同一仓库作用域下验权。
+def _resolve_vocab_gate_scope(provider) -> tuple[int | None, dict | None, dict | None]:
+    """实时解析词表导出将访问的本地仓库 ID，供人脸门禁在同一仓库作用域下验权。
 
     M-R3-02：仅当作用域明确标记 ``is_local_warehouse=True``（自有后端 DefaultProvider）
     时才把本地整数 warehouse_id 透传给 ``_enforce_face``；外部 ERP 编码（如 ``"W2"`` 或
@@ -1409,42 +1405,44 @@ def _resolve_vocab_gate_scope(provider) -> tuple[int | None, dict | None]:
     """
     resolver = getattr(provider, "resolve_vocabulary_scope", None)
     if not callable(resolver):
-        return None, None
+        return None, None, None
     try:
         scope = resolver()
     except Exception as e:
-        return None, _tool_error("领域词表作用域解析", e)
+        return None, _tool_error("领域词表作用域解析", e), None
     if isinstance(scope, dict) and not scope.get("success", True):
-        return None, scope
+        return None, scope, None
     if not (isinstance(scope, dict) and scope.get("is_local_warehouse") is True):
-        return None, None
+        return None, None, scope if isinstance(scope, dict) else None
     wh_id = scope.get("warehouse_id")
     if isinstance(wh_id, int) and not isinstance(wh_id, bool):
-        return wh_id, None
+        return wh_id, None, scope
     if isinstance(wh_id, str) and wh_id.strip().isdigit():
-        return int(wh_id.strip()), None
-    return None, None
+        return int(wh_id.strip()), None, scope
+    return None, None, scope
 
 
 def _fetch_domain_vocabulary(limit: int = 80) -> dict:
-    """只读提取当前租户/仓库的物料词表（统一先解析仓库作用域并过人脸门禁）。"""
+    """只读提取当前租户/仓库的物料词表（统一先实时解析权威仓库作用域并过人脸门禁）。"""
     eff_limit = BaseProvider._normalize_vocab_limit(limit)
     try:
         provider = _get_provider()
     except Exception as e:
         return _tool_error("领域词表获取", e)
-    wh_id, scope_err = _resolve_vocab_gate_scope(provider)
+    wh_id, scope_err, resolved_scope = _resolve_vocab_gate_scope(provider)
     blocked, _ = _enforce_face("query", warehouse_id=wh_id)
     if blocked is not None:
         return blocked
     if scope_err is not None:
         return scope_err
     try:
-        if wh_id is not None:
-            sig = inspect.signature(provider.get_domain_vocabulary)
-            if "warehouse_id" in sig.parameters:
-                return provider.get_domain_vocabulary(limit=eff_limit, warehouse_id=wh_id)
-        return provider.get_domain_vocabulary(limit=eff_limit)
+        sig = inspect.signature(provider.get_domain_vocabulary)
+        kwargs: dict = {"limit": eff_limit}
+        if wh_id is not None and "warehouse_id" in sig.parameters:
+            kwargs["warehouse_id"] = wh_id
+        if resolved_scope is not None and "_resolved_scope" in sig.parameters:
+            kwargs["_resolved_scope"] = resolved_scope
+        return provider.get_domain_vocabulary(**kwargs)
     except Exception as e:
         return _tool_error("领域词表获取", e)
 

@@ -160,11 +160,24 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
                 payload_obj = None
     if isinstance(payload_obj, dict) and payload_obj.get('executed') is True:
         raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
-        compact_data = {
-            k: raw_data[k]
-            for k in ('name', 'out_qty', 'in_qty', 'moved_qty', 'after', 'unit', 'batch_no', 'to_location', 'low_stock')
-            if k in raw_data
+        _field_caps = {
+            'name': 80,
+            'unit': 16,
+            'batch_no': 64,
+            'to_location': 64,
         }
+        compact_data = {}
+        for k in ('name', 'out_qty', 'in_qty', 'moved_qty', 'after', 'unit', 'batch_no', 'to_location', 'low_stock'):
+            if k not in raw_data:
+                continue
+            val = raw_data[k]
+            if isinstance(val, str) and k in _field_caps and len(val) > _field_caps[k]:
+                val = val[: _field_caps[k] - 1] + '…'
+            elif isinstance(val, (str, int, float, bool)) or val is None:
+                pass
+            else:
+                continue
+            compact_data[k] = val
         raw_say = str(payload_obj.get('say') or '操作已执行完成。')
         compact_say = raw_say if len(raw_say) <= 180 else (raw_say[:170] + '…（详情已精简）')
         minimal_ack = {
@@ -176,27 +189,43 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             'awaiting_confirm': None,
         }
         safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
-        ack_frame = _dump_compact({
+        for include_sc in (True, False):
+            ack_result = {
+                'content': [{'type': 'text', 'text': _dump_compact(minimal_ack)}],
+                'isError': False,
+            }
+            if include_sc:
+                ack_result['structuredContent'] = minimal_ack
+            ack_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': ack_result})
+            if len(ack_frame.encode('utf-8')) <= max_bytes:
+                return ack_frame
+        # M-R5-04: 最终保底定长已执行确认帧（剥离全部可变字段，绝不降级成 -32002 错误）
+        bare_ack = {
+            'ok': True,
+            'executed': True,
+            'say': '操作已执行完成（详情过长已省略，请到系统核对）。',
+            'say_kind': 'tell',
+            'data': {},
+            'awaiting_confirm': None,
+        }
+        bare_frame = _dump_compact({
             'jsonrpc': '2.0',
             'id': safe_id,
             'result': {
-                'content': [{'type': 'text', 'text': _dump_compact(minimal_ack)}],
-                'structuredContent': minimal_ack,
+                'content': [{'type': 'text', 'text': _dump_compact(bare_ack)}],
                 'isError': False,
             },
         })
-        if len(ack_frame.encode('utf-8')) <= max_bytes:
-            return ack_frame
-        ack_frame_no_sc = _dump_compact({
+        if len(bare_frame.encode('utf-8')) <= max_bytes:
+            return bare_frame
+        return _dump_compact({
             'jsonrpc': '2.0',
-            'id': safe_id,
+            'id': None,
             'result': {
-                'content': [{'type': 'text', 'text': _dump_compact(minimal_ack)}],
+                'content': [{'type': 'text', 'text': _dump_compact(bare_ack)}],
                 'isError': False,
             },
         })
-        if len(ack_frame_no_sc.encode('utf-8')) <= max_bytes:
-            return ack_frame_no_sc
 
     # Case 4: Any other oversized result frame (e.g. non-vocab read failure or huge id)
     if 'structuredContent' in res:

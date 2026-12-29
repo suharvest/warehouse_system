@@ -9,6 +9,7 @@
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -267,6 +268,19 @@ class DefaultProvider(BaseProvider):
                             "error": syn_data.get("error", "lookup_failed"),
                             "message": syn_data.get("message") or "同音词冲突校验失败，已中止查询",
                         }
+                    # M-R5-01: 即使同音词未精确命中 product-stats，也须检查同音词经 ITN/模糊的强命中冲突
+                    syn_fm, syn_fm_err = self._fuzzy_match_materials(syn_name)
+                    if syn_fm_err is not None:
+                        return syn_fm_err
+                    for sc in self._collect_strong_candidates(syn_fm):
+                        sc_eid = sc.get("entity_id")
+                        if mid is not None and sc_eid == mid:
+                            continue
+                        sc_key = sc_eid if sc_eid is not None else sc.get("name")
+                        if sc_key not in seen_ids:
+                            seen_ids.add(sc_key)
+                            exact_same.append(sc)
+                            syn_hit_conflict = True
 
             if (not resolve_result.get("confident") and len(exact_same) > 1) or (
                 syn_hit_conflict and len(exact_same) > 1
@@ -347,31 +361,33 @@ class DefaultProvider(BaseProvider):
             resolve_result, fm_err = self._fuzzy_match_materials(product_name)
             if fm_err is not None:
                 return fm_err
-            if not resolve_result.get("confident"):
-                syn_name = apply_synonyms(product_name)
-                if syn_name and syn_name != product_name:
-                    syn_res, syn_fm_err = self._fuzzy_match_materials(syn_name)
-                    if syn_fm_err is not None:
-                        return syn_fm_err
-                    merged = self._merge_distinct_candidates(
-                        self._collect_strong_candidates(resolve_result)
-                        + self._collect_strong_candidates(syn_res)
-                    )
-                    if len(merged) > 1:
-                        items = "、".join(_fmt(c) for c in merged[:6])
-                        return {
-                            "success": False,
-                            "error": "ambiguous_name",
-                            "candidates": merged[:6],
-                            "message": (
-                                f"'{product_name}' 与同音词 '{syn_name}' 同时命中 {len(merged)} 个不同产品：{items}。"
-                                "请告知需要查询哪个（可指定规格或 SKU）"
-                            ),
-                        }
-                    if syn_res.get("confident") or (
-                        not resolve_result.get("candidates") and syn_res.get("candidates")
-                    ):
-                        resolve_result = syn_res
+            # M-R5-01: 无论原文模糊结果是否 confident，配置了同音词且产出不同词时
+            # 均须对称评估同音词，合并不同 material_id 的强命中以防漏检歧义。
+            syn_name = apply_synonyms(product_name)
+            if syn_name and syn_name != product_name:
+                syn_res, syn_fm_err = self._fuzzy_match_materials(syn_name)
+                if syn_fm_err is not None:
+                    return syn_fm_err
+                merged = self._merge_distinct_candidates(
+                    self._collect_strong_candidates(resolve_result)
+                    + self._collect_strong_candidates(syn_res)
+                )
+                if len(merged) > 1:
+                    items = "、".join(_fmt(c) for c in merged[:6])
+                    return {
+                        "success": False,
+                        "error": "ambiguous_name",
+                        "candidates": merged[:6],
+                        "message": (
+                            f"'{product_name}' 与同音词 '{syn_name}' 同时命中 {len(merged)} 个不同产品：{items}。"
+                            "请告知需要查询哪个（可指定规格或 SKU）"
+                        ),
+                    }
+                if not resolve_result.get("confident") and (
+                    syn_res.get("confident")
+                    or (not resolve_result.get("candidates") and syn_res.get("candidates"))
+                ):
+                    resolve_result = syn_res
 
             if resolve_result.get("confident") and resolve_result.get("best_match"):
                 best = resolve_result["best_match"]
@@ -537,13 +553,63 @@ class DefaultProvider(BaseProvider):
             or err in ("not_found", "product_not_found", "batch_not_found")
         )
 
+    @staticmethod
+    def _is_valid_candidate_item(item) -> bool:
+        if not isinstance(item, dict):
+            return False
+        name = item.get("name")
+        extra = item.get("extra")
+        if extra is not None and not isinstance(extra, dict):
+            return False
+        canon = (extra or {}).get("canonical_name")
+        if not (isinstance(name, str) and name) and not (isinstance(canon, str) and canon):
+            return False
+        score = item.get("score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+            return False
+        return True
+
     def _fuzzy_match_materials(self, q: str) -> tuple[dict | None, dict | None]:
-        """调用 /fuzzy-match 并严格 fail-closed：非 dict、含 error 或缺 candidates 列表一律中止。"""
+        """调用 /fuzzy-match 并严格 fail-closed（M-R5-02）：
+        校验顶层失败标记、候选元素结构、有限数值 score 及 confident/best_match 一致性。"""
         res = self.http_get("/fuzzy-match", params={"q": q, "entity_type": "material"})
-        if not isinstance(res, dict) or "error" in res or not isinstance(res.get("candidates"), list):
+        if (
+            not isinstance(res, dict)
+            or "error" in res
+            or res.get("success") is False
+            or not isinstance(res.get("candidates"), list)
+        ):
             err = (res.get("error") if isinstance(res, dict) else None) or "ambiguity_check_failed"
             msg = (res.get("message") if isinstance(res, dict) else None) or "物料歧义校验失败，已中止操作"
             return None, {"success": False, "error": err, "message": msg}
+        cands = res["candidates"]
+        if not all(self._is_valid_candidate_item(c) for c in cands):
+            return None, {
+                "success": False,
+                "error": "invalid_ambiguity_response",
+                "message": "物料歧义校验返回格式异常，已中止操作",
+            }
+        confident = res.get("confident")
+        if confident is not None and not isinstance(confident, bool):
+            return None, {
+                "success": False,
+                "error": "invalid_ambiguity_response",
+                "message": "物料歧义校验返回格式异常，已中止操作",
+            }
+        best = res.get("best_match")
+        if confident:
+            if not self._is_valid_candidate_item(best):
+                return None, {
+                    "success": False,
+                    "error": "invalid_ambiguity_response",
+                    "message": "物料歧义校验返回格式异常，已中止操作",
+                }
+        elif best is not None and not self._is_valid_candidate_item(best):
+            return None, {
+                "success": False,
+                "error": "invalid_ambiguity_response",
+                "message": "物料歧义校验返回格式异常，已中止操作",
+            }
         return res, None
 
     @staticmethod
@@ -892,104 +958,83 @@ class DefaultProvider(BaseProvider):
             return lk
 
     def resolve_vocabulary_scope(self) -> dict:
-        """解析当前会话权威的 (tenant_id, warehouse_id, scope_id)，严格 fail-closed。
+        """每次调用均向服务端 ``/auth/me`` 实时重校验权威作用域，严格 fail-closed（M-R5-03）。
 
-        M-R4-03：始终以服务端 ``/auth/me`` 返回的凭据身份为唯一权威来源；静态配置
-        ``tenant_id`` / ``warehouse_id`` 绝不可跳过 ``/auth/me`` 或覆盖 API Key 绑定，
-        若与权威绑定/授权仓库冲突则直接拒绝（``vocabulary_scope_mismatch``）。
+        - 绝不永久缓存授权作用域：凭据改绑仓库或吊销后立即感知，并在绑定变化或
+          鉴权失败时主动清空词表缓存；
+        - 静态配置 ``tenant_id`` / ``warehouse_id`` 不可跳过 ``/auth/me`` 或覆盖绑定，
+          冲突即拒绝（``vocabulary_scope_mismatch``）。
         """
-        if self._scope_resolved:
-            tid, wh_id = self._scope_tenant_id, self._scope_warehouse_id
-            return {
-                "success": True,
-                "tenant_id": tid,
-                "warehouse_id": wh_id,
-                "scope_id": self._format_scope_id(tid, wh_id),
-                "is_local_warehouse": True,
-            }
+        def _fail(err: str, msg: str) -> dict:
+            with self._scope_lock:
+                self._scope_tenant_id = None
+                self._scope_warehouse_id = None
+                self._scope_resolved = False
+            self._invalidate_vocab_cache()
+            return {"success": False, "error": err, "message": msg}
 
-        with self._scope_lock:
-            if self._scope_resolved:
-                tid, wh_id = self._scope_tenant_id, self._scope_warehouse_id
-                return {
-                    "success": True,
-                    "tenant_id": tid,
-                    "warehouse_id": wh_id,
-                    "scope_id": self._format_scope_id(tid, wh_id),
-                    "is_local_warehouse": True,
-                }
+        cfg_tid = self.config.get("tenant_id")
+        cfg_wh = self.config.get("warehouse_id")
 
-            cfg_tid = self.config.get("tenant_id")
-            cfg_wh = self.config.get("warehouse_id")
+        me = self.http_get("/auth/me")
+        if not isinstance(me, dict) or "error" in me or me.get("success") is False:
+            return _fail(
+                (me.get("error") if isinstance(me, dict) else None) or "vocabulary_scope_unavailable",
+                "获取当前租户作用域失败，拒绝导出领域词表",
+            )
+        tid = me.get("tenant_id")
+        if tid is None:
+            return _fail("vocabulary_scope_required", "全局管理员未绑定租户，拒绝导出跨租户领域词表")
+        if cfg_tid is not None and str(cfg_tid) != str(tid):
+            return _fail("vocabulary_scope_mismatch", "配置的租户与当前凭据绑定不一致，拒绝导出领域词表")
 
-            me = self.http_get("/auth/me")
-            if not isinstance(me, dict) or "error" in me:
-                return {
-                    "success": False,
-                    "error": (me.get("error") if isinstance(me, dict) else None) or "vocabulary_scope_unavailable",
-                    "message": "获取当前租户作用域失败，拒绝导出领域词表",
-                }
-            tid = me.get("tenant_id")
-            if tid is None:
-                return {
-                    "success": False,
-                    "error": "vocabulary_scope_required",
-                    "message": "全局管理员未绑定租户，拒绝导出跨租户领域词表",
-                }
-            if cfg_tid is not None and str(cfg_tid) != str(tid):
-                return {
-                    "success": False,
-                    "error": "vocabulary_scope_mismatch",
-                    "message": "配置的租户与当前凭据绑定不一致，拒绝导出领域词表",
-                }
-
-            auth_wh = me.get("warehouse_id")
-            if auth_wh is not None:
-                if cfg_wh is not None and str(cfg_wh) != str(auth_wh):
-                    return {
-                        "success": False,
-                        "error": "vocabulary_scope_mismatch",
-                        "message": "配置的仓库与当前凭据绑定不一致，拒绝导出领域词表",
-                    }
-                wh_id = auth_wh
+        auth_wh = me.get("warehouse_id")
+        if auth_wh is not None:
+            if cfg_wh is not None and str(cfg_wh) != str(auth_wh):
+                return _fail("vocabulary_scope_mismatch", "配置的仓库与当前凭据绑定不一致，拒绝导出领域词表")
+            wh_id = auth_wh
+        else:
+            wh_resp = self.http_get("/auth/warehouses")
+            if (
+                not isinstance(wh_resp, dict)
+                or "error" in wh_resp
+                or wh_resp.get("success") is False
+                or not isinstance(wh_resp.get("warehouses"), list)
+            ):
+                return _fail(
+                    (wh_resp.get("error") if isinstance(wh_resp, dict) else None) or "vocabulary_scope_unavailable",
+                    "获取当前仓库作用域失败，拒绝导出领域词表",
+                )
+            whs = [
+                w for w in wh_resp["warehouses"]
+                if isinstance(w, dict) and (w.get("tenant_id") is None or str(w.get("tenant_id")) == str(tid))
+            ]
+            wh_id = None
+            if cfg_wh is not None:
+                matched_cfg = next((w for w in whs if str(w.get("id")) == str(cfg_wh)), None)
+                if matched_cfg is None:
+                    return _fail("vocabulary_scope_mismatch", "配置的仓库不在当前凭据授权列表中，拒绝导出领域词表")
+                wh_id = matched_cfg.get("id")
             else:
-                wh_resp = self.http_get("/auth/warehouses")
-                if not isinstance(wh_resp, dict) or "error" in wh_resp or not isinstance(wh_resp.get("warehouses"), list):
-                    return {
-                        "success": False,
-                        "error": (wh_resp.get("error") if isinstance(wh_resp, dict) else None) or "vocabulary_scope_unavailable",
-                        "message": "获取当前仓库作用域失败，拒绝导出领域词表",
-                    }
-                whs = [
-                    w for w in wh_resp["warehouses"]
-                    if isinstance(w, dict) and (w.get("tenant_id") is None or str(w.get("tenant_id")) == str(tid))
-                ]
-                wh_id = None
-                if cfg_wh is not None:
-                    matched_cfg = next((w for w in whs if str(w.get("id")) == str(cfg_wh)), None)
-                    if matched_cfg is None:
-                        return {
-                            "success": False,
-                            "error": "vocabulary_scope_mismatch",
-                            "message": "配置的仓库不在当前凭据授权列表中，拒绝导出领域词表",
-                        }
-                    wh_id = matched_cfg.get("id")
-                else:
-                    default_whs = [w for w in whs if w.get("is_default")]
-                    if len(default_whs) == 1:
-                        wh_id = default_whs[0].get("id")
-                    elif len(whs) == 1:
-                        wh_id = whs[0].get("id")
-                if wh_id is None:
-                    return {
-                        "success": False,
-                        "error": "vocabulary_scope_required",
-                        "message": "当前凭据未绑定唯一默认仓库，拒绝导出领域词表",
-                    }
+                default_whs = [w for w in whs if w.get("is_default")]
+                if len(default_whs) == 1:
+                    wh_id = default_whs[0].get("id")
+                elif len(whs) == 1:
+                    wh_id = whs[0].get("id")
+            if wh_id is None:
+                return _fail("vocabulary_scope_required", "当前凭据未绑定唯一默认仓库，拒绝导出领域词表")
 
+        changed = False
+        with self._scope_lock:
+            if self._scope_resolved and (
+                self._scope_tenant_id != tid or self._scope_warehouse_id != wh_id
+            ):
+                changed = True
             self._scope_tenant_id = tid
             self._scope_warehouse_id = wh_id
             self._scope_resolved = True
+        if changed:
+            self._invalidate_vocab_cache()
 
         return {
             "success": True,
@@ -1004,10 +1049,11 @@ class DefaultProvider(BaseProvider):
         limit: int = BaseProvider.DEFAULT_VOCABULARY_LIMIT,
         *,
         warehouse_id: int | None = None,
+        _resolved_scope: dict | None = None,
     ) -> dict:
-        """从当前租户/仓库作用域提取去重物料词表（只读，single-flight + 版本防脏写 + 受限查询）。"""
+        """从当前租户/仓库作用域提取去重物料词表（只读，每次重校验权威作用域 + single-flight + 版本防脏写）。"""
         eff_limit = self._normalize_vocab_limit(limit)
-        scope = self.resolve_vocabulary_scope()
+        scope = _resolved_scope if isinstance(_resolved_scope, dict) else self.resolve_vocabulary_scope()
         if not scope.get("success"):
             return {
                 "success": False,

@@ -654,3 +654,84 @@ class TestSpokenSpecFuzzyResolution:
                     conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
                 if isolated_wh is not None:
                     conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))
+
+    def test_no_nested_pool_checkout_deadlock_on_cold_index_rebuild(self, admin_client, monkeypatch):
+        """M-R5-05: 脏索引冷重建时，_lookup_material_exact_with_itn_conflict 绝不持有外层连接
+        再嵌套借用连接池——在 pool_size=1, max_overflow=0 有界连接池 + 6 并发屏障压测下零死锁。"""
+        import threading
+        import sqlalchemy as sa
+        from sqlalchemy.pool import QueuePool
+        import app as app_mod
+        import fuzzy_match as fm_mod
+        from db import get_engine
+        from metadata import materials as _t_materials, warehouses as _t_warehouses
+
+        tag = uuid.uuid4().hex[:6]
+        orig_eng = get_engine()
+        # 仅在 SQLite 文件库上构造独立 pool_size=1, max_overflow=0 的有界连接池引擎模拟 MySQL 池耗尽场景
+        if orig_eng.dialect.name != "sqlite":
+            pytest.skip("bounded QueuePool test uses sqlite file engine")
+
+        isolated_wh = None
+        seeded_ids = []
+        bounded_eng = sa.create_engine(
+            str(orig_eng.url),
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=2,
+            connect_args={"check_same_thread": False},
+        )
+        try:
+            with orig_eng.begin() as conn:
+                isolated_wh = conn.execute(_t_warehouses.insert().values(
+                    slug=f"pool-wh-{tag}", name=f"池压测仓-{tag}",
+                    is_default=0, is_disabled=0, tenant_id=1,
+                )).inserted_primary_key[0]
+                m1 = conn.execute(_t_materials.insert().values(
+                    name=f"池料-{tag}", sku=f"PL1-{tag}", category="T", quantity=0,
+                    unit="pcs", safe_stock=0, location="",
+                    warehouse_id=isolated_wh, tenant_id=1, is_disabled=0,
+                )).inserted_primary_key[0]
+                seeded_ids.append(m1)
+
+            matcher = app_mod.get_fuzzy_matcher()
+            matcher.invalidate_cache(entity_type="material")
+            monkeypatch.setattr(app_mod, "get_engine", lambda: bounded_eng)
+            monkeypatch.setattr(fm_mod, "get_engine", lambda: bounded_eng)
+
+            barrier = threading.Barrier(6)
+            errors = []
+            results = []
+
+            def _worker():
+                try:
+                    barrier.wait(timeout=3)
+                    rows, conflict = app_mod._lookup_material_exact_with_itn_conflict(
+                        f"池料-{tag}",
+                        [_t_materials.c.warehouse_id == isolated_wh, _t_materials.c.tenant_id == 1],
+                        (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku),
+                        check_normalized_conflict=True,
+                        tenant_id=1,
+                        warehouse_id=isolated_wh,
+                    )
+                    results.append((len(rows), conflict))
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            assert not errors, f"Bounded pool deadlocked or errored: {errors}"
+            assert len(results) == 6
+            assert all(r == (1, False) for r in results)
+        finally:
+            bounded_eng.dispose()
+            with orig_eng.begin() as conn:
+                if seeded_ids:
+                    conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(seeded_ids)))
+                if isolated_wh is not None:
+                    conn.execute(_t_warehouses.delete().where(_t_warehouses.c.id == isolated_wh))
+            app_mod.get_fuzzy_matcher().invalidate_cache(entity_type="material")

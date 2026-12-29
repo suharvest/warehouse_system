@@ -3033,3 +3033,244 @@ class TestMCPDomainVocabulary:
                 conn.execute(_t_batches.delete().where(_t_batches.c.material_id.in_(inserted_mids)))
                 conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
             get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+    def test_r5_regressions_name_variant_conflict_synonym_query_malformed_and_scope_rebind(
+            self, monkeypatch, admin_client, default_warehouse_id):
+        """R5 回归（全部带数据库零写入与严格异常断言）：
+        - B-R5-01: 物料1='螺母M四' 与 物料2='螺母'(variant='M4') 并存时，
+          stock_out/stock_in('螺母M四') 均返回 ambiguous_name 且库存/流水零变化；
+        - M-R5-01: 丝通M4 + 四通M4 并存且配置 丝通->四通，query_stock('丝通M四') 与
+          精确+ITN 组合均对称返回 ambiguous_name；
+        - M-R5-02: /fuzzy-match 返回 {success:false,candidates:[]} / [null] / 非数字 score /
+          confident=true 但 best_match=null 均结构化 fail-closed，不发起写操作、不抛未捕获异常；
+        - M-R5-03: /auth/me 每次重校验——改绑、吊销、无静态配置重绑均感知并清空旧词表缓存。"""
+        from sqlalchemy import select as _select
+        from db import get_engine
+        from metadata import (
+            batch_consumptions as _t_bc,
+            batches as _t_batches,
+            inventory_records as _t_records,
+            materials as _t_materials,
+        )
+        from app import get_fuzzy_matcher
+        from providers.default import DefaultProvider
+        from providers.normalize import configure_synonyms, get_synonyms
+
+        warehouse_mcp = _import_warehouse_mcp()
+        tag = uuid.uuid4().hex[:6]
+        eng = get_engine()
+        inserted_mids = []
+        prev_syns = get_synonyms()
+
+        with eng.begin() as conn:
+            # B-R5-01: 物料1 名称含规格 '螺母M四-{tag}'；物料2 名称 '螺母-{tag}' + variant 'M4'
+            # 实际场景直接用 '螺母M四' 与 '螺母'(variant='M4')，避免 tag 隔断 name+variant 拼合
+            mid_nv1 = conn.execute(_t_materials.insert().values(
+                name="螺母M四", sku=f"NV1-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_nv1)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BNV1-{tag}", material_id=mid_nv1,
+                quantity=5, initial_quantity=5, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="N1", tenant_id=1,
+            ))
+
+            mid_nv2 = conn.execute(_t_materials.insert().values(
+                name="螺母", sku=f"NV2-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_nv2)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BNV2-{tag}", material_id=mid_nv2,
+                quantity=7, initial_quantity=7, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="N2", variant="M4", tenant_id=1,
+            ))
+
+            # M-R5-01: 丝通M4 与 四通M4 并存
+            mid_st4 = conn.execute(_t_materials.insert().values(
+                name=f"丝通M4-{tag}", sku=f"R5ST-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_st4)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BR5ST-{tag}", material_id=mid_st4,
+                quantity=3, initial_quantity=3, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="R1", tenant_id=1,
+            ))
+
+            mid_4t4 = conn.execute(_t_materials.insert().values(
+                name=f"四通M4-{tag}", sku=f"R54T-{tag}", category="Test", quantity=0,
+                unit="个", safe_stock=0, location="",
+                warehouse_id=default_warehouse_id, tenant_id=1, is_disabled=0,
+            )).inserted_primary_key[0]
+            inserted_mids.append(mid_4t4)
+            conn.execute(_t_batches.insert().values(
+                batch_no=f"BR54T-{tag}", material_id=mid_4t4,
+                quantity=6, initial_quantity=6, is_exhausted=0,
+                warehouse_id=default_warehouse_id, location="R2", tenant_id=1,
+            ))
+
+        get_fuzzy_matcher().invalidate_cache(entity_type="material")
+
+        class _LiveProvider(DefaultProvider):
+            def __init__(self):
+                super().__init__({})
+
+            def http_get(self, path, params=None):
+                r = admin_client.get(f"/api{path}", params=params or {})
+                if r.status_code >= 400:
+                    return {"success": False, "status_code": r.status_code, "error": r.text}
+                return r.json()
+
+            def http_post(self, path, payload=None):
+                r = admin_client.post(f"/api{path}", json=payload or {})
+                if r.status_code >= 400:
+                    return {"success": False, "status_code": r.status_code, "error": r.text}
+                return r.json()
+
+        try:
+            monkeypatch.setattr(warehouse_mcp, "_get_provider", lambda: _LiveProvider())
+            monkeypatch.setattr(warehouse_mcp, "_enforce_face", lambda *a, **k: (None, None))
+            o_fn = getattr(warehouse_mcp.stock_out, "fn", warehouse_mcp.stock_out)
+            i_fn = getattr(warehouse_mcp.stock_in, "fn", warehouse_mcp.stock_in)
+            qs_fn = getattr(warehouse_mcp.query_stock, "fn", warehouse_mcp.query_stock)
+
+            # 1) B-R5-01: '螺母M四' 必须检测到 '螺母'(variant='M4') 冲突，出库/入库均返回 ask 且零改动
+            for resp in (
+                asyncio.run(o_fn(product_name="螺母M四", quantity=1)),
+                asyncio.run(i_fn(product_name="螺母M四", quantity=1)),
+            ):
+                assert resp["ok"] is False and resp["executed"] is False and resp["say_kind"] == "ask"
+                cids = {c.get("entity_id") for c in resp["data"]["candidates"]}
+                assert {mid_nv1, mid_nv2}.issubset(cids)
+
+            # 2) M-R5-01: 丝通->四通 下 query_stock('丝通M四-{tag}') 与精确+ITN 组合均对称报歧义
+            configure_synonyms({"丝通": "四通"})
+            # 2a) 双边均走 ITN/模糊：丝通M四-{tag} vs 四通M4-{tag}
+            q_both_itn = asyncio.run(qs_fn(product_name=f"丝通M四-{tag}"))
+            assert q_both_itn["ok"] is False and q_both_itn["say_kind"] == "ask"
+            assert {mid_st4, mid_4t4}.issubset({c.get("entity_id") for c in q_both_itn["data"]["candidates"]})
+            # 2b) 原文精确命中 + 同音走 ITN：丝通M4-{tag} vs 四通M4-{tag}
+            q_exact_plus_syn = asyncio.run(qs_fn(product_name=f"丝通M4-{tag}"))
+            assert q_exact_plus_syn["ok"] is False and q_exact_plus_syn["say_kind"] == "ask"
+            assert {mid_st4, mid_4t4}.issubset({c.get("entity_id") for c in q_exact_plus_syn["data"]["candidates"]})
+            # 写操作也零改动
+            o_both_itn = asyncio.run(o_fn(product_name=f"丝通M四-{tag}", quantity=1))
+            assert o_both_itn["ok"] is False and o_both_itn["executed"] is False and o_both_itn["say_kind"] == "ask"
+            configure_synonyms({})
+
+            with eng.connect() as conn:
+                qtys = dict(conn.execute(
+                    _select(_t_batches.c.batch_no, _t_batches.c.quantity)
+                    .where(_t_batches.c.material_id.in_(inserted_mids))
+                ).fetchall())
+                rec_cnt = conn.execute(
+                    _select(_t_records.c.id).where(_t_records.c.material_id.in_(inserted_mids))
+                ).fetchall()
+                bc_cnt = conn.execute(
+                    _select(_t_bc.c.id).where(
+                        _t_bc.c.batch_id.in_(
+                            _select(_t_batches.c.id).where(_t_batches.c.material_id.in_(inserted_mids))
+                        )
+                    )
+                ).fetchall()
+            assert qtys == {
+                f"BNV1-{tag}": 5, f"BNV2-{tag}": 7, f"BR5ST-{tag}": 3, f"BR54T-{tag}": 6,
+            }
+            assert rec_cnt == []
+            assert bc_cnt == []
+
+            # 3) M-R5-02: 各类畸形 /fuzzy-match 响应一律结构化 fail-closed，绝不发写请求或抛异常
+            configure_synonyms({"丝通": "四通"})
+            bad_payloads = [
+                {"success": False, "candidates": []},
+                {"candidates": [None]},
+                {"candidates": [{"name": "x", "score": "invalid"}]},
+                {"candidates": [{"name": "x", "score": float("nan")}]},
+                {"confident": True, "best_match": None, "candidates": []},
+            ]
+            for bad_fm in bad_payloads:
+                posted = []
+
+                class _BadFmProvider(DefaultProvider):
+                    def __init__(self, fm_resp):
+                        super().__init__({})
+                        self._fm_resp = fm_resp
+
+                    def http_get(self, path, params=None):
+                        if path == "/materials/product-stats" and params.get("name") == "丝通M四":
+                            return {"success": False, "status_code": 404, "error": "产品不存在"}
+                        if path == "/materials/product-stats" and params.get("name") == "四通M四":
+                            return {"name": "四通M四", "sku": "S", "material_id": 2, "current_stock": 5, "unit": "个"}
+                        if path == "/fuzzy-match":
+                            return self._fm_resp
+                        return {"error": "unexpected"}
+
+                    def http_post(self, path, data=None):
+                        posted.append((path, data))
+                        return {"success": True}
+
+                bp = _BadFmProvider(bad_fm)
+                w_res = bp.stock_out("丝通M四", 1, "consume", "", "op", True)
+                assert w_res["success"] is False
+                assert posted == [], f"Malformed /fuzzy-match {bad_fm!r} must not submit write"
+                q_res = bp.query_stock("丝通M四")
+                assert q_res["success"] is False
+            configure_synonyms({})
+
+            # 4) M-R5-03: 每次调用实时重校验 /auth/me，改绑与吊销立即生效并清空词表缓存
+            auth_state = {"me": {"id": 5, "tenant_id": 2, "warehouse_id": 7}, "calls": 0}
+            mat_calls = []
+
+            class _RebindProvider(DefaultProvider):
+                def __init__(self, cfg):
+                    super().__init__(cfg)
+
+                def http_get(self, path, params=None):
+                    if path == "/auth/me":
+                        auth_state["calls"] += 1
+                        return auth_state["me"]
+                    if path == "/materials/all":
+                        mat_calls.append(params["warehouse_id"])
+                        return [{"name": f"仓{params['warehouse_id']}词条", "quantity": 5}]
+                    return {"error": "unexpected"}
+
+            # 4a) 静态配置 warehouse_id=7，服务端改绑到 9 -> 二次校验立即报 vocabulary_scope_mismatch
+            p_cfg = _RebindProvider({"warehouse_id": 7})
+            s1 = p_cfg.resolve_vocabulary_scope()
+            assert s1["success"] is True and s1["warehouse_id"] == 7 and auth_state["calls"] == 1
+            auth_state["me"] = {"id": 5, "tenant_id": 2, "warehouse_id": 9}
+            s2 = p_cfg.resolve_vocabulary_scope()
+            assert s2["success"] is False and s2["error"] == "vocabulary_scope_mismatch"
+            assert auth_state["calls"] == 2
+
+            # 4b) 无静态配置，先拉仓 7 再改绑到仓 9，然后吊销 -> 缓存自动失效、拉新仓、吊销后拒导出
+            auth_state["me"] = {"id": 5, "tenant_id": 2, "warehouse_id": 7}
+            p_dyn = _RebindProvider({})
+            v1 = p_dyn.get_domain_vocabulary()
+            assert v1["success"] is True and v1["terms"] == ["仓7词条"]
+            auth_state["me"] = {"id": 5, "tenant_id": 2, "warehouse_id": 9}
+            v2 = p_dyn.get_domain_vocabulary()
+            assert v2["success"] is True and v2["terms"] == ["仓9词条"] and v2["scope_id"] == "t2:w9"
+            auth_state["me"] = {"success": False, "status_code": 401, "error": "revoked"}
+            v3 = p_dyn.get_domain_vocabulary()
+            assert v3["success"] is False
+            assert p_dyn._vocab_cache == {}
+        finally:
+            configure_synonyms(prev_syns)
+            with eng.begin() as conn:
+                rec_ids = [
+                    r[0] for r in conn.execute(
+                        _select(_t_records.c.id).where(_t_records.c.material_id.in_(inserted_mids))
+                    ).fetchall()
+                ]
+                if rec_ids:
+                    conn.execute(_t_bc.delete().where(_t_bc.c.record_id.in_(rec_ids)))
+                conn.execute(_t_records.delete().where(_t_records.c.material_id.in_(inserted_mids)))
+                conn.execute(_t_batches.delete().where(_t_batches.c.material_id.in_(inserted_mids)))
+                conn.execute(_t_materials.delete().where(_t_materials.c.id.in_(inserted_mids)))
+            get_fuzzy_matcher().invalidate_cache(entity_type="material")

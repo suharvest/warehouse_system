@@ -208,16 +208,18 @@ class FuzzyMatcher:
                             "tokens": self._tokenize(combined_rev),
                             "pinyin": self._get_pinyin(self._normalize(combined_rev)),
                         }, bucket)
-                self._material_norm_index = norm_index
-                self._material_norm_keys_by_id = norm_keys_by_id
-
-                # 索引 "name + variant" 组合（复用上面查好的 variant_rows）
+                # 索引 "name + variant" 组合（复用上面查好的 variant_rows），
+                # 同步写入 _material_norm_index 保证精确写路径与模糊匹配冲突口径完全一致（B-R5-01）。
                 for row in variant_rows:
                     mid, name, sku, category, tid, whid, variant = (
                         row.id, row.name, row.sku, row.category,
                         row.tenant_id, row.warehouse_id, row.variant,
                     )
                     combined = f"{name} {variant}"
+                    norm_comb = self._normalize(combined)
+                    if norm_comb:
+                        norm_index.setdefault(norm_comb, set()).add(mid)
+                        norm_keys_by_id.setdefault(mid, set()).add(norm_comb)
                     self._add_entry("material", mid, {
                         "name": combined, "entity_type": "material", "entity_id": mid,
                         "tenant_id": tid, "warehouse_id": whid,
@@ -227,8 +229,10 @@ class FuzzyMatcher:
                             "variants": variants_by_mid.get(mid, []),
                         },
                         "tokens": self._tokenize(combined),
-                        "pinyin": self._get_pinyin(self._normalize(combined)),
+                        "pinyin": self._get_pinyin(norm_comb),
                     }, bucket)
+                self._material_norm_index = norm_index
+                self._material_norm_keys_by_id = norm_keys_by_id
 
             elif entity_type == "contact":
                 stmt = select(
