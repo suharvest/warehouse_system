@@ -903,3 +903,79 @@ class TestReviewFindings:
         item, err = p._locate("M四", fuzzy=True)
         assert item is None and err["error"] == "ambiguous_name"
         assert {c["extra"]["sku"] for c in err["candidates"]} == {"M4", "M四"}
+
+    def test_erp_prefix_and_synonym_preserve_all_competing_targets(self):
+        """B-R7-02: 外部 ERP 匹配同时保留原文、无同音去前缀/ITN、原始同音、完整归一化四类解释，
+        Indexed 快路径与自定义 _score 慢路径均不得因配置同音词静默改写目标。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        from providers.normalize import configure_synonyms
+
+        catalog = [
+            {"name": "丝通M4", "code": "AA", "spec": ""},
+            {"name": "轴承M4", "code": "BB", "spec": ""},
+        ]
+
+        class FastP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+
+            def __init__(self, tenant):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+
+            def _fetch_items(self):
+                return list(catalog), None
+
+        class SlowP(FastP):
+            def _score(self, query, item):
+                return super()._score(query, item)
+
+        try:
+            for idx, syn_map in enumerate((
+                {"丝通M4": "轴承M4"},   # post-ITN 同音键
+                {"丝通M四": "轴承M4"},  # pre-ITN 原始同音键
+            )):
+                configure_synonyms(syn_map)
+                for cls in (FastP, SlowP):
+                    self._fresh()
+                    p = cls(f"TERPSYN-{idx}-{cls.__name__}")
+                    item, err = p._locate("型号丝通M四", fuzzy=True)
+                    assert item is None and err["error"] == "ambiguous_name", (
+                        f"{cls.__name__} with {syn_map} should return ambiguous_name, got {item}, {err}"
+                    )
+                    assert {c["extra"]["sku"] for c in err["candidates"]} == {"AA", "BB"}
+        finally:
+            configure_synonyms({})
+
+    def test_failed_mandatory_refresh_never_authorizes_stale_normalized_match(self):
+        """M-R7-02: 缓存仅靠归一化命中（如 M四 -> M4）且强制刷新失败时，
+        绝不得回退过期缓存授权旧目标，必须返回结构化刷新失败错误。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TSTALENORM"}
+                self.fail = False
+
+            def _fetch_items(self):
+                if self.fail:
+                    return None, {"success": False, "error": "timeout", "message": "ERP 超时"}
+                return [{"name": "螺母", "code": "M4", "spec": ""}], None
+
+        p = P()
+        # 1) 预热缓存（含 M4）
+        hit, err = p._locate("M4", fuzzy=True)
+        assert err is None and hit["code"] == "M4"
+
+        # 2) ERP 故障后查 M四（非字面命中，强制刷新失败）-> 必须 fail-closed，绝不返回旧 M4
+        p.fail = True
+        hit_stale, err_stale = p._locate("M四", fuzzy=True)
+        assert hit_stale is None
+        assert err_stale is not None and err_stale["success"] is False
+        assert err_stale["error"] == "timeout"
+
+        # 3) 查字面精确存在的 M4 仍可安全命中缓存
+        hit_lit, err_lit = p._locate("M4", fuzzy=True)
+        assert err_lit is None and hit_lit["code"] == "M4"

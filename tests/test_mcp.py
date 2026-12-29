@@ -3276,15 +3276,21 @@ class TestMCPDomainVocabulary:
             assert rec_cnt == []
             assert bc_cnt == []
 
-            # 2e) M-R6-02: 唯一强命中仅属于同音模糊分支时（错词M四 -> 轴承M四 -> 轴承M4），写操作正常执行
-            configure_synonyms({"错词": "轴承"})
+            # 2e) M-R6-02 / m-R7-01: 真正纯模糊同音写路径（全部同音变体均确认 product-stats 404，仅 fuzzy 唯一强命中）
+            configure_synonyms({f"错词M4-{tag}": f"轴承M四-{tag}"})
+            syn_cands = DefaultProvider._synonym_variants(f"错词M四-{tag}")
+            assert syn_cands == [f"轴承M四-{tag}"]
+            for sc_name in syn_cands:
+                assert admin_client.get(
+                    "/api/materials/product-stats", params={"name": sc_name}
+                ).status_code == 404
             o_syn_unique = asyncio.run(o_fn(product_name=f"错词M四-{tag}", quantity=2))
             assert o_syn_unique["ok"] is True and o_syn_unique["executed"] is True
             assert o_syn_unique["data"]["name"] == f"轴承M4-{tag}"
             assert o_syn_unique["data"]["after"] == 7
             configure_synonyms({})
 
-            # 3) M-R5-02 / M-R6-01: 各类畸形或自相矛盾的 /fuzzy-match 响应一律结构化 fail-closed
+            # 3) M-R5-02 / M-R6-01 / M-R7-03: 各类畸形或自相矛盾的 /fuzzy-match 响应一律结构化 fail-closed
             configure_synonyms({"丝通": "四通"})
             bad_payloads = [
                 {"success": False, "candidates": []},
@@ -3302,6 +3308,17 @@ class TestMCPDomainVocabulary:
                     "confident": True,
                     "best_match": {"name": "丝通M4", "entity_id": 1, "score": 100},
                     "candidates": [{"name": "四通M4", "entity_id": 2, "score": 100}],
+                },
+                # M-R7-03: best_match 与 candidates[0] 的 variant 或 sku 矛盾
+                {
+                    "confident": True,
+                    "best_match": {"name": "轴承", "entity_id": 1, "score": 100, "extra": {"variant": "M6"}},
+                    "candidates": [{"name": "轴承", "entity_id": 1, "score": 100, "extra": {"variant": "M4"}}],
+                },
+                {
+                    "confident": True,
+                    "best_match": {"name": "轴承", "entity_id": 1, "score": 100, "extra": {"sku": "SKU-A"}},
+                    "candidates": [{"name": "轴承", "entity_id": 1, "score": 100, "extra": {"sku": "SKU-B"}}],
                 },
             ]
             for bad_fm in bad_payloads:
@@ -3331,6 +3348,89 @@ class TestMCPDomainVocabulary:
                 assert posted == [], f"Malformed /fuzzy-match {bad_fm!r} must not submit write"
                 q_res = bp.query_stock("丝通M四")
                 assert q_res["success"] is False
+            configure_synonyms({})
+
+            # 3b) B-R7-01: 两个同音解释分别命中同一物料的不同规格（M4 vs M6）-> 出入库均澄清且零 POST
+            configure_synonyms({"丝通M四": "轴承 M4", "丝通M4": "轴承 M6"})
+            var_posts = []
+
+            class _VariantConflictProvider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    params = params or {}
+                    if path == "/materials/product-stats":
+                        return {"success": False, "status_code": 404, "error": "not_found"}
+                    if path == "/fuzzy-match":
+                        q = params.get("q")
+                        if q == "轴承 M4":
+                            c = {"name": "轴承 M4", "entity_id": 1, "score": 100.0,
+                                 "extra": {"canonical_name": "轴承", "variant": "M4", "sku": "BRG"}}
+                            return {"confident": True, "best_match": c, "candidates": [c]}
+                        if q == "轴承 M6":
+                            c = {"name": "轴承 M6", "entity_id": 1, "score": 100.0,
+                                 "extra": {"canonical_name": "轴承", "variant": "M6", "sku": "BRG"}}
+                            return {"confident": True, "best_match": c, "candidates": [c]}
+                        return {"confident": False, "best_match": None, "candidates": []}
+                    return {"error": "unexpected"}
+
+                def http_post(self, path, data=None):
+                    var_posts.append((path, data))
+                    return {"success": True}
+
+            vp = _VariantConflictProvider()
+            for w_resp in (
+                vp.stock_out("丝通M四", 1, "consume", "", "op", True),
+                vp.stock_in("丝通M四", 1, "purchase", "", "op", True),
+            ):
+                assert w_resp["success"] is False and w_resp["error"] == "ambiguous_name"
+                assert {c["extra"]["variant"] for c in w_resp["candidates"]} == {"M4", "M6"}
+            q_var = vp.query_stock("丝通M四")
+            assert q_var["success"] is False and q_var["error"] == "ambiguous_name"
+            assert {c["extra"]["variant"] for c in q_var["candidates"]} == {"M4", "M6"}
+            assert var_posts == []
+            configure_synonyms({})
+
+            # 3c) M-R7-01: 一个同音词精确命中 + 另一个同音词 404 但模糊强命中 -> 读/写一致返回 ambiguous_name
+            configure_synonyms({"丝通M四": "轴承M4", "丝通M4": "电机M四"})
+            mixed_posts = []
+
+            class _MixedSynProvider(DefaultProvider):
+                def __init__(self):
+                    super().__init__({})
+
+                def http_get(self, path, params=None):
+                    params = params or {}
+                    if path == "/materials/product-stats":
+                        if params.get("name") == "轴承M4":
+                            return {"name": "轴承M4", "sku": "B1", "material_id": 1, "current_stock": 5, "unit": "个"}
+                        return {"success": False, "status_code": 404, "error": "not_found"}
+                    if path == "/fuzzy-match":
+                        q = params.get("q")
+                        if q == "轴承M4":
+                            c = {"name": "轴承M4", "entity_id": 1, "score": 100.0,
+                                 "extra": {"canonical_name": "轴承M4", "sku": "B1"}}
+                            return {"confident": True, "best_match": c, "candidates": [c]}
+                        if q == "电机M四":
+                            c = {"name": "电机M4", "entity_id": 2, "score": 100.0,
+                                 "extra": {"canonical_name": "电机M4", "sku": "D2"}}
+                            return {"confident": True, "best_match": c, "candidates": [c]}
+                        return {"confident": False, "best_match": None, "candidates": []}
+                    return {"error": "unexpected"}
+
+                def http_post(self, path, data=None):
+                    mixed_posts.append((path, data))
+                    return {"success": True}
+
+            mp = _MixedSynProvider()
+            q_mix = mp.query_stock("丝通M四")
+            w_mix = mp.stock_out("丝通M四", 1, "consume", "", "op", True)
+            assert q_mix["success"] is False and q_mix["error"] == "ambiguous_name"
+            assert {c["entity_id"] for c in q_mix["candidates"]} == {1, 2}
+            assert w_mix["success"] is False and w_mix["error"] == "ambiguous_name"
+            assert {c["entity_id"] for c in w_mix["candidates"]} == {1, 2}
+            assert mixed_posts == []
             configure_synonyms({})
 
             # 4) M-R5-03: 每次调用实时重校验 /auth/me，改绑与吊销立即生效并清空词表缓存

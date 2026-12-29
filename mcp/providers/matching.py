@@ -36,7 +36,7 @@ from collections import OrderedDict
 from pypinyin import Style, lazy_pinyin
 from rapidfuzz import fuzz
 
-from .normalize import cn_digits_to_arabic, normalize_for_match, normalize_query
+from .normalize import apply_synonyms, cn_digits_to_arabic, normalize_for_match, normalize_query
 
 logger = logging.getLogger("WarehouseMCP")
 
@@ -412,30 +412,41 @@ class LocalMatchMixin:
 
         ``items`` 既可以是原始 dict 列表，也可以是 ``_Indexed`` 列表；后者
         走预计算快路径。子类覆盖了 ``_score`` 时一律走 dict 慢路径。
-        同时以非破坏性方式评估 ``normalize_query(query)``（处理引导前缀与
-        配置的同音词），若原始字面与归一化结果各自命中不同条目，两者均保留
-        满分触发歧义澄清，绝不静默丢弃字面条目。
+        同时以非破坏性方式评估全部适用解释（原文、无同音归一化、原始同音替换、
+        原始同音后再归一化、完整归一化含同音替换），若不同解释各自命中不同条目，
+        均保留满分触发歧义澄清，绝不静默丢弃任一解释（B-R7-02）。
         """
-        q = _Query(query)
-        alt_raw = normalize_query(query)
-        q_alt = _Query(alt_raw) if (isinstance(alt_raw, str) and alt_raw != query) else None
+        raw_syn = apply_synonyms(query) if isinstance(query, str) else query
+        variants: list[str] = []
+        for cand_q in (
+            query,
+            normalize_query(query, synonyms={}),
+            raw_syn,
+            normalize_query(raw_syn, synonyms={}) if raw_syn != query else "",
+            normalize_query(query),
+        ):
+            if isinstance(cand_q, str) and cand_q and cand_q not in variants:
+                variants.append(cand_q)
+        queries = [_Query(v) for v in variants] if variants else [_Query(query)]
         if items and isinstance(items[0], _Indexed) and not self._uses_custom_score():
-            if q_alt is not None:
+            if len(queries) == 1:
+                q0 = queries[0]
+                scored = [(self._score_indexed(q0, e), e.raw) for e in items]
+            else:
                 scored = [
-                    (max(self._score_indexed(q, e), self._score_indexed(q_alt, e)), e.raw)
+                    (max(self._score_indexed(qv, e) for qv in queries), e.raw)
                     for e in items
                 ]
-            else:
-                scored = [(self._score_indexed(q, e), e.raw) for e in items]
         else:
             plain = [e.raw if isinstance(e, _Indexed) else e for e in items]
-            if q_alt is not None:
+            if len(queries) == 1:
+                q0 = queries[0]
+                scored = [(self._score(q0, it), it) for it in plain]
+            else:
                 scored = [
-                    (max(self._score(q, it), self._score(q_alt, it)), it)
+                    (max(self._score(qv, it) for qv in queries), it)
                     for it in plain
                 ]
-            else:
-                scored = [(self._score(q, it), it) for it in plain]
         scored = [x for x in scored if x[0] >= self.MATCH.candidate_floor]
         scored.sort(key=lambda x: x[0], reverse=True)
         return scored
@@ -554,10 +565,11 @@ class LocalMatchMixin:
             auth_fp,
         )
 
-    def _load_items(self, force: bool = False):
+    def _load_items(self, force: bool = False, allow_stale: bool = True):
         """取全量列表，带缓存和预计算索引。
 
-        返回 ``(indexed_list, error, from_cache)``。``force=True`` 跳过缓存。
+        返回 ``(indexed_list, error, from_cache)``。``force=True`` 跳过缓存；
+        ``allow_stale=False`` 时拉取失败直接上报错误，绝不回退过期缓存（M-R7-02）。
         """
         key = self._cache_key()
         now = time.monotonic()
@@ -581,17 +593,17 @@ class LocalMatchMixin:
                 if force and (before_ts is None or cur.fetched_at > before_ts):
                     # 等锁期间别的线程刚拉过，直接复用，别再打一次对方接口
                     return cur.indexed, None, True
-            return self._do_fetch(key, force)
+            return self._do_fetch(key, force, allow_stale=allow_stale)
 
-    def _do_fetch(self, key, force: bool):
+    def _do_fetch(self, key, force: bool, allow_stale: bool = True):
         """真正发起一次拉取并回填缓存。调用方必须已持有该 key 的取数锁。"""
         now = time.monotonic()
         entry = _item_cache.get(key)
         items, err = self._fetch_items()
         if err:
-            # 拉取失败时宁可用过期数据也不要直接失败 —— 对方 ERP 抖一下不该
-            # 让用户完全查不了东西。但要留痕，否则会掩盖长时间的接口故障。
-            if entry is not None:
+            # 常规查询失败时宁可用过期数据也不要直接失败；但强制权威复核
+            # （allow_stale=False，如缓存仅靠归一化命中）必须如实报错，绝不静默授权旧缓存。
+            if allow_stale and entry is not None:
                 logger.warning(
                     "拉取全量失败，回退到 %.0fs 前的缓存: %s",
                     now - entry.fetched_at, (err or {}).get("message", err))
@@ -644,9 +656,16 @@ class LocalMatchMixin:
             lit = self._literal_matches(query, indexed)
             if not lit and from_cache and self._may_force_refresh():
                 logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
-                fresh, err2, _ = self._load_items(force=True)
-                if err2 is None:
-                    lit = self._literal_matches(query, fresh)
+                fresh, err2, _ = self._load_items(force=True, allow_stale=False)
+                if err2 is not None:
+                    return None, {
+                        "success": False,
+                        "error": (err2.get("error") if isinstance(err2, dict) else None)
+                        or "catalog_refresh_failed",
+                        "message": (err2.get("message") if isinstance(err2, dict) else None)
+                        or "ERP 物料目录刷新失败，无法精确校验物料",
+                    }
+                lit = self._literal_matches(query, fresh)
             if not lit:
                 err = self._not_found(query)
                 err["message"] = err.get("message", "").replace("未找到", "未精确匹配到")
@@ -659,9 +678,9 @@ class LocalMatchMixin:
 
         ranked = self._dedupe(self._rank(query, indexed) if indexed else [])
 
-        # 缓存里没有**字面精确**命中 → 强制刷新一次再判（M-R3-05 / M-R4-01）。
+        # 缓存里没有**字面精确**命中 → 强制权威刷新一次再判（M-R3-05 / M-R4-01 / M-R7-02）。
         # 无论是否覆写 _score()，仅靠 ITN/归一化得到 1.0 分不算字面命中；
-        # 刷新返回空目录时也必须替换旧排序。
+        # 刷新返回空目录时也必须替换旧排序；刷新失败时绝不可回退旧缓存授权归一化匹配。
         has_literal_top = (
             bool(ranked)
             and ranked[0][0] >= 0.999
@@ -669,9 +688,16 @@ class LocalMatchMixin:
         )
         if from_cache and not has_literal_top and self._may_force_refresh():
             logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
-            fresh, err2, _ = self._load_items(force=True)
-            if err2 is None:
-                ranked = self._dedupe(self._rank(query, fresh) if fresh else [])
+            fresh, err2, _ = self._load_items(force=True, allow_stale=False)
+            if err2 is not None:
+                return None, {
+                    "success": False,
+                    "error": (err2.get("error") if isinstance(err2, dict) else None)
+                    or "catalog_refresh_failed",
+                    "message": (err2.get("message") if isinstance(err2, dict) else None)
+                    or "ERP 物料目录刷新失败，无法确认是否存在新增字面同名物料，已中止匹配",
+                }
+            ranked = self._dedupe(self._rank(query, fresh) if fresh else [])
 
         if not ranked:
             return None, self._not_found(query)
