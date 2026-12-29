@@ -910,6 +910,63 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         assert len(search_body['data']['items']) >= 1
         assert search_body['data']['items'][0]['sku'] == 'SK-0'
         assert search_body['data']['items'][0]['stock'] == 10
+
+        # m-R12-01: 搜索响应从 _wrap_response("search", ...) 端到端到 _enforce_ws_frame_budget 须保留 sku 与 location
+        raw_search_prov = {
+            'success': True,
+            'total': 5,
+            'items': [
+                {
+                    'name': ('长物料名称' * 90) + str(i),
+                    'sku': f'SKU{i}',
+                    'location': f'LOC-{i}',
+                    'current_stock': i,
+                    'unit': '个',
+                }
+                for i in range(5)
+            ],
+        }
+        wrapped_srch = warehouse_mcp._wrap_response('search', raw_search_prov)
+        raw_srch_frame = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 97,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(wrapped_srch, ensure_ascii=False)}],
+                'structuredContent': wrapped_srch,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        bounded_srch = mcp_shared_runtime._enforce_ws_frame_budget(raw_srch_frame)
+        assert len(bounded_srch.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        srch_body = json.loads(json.loads(bounded_srch)['result']['content'][0]['text'])
+        assert srch_body['ok'] is True and srch_body['data']['total'] == 5
+        assert srch_body['data']['items'][0]['sku'] == 'SKU0'
+        assert srch_body['data']['items'][0]['location'] == 'LOC-0'
+
+        # M-R12-04: 超大 executed="unknown" 写回执在 _enforce_ws_frame_budget 下必须保留
+        # req_id、ok=False、executed="unknown" 与核对/勿重试提示，绝不降级成 -32002。
+        ov_unk = warehouse_mcp._wrap_response('stock_out', {
+            'success': False,
+            'executed': 'unknown',
+            'message': '执行结果未知：' + ('详' * 5000),
+        })
+        raw_ov_unk = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 98,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(ov_unk, ensure_ascii=False)}],
+                'structuredContent': ov_unk,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_ov_unk.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_unk = mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_unk)
+        assert len(bounded_unk.encode('utf-8')) <= mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        parsed_unk = json.loads(bounded_unk)
+        assert 'error' not in parsed_unk and parsed_unk['id'] == 98
+        unk_body = json.loads(parsed_unk['result']['content'][0]['text'])
+        assert unk_body['ok'] is False and unk_body['executed'] == 'unknown'
+        assert '执行结果未知' in unk_body['say']
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

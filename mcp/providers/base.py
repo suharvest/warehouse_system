@@ -269,6 +269,15 @@ class BaseProvider(ABC):
                     "detail": resp_data.get("detail") if isinstance(resp_data, dict) else None,
                     "message": f"API 返回错误 ({status_code})",
                 }
+            # M-R12-02: 2xx 响应体若非 JSON 对象（如 null/list/str），无法确认写操作是否执行
+            if not isinstance(resp_data, dict):
+                return {
+                    "success": False,
+                    "status_code": status_code,
+                    "executed": "unknown",
+                    "error": "invalid_write_ack",
+                    "message": f"API 返回 {status_code} 但响应体格式异常，执行结果未知，请到系统核对后再决定是否重试",
+                }
             return resp_data
         except (requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout) as e:

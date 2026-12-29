@@ -227,6 +227,56 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
             },
         })
 
+    # Case 3a-unknown (M-R12-04): Oversized unknown-execution write acknowledgement (executed='unknown').
+    # NEVER downgrade to -32002 (which would mislead the caller into retrying an uncertain write).
+    if isinstance(payload_obj, dict) and payload_obj.get('executed') == 'unknown':
+        safe_id = req_id if len(json.dumps(req_id, ensure_ascii=False).encode('utf-8')) <= MAX_JSONRPC_ID_BYTES else None
+        raw_notice = str(payload_obj.get('notice') or '')
+        compact_notice = (
+            raw_notice[:160] + ('…' if len(raw_notice) > 160 else '')
+            if raw_notice
+            else '重要：本次写操作执行结果未知，请先到系统核对库存，严禁直接重试。'
+        )
+        unk_ack = {
+            'ok': False,
+            'executed': 'unknown',
+            'say': '【执行结果未知】写操作结果无法确认，请先到系统核对库存后再决定是否重试。',
+            'say_kind': 'fail',
+            'data': {},
+            'awaiting_confirm': None,
+            'notice': compact_notice,
+        }
+        for include_sc in (True, False):
+            unk_res = {
+                'content': [{'type': 'text', 'text': _dump_compact(unk_ack)}],
+                'isError': False,
+            }
+            if include_sc:
+                unk_res['structuredContent'] = unk_ack
+            unk_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': unk_res})
+            if len(unk_frame.encode('utf-8')) <= max_bytes:
+                return unk_frame
+        bare_unk = {
+            'ok': False,
+            'executed': 'unknown',
+            'say': '【执行结果未知】请先到系统核对库存，勿直接重试。',
+            'say_kind': 'fail',
+            'data': {},
+            'awaiting_confirm': None,
+        }
+        bare_unk_frame = _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id,
+            'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_unk)}], 'isError': False},
+        })
+        if len(bare_unk_frame.encode('utf-8')) <= max_bytes:
+            return bare_unk_frame
+        return _dump_compact({
+            'jsonrpc': '2.0',
+            'id': None,
+            'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_unk)}], 'isError': False},
+        })
+
     # Case 3b (M-R8-03): Oversized clarification ('ask', executed=False).
     # NEVER drop a clarification response to generic -32002: bound candidate metadata
     # and say text while preserving ok=False, executed=False, say_kind='ask' and candidate IDs.

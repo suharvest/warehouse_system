@@ -451,9 +451,12 @@ class DefaultProvider(BaseProvider):
                         "error": (data.get("error") if isinstance(data, dict) else None) or "lookup_failed",
                         "message": f"产品 '{resolved_name}' 查询失败",
                     })
-                # M-R11-01: 模糊回查 product-stats 同样必须通过完整载荷校验与已解析 material_id 一致性核验
+                # M-R11-01 / M-R12-01: 模糊回查 product-stats 同样必须通过完整载荷校验与目标身份一致性核验
                 post_stats_err = self._validate_stats_payload(
-                    data, require_stock_fields=True, expected_material_id=resolved_material_id
+                    data,
+                    require_stock_fields=True,
+                    expected_material_id=resolved_material_id,
+                    expected_name=resolved_name,
                 )
                 if post_stats_err is not None:
                     return post_stats_err
@@ -488,7 +491,7 @@ class DefaultProvider(BaseProvider):
                     "message": f"系统中没有与 '{product_name}' 相似的产品",
                 })
 
-        # M-R11-01: 统一校验最终 product-stats 必需库存字段与 ID 一致性，防 KeyError 或跨料混拼
+        # M-R11-01 / M-R12-01: 统一校验最终 product-stats 必需库存字段与 ID/名称一致性
         final_stats_err = self._validate_stats_payload(
             data, require_stock_fields=True, expected_material_id=resolved_material_id
         )
@@ -589,27 +592,31 @@ class DefaultProvider(BaseProvider):
 
     @staticmethod
     def _is_confirmed_not_found(resp) -> bool:
-        """仅把后端明确返回的产品/批次不存在 404（非非JSON网关错误/连接错误）判为不存在；
-        绝不把 5xx、401/403、HTML/非JSON 404（B-R11-02）、连接失败或超时误判为“字面物料不存在”。"""
+        """仅把后端明确返回的产品/批次领域不存在响应（如 detail='产品不存在' / 'not_found'）判为不存在；
+        绝不把 5xx、401/403、HTML 404（B-R11-02）、通用路由缺失 {'detail': 'Not Found'}（B-R12-01）、
+        连接失败或超时误判为“字面物料不存在”。"""
         if not isinstance(resp, dict):
             return False
         if "error" not in resp and resp.get("success", True):
             return False
-        err = str(resp.get("error") or "")
-        # B-R11-02: 非 JSON 响应（如反代 HTML 404 页）或传输异常绝不视作权威产品不存在
+        err = resp.get("error")
+        if not isinstance(err, str):
+            return False
+        err_s = err.strip()
         if (
-            err.startswith("invalid_json_response")
-            or err == "backend_unreachable"
-            or "timeout" in err.lower()
+            not err_s
+            or err_s.startswith("invalid_json_response")
+            or err_s == "backend_unreachable"
+            or "timeout" in err_s.lower()
         ):
             return False
         sc = resp.get("status_code")
-        if sc is not None:
-            return sc == 404 and bool(err.strip())
+        if sc is not None and sc != 404:
+            return False
         return (
-            "产品不存在" in err
-            or "批次不存在" in err
-            or err in ("not_found", "product_not_found", "batch_not_found")
+            "产品不存在" in err_s
+            or "批次不存在" in err_s
+            or err_s in ("not_found", "product_not_found", "batch_not_found")
         )
 
     @staticmethod
@@ -665,14 +672,27 @@ class DefaultProvider(BaseProvider):
         )
 
     @staticmethod
+    def _is_valid_id(val) -> bool:
+        """B-R11-01 / B-R12-02: 统一实体 ID 合法性判定（允许 None、非布尔 int 或非空白 str）。"""
+        if val is None:
+            return True
+        if isinstance(val, bool) or not isinstance(val, (int, str)):
+            return False
+        if isinstance(val, str) and not val.strip():
+            return False
+        return True
+
+    @classmethod
     def _validate_stats_payload(
+        cls,
         stats_data,
         *,
         require_stock_fields: bool = False,
         expected_material_id=None,
+        expected_name: str | None = None,
     ) -> dict | None:
-        """m-R9-02 / B-R10-01 / B-R11-01 / M-R11-01: 校验 /materials/product-stats 响应合法性，
-        拒绝失败包络、空白或不可哈希 ID、缺身份包，以及可选的必需库存字段与目标 ID 一致性校验。"""
+        """m-R9-02 / B-R10-01 / B-R11-01 / M-R11-01 / M-R12-01: 校验 /materials/product-stats 响应合法性，
+        拒绝失败包络、空白或不可哈希 ID、缺身份包，以及可选的必需库存字段、safe_stock 与目标身份一致性校验。"""
         if not isinstance(stats_data, dict) or stats_data.get("success") is False:
             return {
                 "success": False,
@@ -682,20 +702,12 @@ class DefaultProvider(BaseProvider):
                 or "物料查询返回失败或格式异常，已中止操作",
             }
         mid = stats_data.get("material_id")
-        if mid is not None:
-            if isinstance(mid, bool) or not isinstance(mid, (int, str)):
-                return {
-                    "success": False,
-                    "error": "invalid_lookup_response",
-                    "message": "物料查询返回 ID 格式异常，已中止操作",
-                }
-            # B-R11-01: 空白字符串 material_id 视为非法
-            if isinstance(mid, str) and not mid.strip():
-                return {
-                    "success": False,
-                    "error": "invalid_lookup_response",
-                    "message": "物料查询返回空白 ID，已中止操作",
-                }
+        if not cls._is_valid_id(mid):
+            return {
+                "success": False,
+                "error": "invalid_lookup_response",
+                "message": "物料查询返回 ID 格式异常，已中止操作",
+            }
         for field in ("name", "sku"):
             val = stats_data.get(field)
             if val is not None and not isinstance(val, str):
@@ -705,9 +717,7 @@ class DefaultProvider(BaseProvider):
                     "message": "物料查询返回字段格式异常，已中止操作",
                 }
         raw_name = stats_data.get("name")
-        has_valid_mid = (isinstance(mid, int) and not isinstance(mid, bool)) or (
-            isinstance(mid, str) and bool(mid.strip())
-        )
+        has_valid_mid = mid is not None
         has_valid_name = isinstance(raw_name, str) and bool(raw_name.strip())
         if not has_valid_mid and not has_valid_name:
             return {
@@ -715,13 +725,27 @@ class DefaultProvider(BaseProvider):
                 "error": "invalid_lookup_response",
                 "message": "物料查询响应缺少有效物料标识，已中止操作",
             }
-        if expected_material_id is not None and mid is not None and mid != expected_material_id:
-            return {
-                "success": False,
-                "error": "invalid_lookup_response",
-                "message": "物料查询响应与目标物料 ID 不一致，已中止操作",
-            }
+        if expected_material_id is not None:
+            if mid is not None:
+                if mid != expected_material_id:
+                    return {
+                        "success": False,
+                        "error": "invalid_lookup_response",
+                        "message": "物料查询响应与目标物料 ID 不一致，已中止操作",
+                    }
+            elif expected_name is not None and raw_name != expected_name:
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料查询响应缺少物料 ID 且名称与解析目标不一致，已中止操作",
+                }
         if require_stock_fields:
+            if not has_valid_name:
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料库存响应缺少有效物料名称，已中止查询",
+                }
             unit = stats_data.get("unit")
             stock = stats_data.get("current_stock")
             if (
@@ -735,7 +759,43 @@ class DefaultProvider(BaseProvider):
                     "error": "invalid_lookup_response",
                     "message": "物料库存响应缺少有效库存或单位字段，已中止查询",
                 }
+            safe_stock = stats_data.get("safe_stock")
+            if safe_stock is not None and (
+                isinstance(safe_stock, bool)
+                or not isinstance(safe_stock, (int, float))
+                or not math.isfinite(safe_stock)
+            ):
+                return {
+                    "success": False,
+                    "error": "invalid_lookup_response",
+                    "message": "物料库存响应 safe_stock 字段格式异常，已中止查询",
+                }
         return None
+
+    @staticmethod
+    def _validate_write_ack(resp) -> dict:
+        """M-R12-02: 校验写操作 HTTP 响应包络。
+        2xx 下缺失/非布尔 success 或非 dict 载荷无法证实是否已执行，一律标记 executed='unknown'。"""
+        if not isinstance(resp, dict):
+            return {
+                "success": False,
+                "executed": "unknown",
+                "error": "invalid_write_ack",
+                "message": "写操作响应格式异常，执行结果未知，请到系统核对后再决定是否重试",
+            }
+        if resp.get("executed") == "unknown":
+            return resp
+        sc = resp.get("status_code")
+        if isinstance(sc, int) and sc >= 400:
+            return resp
+        if not isinstance(resp.get("success"), bool):
+            return {
+                "success": False,
+                "executed": "unknown",
+                "error": "invalid_write_ack",
+                "message": "写操作响应缺少有效执行状态，执行结果未知，请到系统核对后再决定是否重试",
+            }
+        return resp
 
     @classmethod
     def _candidate_sort_key(cls, item: dict) -> tuple:
@@ -755,12 +815,11 @@ class DefaultProvider(BaseProvider):
             str(item.get("name") or ""),
         )
 
-    @staticmethod
-    def _is_valid_candidate_item(item) -> bool:
+    @classmethod
+    def _is_valid_candidate_item(cls, item) -> bool:
         if not isinstance(item, dict):
             return False
-        eid = item.get("entity_id")
-        if eid is not None and (isinstance(eid, bool) or not isinstance(eid, (int, str))):
+        if not cls._is_valid_id(item.get("entity_id")):
             return False
         name = item.get("name")
         extra = item.get("extra")
@@ -1044,7 +1103,7 @@ class DefaultProvider(BaseProvider):
         if actual_operator:
             payload["actual_operator"] = actual_operator
 
-        resp = self.http_post("/materials/stock-in", payload)
+        resp = self._validate_write_ack(self.http_post("/materials/stock-in", payload))
         if isinstance(resp, dict) and resp.get("success"):
             self._invalidate_vocab_cache()
         return resp
@@ -1077,7 +1136,7 @@ class DefaultProvider(BaseProvider):
             payload["allow_partial_fallback"] = True
         if actual_operator:
             payload["actual_operator"] = actual_operator
-        resp = self.http_post("/materials/stock-out", payload)
+        resp = self._validate_write_ack(self.http_post("/materials/stock-out", payload))
         if isinstance(resp, dict) and resp.get("success"):
             self._invalidate_vocab_cache()
         return resp
@@ -1241,7 +1300,7 @@ class DefaultProvider(BaseProvider):
             payload["from_location"] = from_location
         if product_name is not None:
             payload["product_name"] = product_name
-        return self.http_post("/materials/batches/move-location", payload)
+        return self._validate_write_ack(self.http_post("/materials/batches/move-location", payload))
 
     def _invalidate_vocab_cache(self) -> None:
         lock = getattr(self, "_vocab_lock", None)

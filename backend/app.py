@@ -5005,9 +5005,11 @@ def _lookup_material_exact_with_itn_conflict(
     return merged, has_conflict
 
 
-def _find_same_material_variant_conflicts(row, product_name: str, wh_id: int | None) -> list[dict]:
-    """B-R8-01: 单条字面命中（如 SKU='轴承M4'）在 fuzzy=True 且未显式指定 variant 时，
-    检查该物料自身是否存在 >=2 个不同规格在 ITN/规范化后与输入碰撞（如 M4 vs M四）。"""
+def _find_same_material_variant_conflicts(
+    row, product_name: str, wh_id: int | None, *, tenant_id: int | None = None
+) -> list[dict]:
+    """B-R8-01 / M-R12-03: 单条字面命中（如 SKU='轴承M4'）在 fuzzy=True 且未显式指定 variant 时，
+    在当前租户与仓库作用域内检查该物料自身是否存在 >=2 个不同规格在 ITN/规范化后与输入碰撞。"""
     r_name = getattr(row, "name", "") or ""
     if not r_name or not product_name:
         return []
@@ -5024,6 +5026,8 @@ def _find_same_material_variant_conflicts(row, product_name: str, wh_id: int | N
         _t_batches.c.variant.is_not(None),
         _t_batches.c.variant != "",
     ]
+    if tenant_id is not None:
+        preds.append(_t_batches.c.tenant_id == tenant_id)
     if wh_id is not None:
         preds.append(_t_batches.c.warehouse_id == wh_id)
     with get_engine().connect() as sa_conn:
@@ -5152,7 +5156,11 @@ async def stock_in(
             )
     if row is not None and request.fuzzy and not request.variant:
         same_mat_v_cands = await asyncio.to_thread(
-            _find_same_material_variant_conflicts, row, product_name, wh_id
+            _find_same_material_variant_conflicts,
+            row,
+            product_name,
+            wh_id,
+            tenant_id=current_user.tenant_id,
         )
         if same_mat_v_cands:
             return StockInResponse(
@@ -5409,7 +5417,11 @@ async def stock_out(
             )
     if row is not None and stock_data.fuzzy and not stock_data.variant and not stock_data.batch_no:
         same_mat_v_cands = await asyncio.to_thread(
-            _find_same_material_variant_conflicts, row, product_name, wh_id
+            _find_same_material_variant_conflicts,
+            row,
+            product_name,
+            wh_id,
+            tenant_id=current_user.tenant_id,
         )
         if same_mat_v_cands:
             return StockOutResponse(

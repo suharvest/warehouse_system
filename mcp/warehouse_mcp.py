@@ -954,11 +954,19 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             raw_qty = item.get("current_stock")
             if raw_qty is None:
                 raw_qty = item.get("quantity")
-            items.append({
+            entry = {
                 "name": item.get("name") or item.get("material_name") or item.get("display_name"),
                 "qty": raw_qty,
                 "unit": item.get("unit"),
-            })
+            }
+            # m-R12-01: 保留有界 sku 与 location，便于搜索结果在紧凑帧下区分同名物料
+            sku_val = item.get("sku")
+            if isinstance(sku_val, str) and sku_val.strip():
+                entry["sku"], _ = _truncate_utf8(sku_val.strip(), 64)
+            loc_val = item.get("location")
+            if isinstance(loc_val, str) and loc_val.strip():
+                entry["location"], _ = _truncate_utf8(loc_val.strip(), 64)
+            items.append(entry)
         data = {"total": total, "items": items}
         if success and total > 0:
             count = len(items)

@@ -884,6 +884,35 @@ class TestSpokenSpecFuzzyResolution:
                 )
                 assert [r.id for r in rows_iso] == [m_iso1]
                 assert has_conf_iso is False
+
+                # M-R12-03: _find_same_material_variant_conflicts 同样按 tenant_id 隔离，
+                # 跨租户批次变体绝不得污染当前租户的同料规格冲突检测。
+                from metadata import tenants as _t_tenants
+                other_tid = None
+                try:
+                    with eng.begin() as conn:
+                        other_tid = conn.execute(_t_tenants.insert().values(
+                            slug=f"r12-t-{tag}", name=f"异租户-{tag}",
+                        )).inserted_primary_key[0]
+                        conn.execute(_t_batches.insert().values(
+                            batch_no=f"BISO-T1-{tag}", material_id=m_iso2, variant="M4",
+                            quantity=2, initial_quantity=2, is_exhausted=0,
+                            warehouse_id=default_warehouse_id, location="T1L", tenant_id=1,
+                        ))
+                        conn.execute(_t_batches.insert().values(
+                            batch_no=f"BISO-T2-{tag}", material_id=m_iso2, variant="M四",
+                            quantity=2, initial_quantity=2, is_exhausted=0,
+                            warehouse_id=default_warehouse_id, location="T2L", tenant_id=other_tid,
+                        ))
+                    row_stub = type("R", (), {"id": m_iso2, "name": f"隔离料{tag}", "sku": f"ISO2-{tag}"})()
+                    assert app_mod._find_same_material_variant_conflicts(
+                        row_stub, f"隔离料{tag}M4", default_warehouse_id, tenant_id=1
+                    ) == []
+                finally:
+                    with eng.begin() as conn:
+                        conn.execute(_t_batches.delete().where(_t_batches.c.material_id == m_iso2))
+                        if other_tid is not None:
+                            conn.execute(_t_tenants.delete().where(_t_tenants.c.id == other_tid))
             finally:
                 with eng.begin() as conn:
                     if m_iso2 is not None:
