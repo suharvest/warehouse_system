@@ -43,11 +43,12 @@ def _make_ungranted_user(engine):
     ``warehouse_id.in_([1])`` 而不是 ``false()``，复刻不出那条 404。
     """
     with engine.begin() as conn:
-        return conn.execute(
+        res = conn.execute(
             text("INSERT INTO users (username, password_hash, role, tenant_id) "
-                 "VALUES (:u, 'x', 'operate', 1) RETURNING id"),
+                 "VALUES (:u, 'x', 'operate', 1)"),
             {"u": f"agent-{uuid.uuid4().hex[:8]}"},
-        ).scalar()
+        )
+        return res.lastrowid
 
 
 def _make_agent_key(engine, *, role='operate', is_system=1, warehouse_id=None,

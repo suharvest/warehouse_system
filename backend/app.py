@@ -74,8 +74,33 @@ from models import (
 )
 from fuzzy_match import FuzzyMatcher
 from sqlalchemy import select, and_, or_, insert, update, delete, case, text, false
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from db import get_engine
+
+
+def _is_transient_db_lock_error(exc: OperationalError) -> bool:
+    """Return True for retryable MySQL InnoDB deadlock (1213) or lock wait timeout (1205)."""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ()) if orig is not None else ()
+    if args and isinstance(args[0], int) and args[0] in (1205, 1213):
+        return True
+    msg = str(exc).lower()
+    return "deadlock found" in msg or "lock wait timeout" in msg
+
+
+def _lock_material_row(sa_conn, material_id: int) -> None:
+    """Acquire a material-level FOR UPDATE lock before touching its batches.
+
+    Establishes a single deterministic lock acquisition order
+    (``materials -> batches``) across stock_out, move_batch_location, and
+    confirm_import_excel, preventing cross-batch InnoDB deadlocks and ensuring
+    active-batch aggregate snapshots reflect serialized stock state.
+    """
+    sa_conn.execute(
+        select(_t_materials.c.id)
+        .where(_t_materials.c.id == material_id)
+        .with_for_update()
+    ).first()
 from metadata import (
     warehouses as _t_warehouses,
     user_warehouses as _t_user_warehouses,
@@ -5037,269 +5062,283 @@ async def stock_out(
 
     # ─── 分支 A：指定批次精确扣减 ───
     if stock_data.batch_no:
-        with get_engine().begin() as sa_conn:
-            batch = sa_conn.execute(
-                select(
-                    _t_batches.c.id, _t_batches.c.batch_no, _t_batches.c.quantity,
-                    _t_batches.c.location, _t_batches.c.variant,
-                    _t_batches.c.material_id, _t_batches.c.warehouse_id,
-                ).where(and_(_t_batches.c.batch_no == stock_data.batch_no, *b_scope))
-            ).first()
-            if not batch or batch.material_id != material_id:
-                return StockOutResponse(
-                    success=False, error="batch_not_found",
-                    message=f"批次 '{stock_data.batch_no}' 不存在或不属于当前产品/仓库")
+        fallback_result = None
+        for _tx_attempt in range(3):
+            try:
+                with get_engine().begin() as sa_conn:
+                    _lock_material_row(sa_conn, material_id)
+                    batch = sa_conn.execute(
+                        select(
+                            _t_batches.c.id, _t_batches.c.batch_no, _t_batches.c.quantity,
+                            _t_batches.c.location, _t_batches.c.variant,
+                            _t_batches.c.material_id, _t_batches.c.warehouse_id,
+                            _t_batches.c.is_exhausted,
+                        )
+                        .where(and_(_t_batches.c.batch_no == stock_data.batch_no, *b_scope))
+                        .with_for_update()
+                    ).first()
+                    if not batch or batch.material_id != material_id:
+                        return StockOutResponse(
+                            success=False, error="batch_not_found",
+                            message=f"批次 '{stock_data.batch_no}' 不存在或不属于当前产品/仓库")
 
-            if effective_location and effective_location != (batch.location or ''):
-                return StockOutResponse(
-                    success=False, error="batch_field_mismatch",
-                    message=f"批次 {batch.batch_no} 实际位于库位 "
-                            f"'{batch.location or '（未设置）'}'，与指定的 '{effective_location}' 不符")
-            if effective_variant and effective_variant != (batch.variant or ''):
-                return StockOutResponse(
-                    success=False, error="batch_field_mismatch",
-                    message=f"批次 {batch.batch_no} 实际变体 "
-                            f"'{batch.variant}'，与指定的 '{effective_variant}' 不符")
+                    if batch.is_exhausted or batch.quantity <= 0:
+                        return StockOutResponse(
+                            success=False, error="batch_insufficient_stock",
+                            batch_no_requested=batch.batch_no,
+                            batch_available=0,
+                            shortfall=quantity,
+                            can_fallback=False,
+                            fallback_total_available=0,
+                            message=f"批次 {batch.batch_no} 已耗尽（余量 0 {unit}），无法从该批次出库",
+                        )
 
-            # 单一真相源：从 active batches 聚合读取出库前库存（不再写 materials.quantity）。
-            old_quantity = int(sa_conn.execute(
-                select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
-                .where(and_(
-                    _t_batches.c.material_id == material_id,
-                    _t_batches.c.is_exhausted == 0,
-                ))
-            ).scalar() or 0)
-            new_quantity = old_quantity - quantity
+                    if effective_location and effective_location != (batch.location or ''):
+                        return StockOutResponse(
+                            success=False, error="batch_field_mismatch",
+                            message=f"批次 {batch.batch_no} 实际位于库位 "
+                                    f"'{batch.location or '（未设置）'}'，与指定的 '{effective_location}' 不符")
+                    if effective_variant and effective_variant != (batch.variant or ''):
+                        return StockOutResponse(
+                            success=False, error="batch_field_mismatch",
+                            message=f"批次 {batch.batch_no} 实际变体 "
+                                    f"'{batch.variant}'，与指定的 '{effective_variant}' 不符")
 
-            if batch.quantity < quantity:
-                shortfall = quantity - batch.quantity
-                # 其他批次合计可用（用于 can_fallback 判断和后续 FIFO）
-                # 必须带 *b_scope —— 否则在多租户/多仓场景下，
-                # 预检会把其他 scope 的批次数量算进 can_fallback，让 wrapper
-                # 生成"其他批次可补"的 speak_ask 骗用户答"是"，然后真扣时
-                # FIFO 的 *b_scope 又把那些批次拒之门外，导致 409 回滚。
-                # fallback 候选批次谓词：与分支 B precheck 同口径 —— 指定了
-                # variant / location 时补扣只能来自同规格/同库位的批次，
-                # 否则确认补扣会扣到其他规格/库位的库存。
-                fallback_preds = [
-                    _t_batches.c.material_id == material_id,
-                    _t_batches.c.id != batch.id,
-                    _t_batches.c.is_exhausted == 0,
-                    _t_batches.c.quantity > 0,
-                    *b_scope,
-                ]
-                if effective_variant:
-                    fallback_preds.append(_t_batches.c.variant == effective_variant)
-                if effective_location:
-                    fallback_preds.append(_t_batches.c.location == effective_location)
-                other_avail = int(sa_conn.execute(
-                    select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
-                    .where(and_(*fallback_preds))
-                ).scalar() or 0)
-                can_fallback = other_avail >= shortfall
-
-                if not stock_data.allow_partial_fallback:
-                    # 未授权 fallback：返回结构化失败，含 can_fallback 让 MCP 询问用户
-                    return StockOutResponse(
-                        success=False, error="batch_insufficient_stock",
-                        batch_no_requested=batch.batch_no,
-                        batch_available=batch.quantity,
-                        shortfall=shortfall,
-                        can_fallback=can_fallback,
-                        fallback_total_available=other_avail,
-                        message=(
-                            f"批次 {batch.batch_no} 余量 {batch.quantity} {unit}，"
-                            f"不足以出库 {quantity} {unit}，"
-                            f"还差 {shortfall} {unit}。"
-                            + (f"其他批次合计 {other_avail} {unit} 可补差额，是否确认？"
-                               if can_fallback else
-                               f"其他批次合计仅 {other_avail} {unit}，也不足补差额。")
-                        ),
-                    )
-
-                # 已授权 fallback：同事务内"先扣指定批次全部 + FIFO 补差额"。
-                if not can_fallback:
-                    return StockOutResponse(
-                        success=False, error="batch_insufficient_stock",
-                        batch_no_requested=batch.batch_no,
-                        batch_available=batch.quantity,
-                        shortfall=shortfall,
-                        can_fallback=False,
-                        fallback_total_available=other_avail,
-                        message=f"无法补足：指定批次 {batch.batch_no} 仅 {batch.quantity} {unit}，"
-                                f"其他批次合计 {other_avail} {unit}，仍缺 {shortfall - other_avail} {unit}。",
-                    )
-
-                # 进入"先扣完指定批次 + FIFO 补差额"事务路径
-                ins_rec = sa_conn.execute(
-                    insert(_t_inventory_records).values(
-                        material_id=material_id, type=RecordType.OUT.value, quantity=quantity,
-                        operator=operator, operator_user_id=operator_user_id,
-                        actual_operator=stock_data.actual_operator,
-                        reason_category=reason_category, reason_note=reason_note,
-                        contact_id=stock_data.contact_id, warehouse_id=wh_id,
-                        tenant_id=record_tenant_id, created_at=now_dt,
-                    )
-                )
-                record_id = ins_rec.inserted_primary_key[0]
-
-                batch_consumptions = []
-
-                # ① 先把指定批次的余量全扣完
-                consumed_from_specified = batch.quantity
-                spec_upd = sa_conn.execute(
-                    update(_t_batches)
-                    .where(and_(
-                        _t_batches.c.id == batch.id,
-                        _t_batches.c.quantity >= consumed_from_specified,
-                        _t_batches.c.is_exhausted == 0,
-                    ))
-                    .values(quantity=0, is_exhausted=1)
-                )
-                if spec_upd.rowcount != 1:
-                    raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
-                sa_conn.execute(
-                    insert(_t_batch_consumptions).values(
-                        record_id=record_id, batch_id=batch.id,
-                        quantity=consumed_from_specified, created_at=now_dt,
-                    )
-                )
-                batch_consumptions.append(BatchConsumption(
-                    batch_no=batch.batch_no, batch_id=batch.id,
-                    quantity=consumed_from_specified, remaining=0, variant=batch.variant,
-                ))
-
-                # ② FIFO 在其他批次（排除指定批次）中扣 shortfall
-                remaining_to_consume = shortfall
-                fifo_stmt = (
-                    select(
-                        _t_batches.c.id, _t_batches.c.batch_no, _t_batches.c.quantity,
-                        _t_batches.c.variant,
-                    )
-                    .where(and_(*fallback_preds))
-                    .order_by(_t_batches.c.created_at.asc())
-                    .with_for_update()
-                )
-                for fb in sa_conn.execute(fifo_stmt).all():
-                    if remaining_to_consume <= 0:
-                        break
-                    take = min(fb.quantity, remaining_to_consume)
-                    upd = sa_conn.execute(
-                        update(_t_batches)
+                    # 单一真相源：在材料锁边界内读取 active batches 聚合，确保并发快照准确。
+                    old_quantity = int(sa_conn.execute(
+                        select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
                         .where(and_(
-                            _t_batches.c.id == fb.id,
-                            _t_batches.c.quantity >= take,
+                            _t_batches.c.material_id == material_id,
                             _t_batches.c.is_exhausted == 0,
                         ))
-                        .values(
-                            quantity=_t_batches.c.quantity - take,
-                            is_exhausted=case(
-                                (_t_batches.c.quantity - take <= 0, 1),
-                                else_=0,
-                            ),
+                    ).scalar() or 0)
+                    new_quantity = old_quantity - quantity
+
+                    if batch.quantity < quantity:
+                        shortfall = quantity - batch.quantity
+                        fallback_preds = [
+                            _t_batches.c.material_id == material_id,
+                            _t_batches.c.id != batch.id,
+                            _t_batches.c.is_exhausted == 0,
+                            _t_batches.c.quantity > 0,
+                            *b_scope,
+                        ]
+                        if effective_variant:
+                            fallback_preds.append(_t_batches.c.variant == effective_variant)
+                        if effective_location:
+                            fallback_preds.append(_t_batches.c.location == effective_location)
+                        other_avail = int(sa_conn.execute(
+                            select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
+                            .where(and_(*fallback_preds))
+                        ).scalar() or 0)
+                        can_fallback = other_avail >= shortfall
+
+                        if not stock_data.allow_partial_fallback:
+                            return StockOutResponse(
+                                success=False, error="batch_insufficient_stock",
+                                batch_no_requested=batch.batch_no,
+                                batch_available=batch.quantity,
+                                shortfall=shortfall,
+                                can_fallback=can_fallback,
+                                fallback_total_available=other_avail,
+                                message=(
+                                    f"批次 {batch.batch_no} 余量 {batch.quantity} {unit}，"
+                                    f"不足以出库 {quantity} {unit}，"
+                                    f"还差 {shortfall} {unit}。"
+                                    + (f"其他批次合计 {other_avail} {unit} 可补差额，是否确认？"
+                                       if can_fallback else
+                                       f"其他批次合计仅 {other_avail} {unit}，也不足补差额。")
+                                ),
+                            )
+
+                        if not can_fallback:
+                            return StockOutResponse(
+                                success=False, error="batch_insufficient_stock",
+                                batch_no_requested=batch.batch_no,
+                                batch_available=batch.quantity,
+                                shortfall=shortfall,
+                                can_fallback=False,
+                                fallback_total_available=other_avail,
+                                message=f"无法补足：指定批次 {batch.batch_no} 仅 {batch.quantity} {unit}，"
+                                        f"其他批次合计 {other_avail} {unit}，仍缺 {shortfall - other_avail} {unit}。",
+                            )
+
+                        # 进入"先扣完指定批次 + FIFO 补差额"事务路径
+                        ins_rec = sa_conn.execute(
+                            insert(_t_inventory_records).values(
+                                material_id=material_id, type=RecordType.OUT.value, quantity=quantity,
+                                operator=operator, operator_user_id=operator_user_id,
+                                actual_operator=stock_data.actual_operator,
+                                reason_category=reason_category, reason_note=reason_note,
+                                contact_id=stock_data.contact_id, warehouse_id=wh_id,
+                                tenant_id=record_tenant_id, created_at=now_dt,
+                            )
                         )
-                    )
-                    if upd.rowcount != 1:
-                        raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
-                    sa_conn.execute(
-                        insert(_t_batch_consumptions).values(
-                            record_id=record_id, batch_id=fb.id,
-                            quantity=take, created_at=now_dt,
+                        record_id = ins_rec.inserted_primary_key[0]
+
+                        batch_consumptions = []
+
+                        # ① 先把指定批次的余量全扣完（精确 CAS，防止并发加库被误清零）
+                        consumed_from_specified = batch.quantity
+                        spec_upd = sa_conn.execute(
+                            update(_t_batches)
+                            .where(and_(
+                                _t_batches.c.id == batch.id,
+                                _t_batches.c.quantity == consumed_from_specified,
+                                _t_batches.c.is_exhausted == 0,
+                                *b_scope,
+                            ))
+                            .values(quantity=0, is_exhausted=1)
                         )
-                    )
-                    batch_consumptions.append(BatchConsumption(
-                        batch_no=fb.batch_no, batch_id=fb.id,
-                        quantity=take, remaining=max(fb.quantity - take, 0),
-                        variant=fb.variant,
-                    ))
-                    remaining_to_consume -= take
+                        if spec_upd.rowcount != 1:
+                            raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
+                        sa_conn.execute(
+                            insert(_t_batch_consumptions).values(
+                                record_id=record_id, batch_id=batch.id,
+                                quantity=consumed_from_specified, created_at=now_dt,
+                            )
+                        )
+                        batch_consumptions.append(BatchConsumption(
+                            batch_no=batch.batch_no, batch_id=batch.id,
+                            quantity=consumed_from_specified, remaining=0, variant=batch.variant,
+                        ))
 
-                if remaining_to_consume > 0:
-                    # 事务内 raise，前面所有扣减回滚
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"出库失败：可用批次不足，仍缺 {remaining_to_consume} {unit}",
-                    )
+                        # ② FIFO 在其他批次（排除指定批次）中扣 shortfall
+                        remaining_to_consume = shortfall
+                        fifo_stmt = (
+                            select(
+                                _t_batches.c.id, _t_batches.c.batch_no, _t_batches.c.quantity,
+                                _t_batches.c.variant,
+                            )
+                            .where(and_(*fallback_preds))
+                            .order_by(_t_batches.c.created_at.asc(), _t_batches.c.id.asc())
+                            .with_for_update()
+                        )
+                        for fb in sa_conn.execute(fifo_stmt).all():
+                            if remaining_to_consume <= 0:
+                                break
+                            take = min(fb.quantity, remaining_to_consume)
+                            new_fb_qty = fb.quantity - take
+                            upd = sa_conn.execute(
+                                update(_t_batches)
+                                .where(and_(
+                                    _t_batches.c.id == fb.id,
+                                    _t_batches.c.quantity == fb.quantity,
+                                    _t_batches.c.is_exhausted == 0,
+                                    *b_scope,
+                                ))
+                                .values(
+                                    quantity=new_fb_qty,
+                                    is_exhausted=1 if new_fb_qty <= 0 else 0,
+                                )
+                            )
+                            if upd.rowcount != 1:
+                                raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
+                            sa_conn.execute(
+                                insert(_t_batch_consumptions).values(
+                                    record_id=record_id, batch_id=fb.id,
+                                    quantity=take, created_at=now_dt,
+                                )
+                            )
+                            batch_consumptions.append(BatchConsumption(
+                                batch_no=fb.batch_no, batch_id=fb.id,
+                                quantity=take, remaining=max(fb.quantity - take, 0),
+                                variant=fb.variant,
+                            ))
+                            remaining_to_consume -= take
 
-                # 出库不改 materials.name / batches.variant，fuzzy material 索引
-                # 不需要失效（codex 复审 a6a98bcad2d766c5b 已确认，索引也不按
-                # is_exhausted 过滤所以 exhausted 也不影响命中）。
+                        if remaining_to_consume > 0:
+                            raise HTTPException(
+                                status_code=409,
+                                detail=f"出库失败：可用批次不足，仍缺 {remaining_to_consume} {unit}",
+                            )
 
-                audit_log("STOCK_OUT", current_user.id, current_user.username, {
-                    "product": product_name, "quantity": quantity,
-                    "old_qty": old_quantity, "new_qty": new_quantity,
-                    "resolved_from": resolved_from,
-                    "specified_batch": batch.batch_no,
-                    "partial_fallback": True,
-                    "batches": [bc.batch_no for bc in batch_consumptions],
-                })
-
-                warning = ""
-                if safe_stock is not None and new_quantity < safe_stock:
-                    if new_quantity < safe_stock * 0.5:
-                        warning = f"⚠️ 警告：库存告急！当前库存 {new_quantity} {unit}，低于安全库存 {safe_stock} {unit} 的50%"
+                        # 记录 fallback 结果，待事务提交后再写审计日志并返回
+                        fallback_result = (batch.batch_no, old_quantity, new_quantity, batch_consumptions)
                     else:
-                        warning = f"⚠️ 提醒：库存偏低，当前库存 {new_quantity} {unit}，低于安全库存 {safe_stock} {unit}"
+                        ins_rec = sa_conn.execute(
+                            insert(_t_inventory_records).values(
+                                material_id=material_id, type=RecordType.OUT.value, quantity=quantity,
+                                operator=operator, operator_user_id=operator_user_id,
+                                actual_operator=stock_data.actual_operator,
+                                reason_category=reason_category, reason_note=reason_note,
+                                contact_id=stock_data.contact_id, warehouse_id=wh_id,
+                                tenant_id=record_tenant_id, created_at=now_dt,
+                            )
+                        )
+                        record_id = ins_rec.inserted_primary_key[0]
 
-                details = "、".join(f"{bc.batch_no}×{bc.quantity}" for bc in batch_consumptions)
-                return StockOutResponse(
-                    success=True, operation="stock_out",
-                    product=StockOperationProduct(
-                        name=product_name, old_quantity=old_quantity,
-                        out_quantity=quantity, new_quantity=new_quantity,
-                        unit=unit, safe_stock=safe_stock,
-                    ),
-                    batch_consumptions=batch_consumptions,
-                    message=f"出库成功（指定批次 {batch.batch_no} 不足，已从其他批次 FIFO 补足）："
-                            f"{product_name} 共出 {quantity} {unit}（{details}），"
-                            f"库存 {old_quantity}→{new_quantity} {unit}",
-                    warning=warning if warning else None,
-                    resolved_from=resolved_from,
-                )
+                        consume_qty = quantity
+                        new_batch_qty = batch.quantity - consume_qty
+                        batch_upd = sa_conn.execute(
+                            update(_t_batches)
+                                .where(and_(
+                                    _t_batches.c.id == batch.id,
+                                    _t_batches.c.quantity == batch.quantity,
+                                    _t_batches.c.is_exhausted == 0,
+                                    *b_scope,
+                                ))
+                                .values(
+                                    quantity=new_batch_qty,
+                                    is_exhausted=1 if new_batch_qty <= 0 else 0,
+                                )
+                        )
+                        if batch_upd.rowcount != 1:
+                            raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
 
-            ins_rec = sa_conn.execute(
-                insert(_t_inventory_records).values(
-                    material_id=material_id, type=RecordType.OUT.value, quantity=quantity,
-                    operator=operator, operator_user_id=operator_user_id,
-                    actual_operator=stock_data.actual_operator,
-                    reason_category=reason_category, reason_note=reason_note,
-                    contact_id=stock_data.contact_id, warehouse_id=wh_id,
-                    tenant_id=record_tenant_id, created_at=now_dt,
-                )
+                        sa_conn.execute(
+                            insert(_t_batch_consumptions).values(
+                                record_id=record_id, batch_id=batch.id,
+                                quantity=consume_qty, created_at=now_dt,
+                            )
+                        )
+
+                        remaining_qty = max(batch.quantity - consume_qty, 0)
+                        batch_consumptions = [BatchConsumption(
+                            batch_no=batch.batch_no, batch_id=batch.id,
+                            quantity=consume_qty, remaining=remaining_qty, variant=batch.variant,
+                        )]
+                break
+            except OperationalError as exc:
+                if _is_transient_db_lock_error(exc) and _tx_attempt < 2:
+                    continue
+                if _is_transient_db_lock_error(exc):
+                    raise HTTPException(status_code=409, detail="批次并发锁冲突，请重试")
+                raise
+
+        if fallback_result is not None:
+            fb_batch_no, old_quantity, new_quantity, batch_consumptions = fallback_result
+            audit_log("STOCK_OUT", current_user.id, current_user.username, {
+                "product": product_name, "quantity": quantity,
+                "old_qty": old_quantity, "new_qty": new_quantity,
+                "resolved_from": resolved_from,
+                "specified_batch": fb_batch_no,
+                "partial_fallback": True,
+                "batches": [bc.batch_no for bc in batch_consumptions],
+            })
+
+            warning = ""
+            if safe_stock is not None and new_quantity < safe_stock:
+                if new_quantity < safe_stock * 0.5:
+                    warning = f"⚠️ 警告：库存告急！当前库存 {new_quantity} {unit}，低于安全库存 {safe_stock} {unit} 的50%"
+                else:
+                    warning = f"⚠️ 提醒：库存偏低，当前库存 {new_quantity} {unit}，低于安全库存 {safe_stock} {unit}"
+
+            details = "、".join(f"{bc.batch_no}×{bc.quantity}" for bc in batch_consumptions)
+            return StockOutResponse(
+                success=True, operation="stock_out",
+                product=StockOperationProduct(
+                    name=product_name, old_quantity=old_quantity,
+                    out_quantity=quantity, new_quantity=new_quantity,
+                    unit=unit, safe_stock=safe_stock,
+                ),
+                batch_consumptions=batch_consumptions,
+                message=f"出库成功（指定批次 {fb_batch_no} 不足，已从其他批次 FIFO 补足）："
+                        f"{product_name} 共出 {quantity} {unit}（{details}），"
+                        f"库存 {old_quantity}→{new_quantity} {unit}",
+                warning=warning if warning else None,
+                resolved_from=resolved_from,
             )
-            record_id = ins_rec.inserted_primary_key[0]
-
-            consume_qty = quantity
-            batch_upd = sa_conn.execute(
-                update(_t_batches)
-                    .where(and_(
-                        _t_batches.c.id == batch.id,
-                        _t_batches.c.quantity >= consume_qty,
-                        _t_batches.c.is_exhausted == 0,
-                    ))
-                    .values(
-                        quantity=_t_batches.c.quantity - consume_qty,
-                        is_exhausted=case(
-                            (_t_batches.c.quantity - consume_qty <= 0, 1),
-                            else_=0,
-                        ),
-                    )
-            )
-            if batch_upd.rowcount != 1:
-                raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
-
-            sa_conn.execute(
-                insert(_t_batch_consumptions).values(
-                    record_id=record_id, batch_id=batch.id,
-                    quantity=consume_qty, created_at=now_dt,
-                )
-            )
-
-            remaining_qty = max(batch.quantity - consume_qty, 0)
-            batch_consumptions = [BatchConsumption(
-                batch_no=batch.batch_no, batch_id=batch.id,
-                quantity=consume_qty, remaining=remaining_qty, variant=batch.variant,
-            )]
 
         # 出库不改索引（同上）。
 
@@ -5360,95 +5399,100 @@ async def stock_out(
             message=f"出库失败：{product_name}{scope_msg} "
                     f"的可用库存为 {avail_qty} {unit}，需要出库 {quantity} {unit}")
 
-    with get_engine().begin() as sa_conn:
-        # old_quantity 取 material 总库存（不带 location/variant 过滤），与历史响应语义保持一致
-        old_quantity = int(sa_conn.execute(
-            select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
-            .where(and_(
-                _t_batches.c.material_id == material_id,
-                _t_batches.c.is_exhausted == 0,
-            ))
-        ).scalar() or 0)
-        new_quantity = old_quantity - quantity
-
-        ins_rec = sa_conn.execute(
-            insert(_t_inventory_records).values(
-                material_id=material_id, type=RecordType.OUT.value, quantity=quantity,
-                operator=operator, operator_user_id=operator_user_id,
-                actual_operator=stock_data.actual_operator,
-                reason_category=reason_category, reason_note=reason_note,
-                contact_id=stock_data.contact_id, warehouse_id=wh_id,
-                tenant_id=record_tenant_id, created_at=now_dt,
-            )
-        )
-        record_id = ins_rec.inserted_primary_key[0]
-
-        batch_consumptions = []
-        remaining_to_consume = quantity
-        fifo_preds = [
-            _t_batches.c.material_id == material_id,
-            _t_batches.c.is_exhausted == 0,
-            _t_batches.c.quantity > 0,
-            *b_scope,
-        ]
-        if effective_variant:
-            fifo_preds.append(_t_batches.c.variant == effective_variant)
-        if effective_location:
-            fifo_preds.append(_t_batches.c.location == effective_location)
-        fifo_stmt = (
-            select(
-                _t_batches.c.id, _t_batches.c.batch_no, _t_batches.c.quantity,
-                _t_batches.c.variant, _t_batches.c.location,
-            )
-            .where(and_(*fifo_preds))
-            .order_by(_t_batches.c.created_at.asc())
-            .with_for_update()
-        )
-        fifo_rows = sa_conn.execute(fifo_stmt).all()
-
-        for b in fifo_rows:
-            if remaining_to_consume <= 0:
-                break
-            consume_qty = min(b.quantity, remaining_to_consume)
-            remaining_to_consume -= consume_qty
-            batch_upd = sa_conn.execute(
-                update(_t_batches)
+    for _tx_attempt in range(3):
+        try:
+            with get_engine().begin() as sa_conn:
+                _lock_material_row(sa_conn, material_id)
+                # old_quantity 取 material 总库存（不带 location/variant 过滤），在材料锁边界内读取保证并发准确
+                old_quantity = int(sa_conn.execute(
+                    select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
                     .where(and_(
-                        _t_batches.c.id == b.id,
-                        _t_batches.c.quantity >= consume_qty,
+                        _t_batches.c.material_id == material_id,
                         _t_batches.c.is_exhausted == 0,
                     ))
-                    .values(
-                        quantity=_t_batches.c.quantity - consume_qty,
-                        is_exhausted=case(
-                            (_t_batches.c.quantity - consume_qty <= 0, 1),
-                            else_=0,
-                        ),
-                    )
-            )
-            if batch_upd.rowcount != 1:
-                raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
-            sa_conn.execute(
-                insert(_t_batch_consumptions).values(
-                    record_id=record_id, batch_id=b.id,
-                    quantity=consume_qty, created_at=now_dt,
-                )
-            )
-            remaining_qty = max(b.quantity - consume_qty, 0)
-            batch_consumptions.append(BatchConsumption(
-                batch_no=b.batch_no, batch_id=b.id,
-                quantity=consume_qty, remaining=remaining_qty, variant=b.variant,
-            ))
+                ).scalar() or 0)
+                new_quantity = old_quantity - quantity
 
-        if remaining_to_consume > 0:
-            # FIFO did not cover the requested quantity (e.g. batch table
-            # under-counts vs materials.quantity, or scope filtered too
-            # aggressively). Raise inside the txn so the materials decrement
-            # and inventory_records insert above are rolled back.
-            raise HTTPException(
-                status_code=409,
-                detail=f"出库失败：{product_name} 可用批次不足，仍缺 {remaining_to_consume} {unit}，请检查批次/库位/变体筛选条件",
-            )
+                ins_rec = sa_conn.execute(
+                    insert(_t_inventory_records).values(
+                        material_id=material_id, type=RecordType.OUT.value, quantity=quantity,
+                        operator=operator, operator_user_id=operator_user_id,
+                        actual_operator=stock_data.actual_operator,
+                        reason_category=reason_category, reason_note=reason_note,
+                        contact_id=stock_data.contact_id, warehouse_id=wh_id,
+                        tenant_id=record_tenant_id, created_at=now_dt,
+                    )
+                )
+                record_id = ins_rec.inserted_primary_key[0]
+
+                batch_consumptions = []
+                remaining_to_consume = quantity
+                fifo_preds = [
+                    _t_batches.c.material_id == material_id,
+                    _t_batches.c.is_exhausted == 0,
+                    _t_batches.c.quantity > 0,
+                    *b_scope,
+                ]
+                if effective_variant:
+                    fifo_preds.append(_t_batches.c.variant == effective_variant)
+                if effective_location:
+                    fifo_preds.append(_t_batches.c.location == effective_location)
+                fifo_stmt = (
+                    select(
+                        _t_batches.c.id, _t_batches.c.batch_no, _t_batches.c.quantity,
+                        _t_batches.c.variant, _t_batches.c.location,
+                    )
+                    .where(and_(*fifo_preds))
+                    .order_by(_t_batches.c.created_at.asc(), _t_batches.c.id.asc())
+                    .with_for_update()
+                )
+                fifo_rows = sa_conn.execute(fifo_stmt).all()
+
+                for b in fifo_rows:
+                    if remaining_to_consume <= 0:
+                        break
+                    consume_qty = min(b.quantity, remaining_to_consume)
+                    new_batch_qty = b.quantity - consume_qty
+                    remaining_to_consume -= consume_qty
+                    batch_upd = sa_conn.execute(
+                        update(_t_batches)
+                            .where(and_(
+                                _t_batches.c.id == b.id,
+                                _t_batches.c.quantity == b.quantity,
+                                _t_batches.c.is_exhausted == 0,
+                                *b_scope,
+                            ))
+                            .values(
+                                quantity=new_batch_qty,
+                                is_exhausted=1 if new_batch_qty <= 0 else 0,
+                            )
+                    )
+                    if batch_upd.rowcount != 1:
+                        raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
+                    sa_conn.execute(
+                        insert(_t_batch_consumptions).values(
+                            record_id=record_id, batch_id=b.id,
+                            quantity=consume_qty, created_at=now_dt,
+                        )
+                    )
+                    remaining_qty = max(b.quantity - consume_qty, 0)
+                    batch_consumptions.append(BatchConsumption(
+                        batch_no=b.batch_no, batch_id=b.id,
+                        quantity=consume_qty, remaining=remaining_qty, variant=b.variant,
+                    ))
+
+                if remaining_to_consume > 0:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"出库失败：{product_name} 可用批次不足，仍缺 {remaining_to_consume} {unit}，请检查批次/库位/变体筛选条件",
+                    )
+            break
+        except OperationalError as exc:
+            if _is_transient_db_lock_error(exc) and _tx_attempt < 2:
+                continue
+            if _is_transient_db_lock_error(exc):
+                raise HTTPException(status_code=409, detail="批次并发锁冲突，请重试")
+            raise
 
     # 出库不改索引（同上）。
 
@@ -5521,172 +5565,185 @@ async def move_batch_location(
     b_scope = list(build_authorized_scope_predicates(_t_batches, current_user, wh_id))
     operator_user_id = current_user.id
 
-    with get_engine().begin() as sa_conn:
-        # 先用 FOR UPDATE 锁住源批次行（参考 stock_out FIFO 路径 app.py:5226），
-        # 防止并发拆分移位导致的 lost update / 总库存膨胀。
-        # 为了能拿到 material name/unit，单独查 materials（无需锁）。
-        locked = sa_conn.execute(
-            select(
-                _t_batches.c.id, _t_batches.c.material_id, _t_batches.c.quantity,
-                _t_batches.c.location, _t_batches.c.variant, _t_batches.c.contact_id,
-                _t_batches.c.batch_no,
-            ).where(and_(
+    with get_engine().connect() as sa_conn:
+        pre_mat = sa_conn.execute(
+            select(_t_batches.c.material_id).where(and_(
                 _t_batches.c.batch_no == batch_no_norm,
                 _t_batches.c.is_exhausted == 0,
                 *b_scope,
-            )).with_for_update()
+            ))
         ).first()
+    if not pre_mat:
+        return BatchMoveResponse(
+            success=False, error="batch_not_found",
+            message=f"移位失败：批次 '{batch_no_norm}' 不存在或已耗尽"
+        )
 
-        if not locked:
-            return BatchMoveResponse(
-                success=False, error="batch_not_found",
-                message=f"移位失败：批次 '{batch_no_norm}' 不存在或已耗尽"
-            )
+    for _tx_attempt in range(3):
+        try:
+            with get_engine().begin() as sa_conn:
+                # 与 stock_out / confirm_import_excel 统一按 materials -> batches 顺序加锁，避免 InnoDB 死锁
+                _lock_material_row(sa_conn, pre_mat.material_id)
+                locked = sa_conn.execute(
+                    select(
+                        _t_batches.c.id, _t_batches.c.material_id, _t_batches.c.quantity,
+                        _t_batches.c.location, _t_batches.c.variant, _t_batches.c.contact_id,
+                        _t_batches.c.batch_no,
+                    ).where(and_(
+                        _t_batches.c.batch_no == batch_no_norm,
+                        _t_batches.c.is_exhausted == 0,
+                        *b_scope,
+                    )).with_for_update()
+                ).first()
 
-        mat = sa_conn.execute(
-            select(_t_materials.c.name, _t_materials.c.unit)
-            .where(_t_materials.c.id == locked.material_id)
-        ).first()
-        material_name = mat.name if mat else ''
-        unit = mat.unit if mat else ''
+                if not locked:
+                    return BatchMoveResponse(
+                        success=False, error="batch_not_found",
+                        message=f"移位失败：批次 '{batch_no_norm}' 不存在或已耗尽"
+                    )
 
-        # 用 namespace dict 方便下面统一引用
-        class _B:
-            pass
-        batch = _B()
-        batch.id = locked.id
-        batch.material_id = locked.material_id
-        batch.quantity = locked.quantity
-        batch.location = locked.location
-        batch.variant = locked.variant
-        batch.contact_id = locked.contact_id
-        batch.batch_no = locked.batch_no
-        batch.material_name = material_name
-        batch.unit = unit
+                mat = sa_conn.execute(
+                    select(_t_materials.c.name, _t_materials.c.unit)
+                    .where(_t_materials.c.id == locked.material_id)
+                ).first()
+                material_name = mat.name if mat else ''
+                unit = mat.unit if mat else ''
 
-        if request.product_name and request.product_name.strip() and request.product_name.strip() != batch.material_name:
-            return BatchMoveResponse(
-                success=False, error="product_mismatch",
-                message=(f"移位失败：批次 '{batch_no_norm}' 属于 '{batch.material_name}'，"
-                         f"与指定的 '{request.product_name}' 不符")
-            )
+                class _B:
+                    pass
+                batch = _B()
+                batch.id = locked.id
+                batch.material_id = locked.material_id
+                batch.quantity = locked.quantity
+                batch.location = locked.location
+                batch.variant = locked.variant
+                batch.contact_id = locked.contact_id
+                batch.batch_no = locked.batch_no
+                batch.material_name = material_name
+                batch.unit = unit
 
-        cur_loc = (batch.location or '').strip()
-        if request.from_location is not None:
-            req_from = request.from_location.strip()
-            if cur_loc != req_from:
-                return BatchMoveResponse(
-                    success=False, error="from_location_mismatch",
-                    message=(f"移位失败：批次 '{batch_no_norm}' 当前位置为 "
-                             f"'{cur_loc or '（未设置）'}'，与指定的 '{req_from}' 不符")
-                )
+                if request.product_name and request.product_name.strip() and request.product_name.strip() != batch.material_name:
+                    return BatchMoveResponse(
+                        success=False, error="product_mismatch",
+                        message=(f"移位失败：批次 '{batch_no_norm}' 属于 '{batch.material_name}'，"
+                                 f"与指定的 '{request.product_name}' 不符")
+                    )
 
-        if new_location == cur_loc:
-            return BatchMoveResponse(
-                success=False, error="same_location",
-                message=f"移位失败：批次 '{batch_no_norm}' 已经位于 '{new_location}'"
-            )
+                cur_loc = (batch.location or '').strip()
+                if request.from_location is not None:
+                    req_from = request.from_location.strip()
+                    if cur_loc != req_from:
+                        return BatchMoveResponse(
+                            success=False, error="from_location_mismatch",
+                            message=(f"移位失败：批次 '{batch_no_norm}' 当前位置为 "
+                                     f"'{cur_loc or '（未设置）'}'，与指定的 '{req_from}' 不符")
+                        )
 
-        move_qty = request.quantity if request.quantity is not None else batch.quantity
-        if move_qty <= 0:
-            return BatchMoveResponse(
-                success=False, error="invalid_quantity",
-                message=f"移位失败：移位数量 {move_qty} 无效（必须大于 0）"
-            )
-        if move_qty > batch.quantity:
-            return BatchMoveResponse(
-                success=False, error="insufficient_quantity",
-                message=(f"移位失败：批次 '{batch_no_norm}' 当前余量 {batch.quantity} "
-                         f"{batch.unit}，无法移位 {move_qty} {batch.unit}"),
-            )
+                if new_location == cur_loc:
+                    return BatchMoveResponse(
+                        success=False, error="same_location",
+                        message=f"移位失败：批次 '{batch_no_norm}' 已经位于 '{new_location}'"
+                    )
 
-        now_dt = utc_now()
-        full_move = (move_qty == batch.quantity)
+                move_qty = request.quantity if request.quantity is not None else batch.quantity
+                if move_qty <= 0:
+                    return BatchMoveResponse(
+                        success=False, error="invalid_quantity",
+                        message=f"移位失败：移位数量 {move_qty} 无效（必须大于 0）"
+                    )
+                if move_qty > batch.quantity:
+                    return BatchMoveResponse(
+                        success=False, error="insufficient_quantity",
+                        message=(f"移位失败：批次 '{batch_no_norm}' 当前余量 {batch.quantity} "
+                                 f"{batch.unit}，无法移位 {move_qty} {batch.unit}"),
+                    )
 
-        if full_move:
-            upd = sa_conn.execute(
-                _t_batches.update()
-                .where(and_(
-                    _t_batches.c.id == batch.id,
-                    _t_batches.c.quantity == batch.quantity,
-                    _t_batches.c.is_exhausted == 0,
-                ))
-                .values(location=new_location)
-            )
-            if upd.rowcount != 1:
-                raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
-            target_batch_no = batch.batch_no
-            target_batch_id = batch.id
-            source_remaining = 0  # 整批迁移：源库位已无该批次
-        else:
-            # 防御性：拆分扣减用条件 UPDATE，rowcount=0 表示别的事务先动过
-            source_remaining = batch.quantity - move_qty
-            upd = sa_conn.execute(
-                _t_batches.update()
-                .where(and_(
-                    _t_batches.c.id == batch.id,
-                    _t_batches.c.quantity == batch.quantity,
-                    _t_batches.c.is_exhausted == 0,
-                ))
-                .values(quantity=source_remaining)
-            )
-            if upd.rowcount != 1:
-                raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
+                now_dt = utc_now()
+                full_move = (move_qty == batch.quantity)
 
-            # generate_batch_no 走独立连接看不到未提交行，拆分 INSERT 撞 unique
-            # (batches.batch_no UNIQUE) 时重试，最多 5 次。
-            target_batch_id = None
-            target_batch_no = None
-            for _attempt in range(5):
-                candidate_no = generate_batch_no(batch.material_id, warehouse_id=wh_id, tz=request_tz)
-                try:
-                    ins = sa_conn.execute(
-                        insert(_t_batches).values(
-                            batch_no=candidate_no,
-                            material_id=batch.material_id,
-                            quantity=move_qty,
-                            initial_quantity=move_qty,
-                            contact_id=batch.contact_id,
-                            location=new_location,
-                            variant=batch.variant,
-                            warehouse_id=wh_id,
-                            tenant_id=record_tenant_id,
-                            created_at=now_dt,
+                if full_move:
+                    upd = sa_conn.execute(
+                        _t_batches.update()
+                        .where(and_(
+                            _t_batches.c.id == batch.id,
+                            _t_batches.c.quantity == batch.quantity,
+                            _t_batches.c.is_exhausted == 0,
+                        ))
+                        .values(location=new_location)
+                    )
+                    if upd.rowcount != 1:
+                        raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
+                    target_batch_no = batch.batch_no
+                    target_batch_id = batch.id
+                    source_remaining = 0
+                else:
+                    source_remaining = batch.quantity - move_qty
+                    upd = sa_conn.execute(
+                        _t_batches.update()
+                        .where(and_(
+                            _t_batches.c.id == batch.id,
+                            _t_batches.c.quantity == batch.quantity,
+                            _t_batches.c.is_exhausted == 0,
+                        ))
+                        .values(quantity=source_remaining)
+                    )
+                    if upd.rowcount != 1:
+                        raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
+
+                    target_batch_id = None
+                    target_batch_no = None
+                    for _attempt in range(5):
+                        candidate_no = generate_batch_no(batch.material_id, warehouse_id=wh_id, tz=request_tz)
+                        try:
+                            ins = sa_conn.execute(
+                                insert(_t_batches).values(
+                                    batch_no=candidate_no,
+                                    material_id=batch.material_id,
+                                    quantity=move_qty,
+                                    initial_quantity=move_qty,
+                                    contact_id=batch.contact_id,
+                                    location=new_location,
+                                    variant=batch.variant,
+                                    warehouse_id=wh_id,
+                                    tenant_id=record_tenant_id,
+                                    created_at=now_dt,
+                                )
+                            )
+                            target_batch_id = ins.inserted_primary_key[0]
+                            target_batch_no = candidate_no
+                            break
+                        except IntegrityError:
+                            continue
+                    if target_batch_no is None:
+                        raise HTTPException(status_code=409, detail="批次号生成冲突，请重试")
+
+                if not full_move:
+                    relocate_note = f"BATCH_RELOCATE: {cur_loc or '（未设置）'} -> {new_location}"
+                    sa_conn.execute(
+                        insert(_t_inventory_records).values(
+                            material_id=batch.material_id, type=RecordType.OUT.value,
+                            quantity=move_qty, operator=operator, operator_user_id=operator_user_id,
+                            reason_category='transfer_out', reason_note=relocate_note,
+                            contact_id=batch.contact_id, batch_id=batch.id,
+                            warehouse_id=wh_id, tenant_id=record_tenant_id, created_at=now_dt,
                         )
                     )
-                    target_batch_id = ins.inserted_primary_key[0]
-                    target_batch_no = candidate_no
-                    break
-                except IntegrityError:
-                    continue
-            if target_batch_no is None:
-                raise HTTPException(status_code=409, detail="批次号生成冲突，请重试")
-
-        # 库存台账：仅在**拆分**移位时写 inventory_records，记录"源批次扣减 + 新批次入账"
-        # 便于按 batch_id 重放溯源。整批移位时只是同一批次换 location，
-        # audit_log 已足够，不再额外往 inventory_records 写双条（避免污染当日 in/out 报表）。
-        # reason_category 复用 transfer_out/transfer_in（已存在于 REASON_CATEGORIES），
-        # reason_note 用 BATCH_RELOCATE 前缀标识本次是库内库位移动而非跨仓调拨。
-        if not full_move:
-            relocate_note = f"BATCH_RELOCATE: {cur_loc or '（未设置）'} -> {new_location}"
-            sa_conn.execute(
-                insert(_t_inventory_records).values(
-                    material_id=batch.material_id, type=RecordType.OUT.value,
-                    quantity=move_qty, operator=operator, operator_user_id=operator_user_id,
-                    reason_category='transfer_out', reason_note=relocate_note,
-                    contact_id=batch.contact_id, batch_id=batch.id,
-                    warehouse_id=wh_id, tenant_id=record_tenant_id, created_at=now_dt,
-                )
-            )
-            sa_conn.execute(
-                insert(_t_inventory_records).values(
-                    material_id=batch.material_id, type=RecordType.IN.value,
-                    quantity=move_qty, operator=operator, operator_user_id=operator_user_id,
-                    reason_category='transfer_in', reason_note=relocate_note,
-                    contact_id=batch.contact_id, batch_id=target_batch_id,
-                    warehouse_id=wh_id, tenant_id=record_tenant_id, created_at=now_dt,
-                )
-            )
+                    sa_conn.execute(
+                        insert(_t_inventory_records).values(
+                            material_id=batch.material_id, type=RecordType.IN.value,
+                            quantity=move_qty, operator=operator, operator_user_id=operator_user_id,
+                            reason_category='transfer_in', reason_note=relocate_note,
+                            contact_id=batch.contact_id, batch_id=target_batch_id,
+                            warehouse_id=wh_id, tenant_id=record_tenant_id, created_at=now_dt,
+                        )
+                    )
+            break
+        except OperationalError as exc:
+            if _is_transient_db_lock_error(exc) and _tx_attempt < 2:
+                continue
+            if _is_transient_db_lock_error(exc):
+                raise HTTPException(status_code=409, detail="批次并发锁冲突，请重试")
+            raise
 
     # 移位不动 materials 表（既不改 name 也不改 variant），fuzzy matcher 的
     # material 名字索引不需要失效。location 是 batch 字段，根本不在 material
@@ -6016,7 +6073,25 @@ async def preview_import_excel(
         ci = col_mapping[key]
         if ci is None or ci >= len(row) or row[ci] is None:
             return default
-        return int(row[ci])
+        raw = row[ci]
+        if isinstance(raw, bool):
+            raise ValueError(f"invalid int: {raw!r}")
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, float):
+            if not math.isfinite(raw) or not raw.is_integer():
+                raise ValueError(f"non-integer float: {raw!r}")
+            return int(raw)
+        s = str(raw).strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            f = float(s)
+            if not math.isfinite(f) or not f.is_integer():
+                raise ValueError(f"non-integer string: {raw!r}")
+            return int(f)
 
     def _collect_formula_warnings():
         """找出「是公式、但取不到结果值」的单元格，按列汇总成人话。
@@ -6113,6 +6188,8 @@ async def preview_import_excel(
                 import_qty = _read_int(row, 'quantity', 0)
             except (ValueError, TypeError):
                 return _error_resp(f"第 {idx} 行【库存数量】格式错误：需要整数，当前值为 '{row[col_mapping['quantity']]}'")
+            if import_qty < 0:
+                return _error_resp(f"第 {idx} 行【库存数量】不能为负数：{import_qty}")
 
             try:
                 safe_stock = _read_int(row, 'safe_stock', None)
@@ -6179,7 +6256,9 @@ async def preview_import_excel(
                                 variant=variant_val or None,
                             ))
                         else:
-                            # 批次号不存在，视为新批次导入
+                            # 批次号不存在，视为新批次导入（新批次数量必须大于 0）
+                            if import_qty <= 0:
+                                return _error_resp(f"第 {idx} 行新批次 '{batch_no_val}' 数量必须大于 0：{import_qty}")
                             total_in += import_qty
                             preview_items.append(ImportPreviewItem(
                                 sku=sku, name=material.name, category=category, unit=unit,
@@ -6191,16 +6270,28 @@ async def preview_import_excel(
                                 variant=variant_val or None,
                             ))
                     else:
-                        # 新批次（无批次号）
-                        total_in += import_qty
-                        preview_items.append(ImportPreviewItem(
-                            sku=sku, name=material.name, category=category, unit=unit,
-                            safe_stock=safe_stock, location=location,
-                            current_quantity=0, import_quantity=import_qty,
-                            difference=import_qty, operation=RecordType.IN.value,
-                            is_batch_new=True, contact_name=contact_name, contact_id=contact_id,
-                            variant=variant_val or None,
-                        ))
+                        if import_qty == 0:
+                            # 导出库存表里零库存 SKU 的占位行（无批次号且数量为 0）：不视为新批次
+                            preview_items.append(ImportPreviewItem(
+                                sku=sku, name=material.name, category=category, unit=unit,
+                                safe_stock=safe_stock, location=location,
+                                current_quantity=material.quantity, import_quantity=0,
+                                difference=0, operation='none',
+                                is_batch_new=False,
+                                contact_name=contact_name, contact_id=contact_id,
+                                variant=variant_val or None,
+                            ))
+                        else:
+                            # 新批次（无批次号）
+                            total_in += import_qty
+                            preview_items.append(ImportPreviewItem(
+                                sku=sku, name=material.name, category=category, unit=unit,
+                                safe_stock=safe_stock, location=location,
+                                current_quantity=0, import_quantity=import_qty,
+                                difference=import_qty, operation=RecordType.IN.value,
+                                is_batch_new=True, contact_name=contact_name, contact_id=contact_id,
+                                variant=variant_val or None,
+                            ))
                 else:
                     # 新SKU + 新批次
                     total_new += 1
@@ -6210,7 +6301,7 @@ async def preview_import_excel(
                         safe_stock=safe_stock, location=location,
                         current_quantity=None, import_quantity=import_qty,
                         difference=import_qty, operation='new', is_new=True,
-                        is_batch_new=True, contact_name=contact_name, contact_id=contact_id,
+                        is_batch_new=(import_qty > 0), contact_name=contact_name, contact_id=contact_id,
                         variant=variant_val or None,
                     )
                     preview_items.append(new_item)
@@ -6388,451 +6479,500 @@ async def confirm_import_excel(
     # check_warehouse_access ignores its conn parameter (Phase 2b SA Core).
     check_warehouse_access(None, current_user, wh_id)
 
+    # 校验所有导入数量合法性（阻止负库存写入）
+    for item in request.changes:
+        if item.import_quantity < 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SKU {item.sku} 导入数量不能为负数：{item.import_quantity}",
+            )
+        if request.is_batch_mode and not item.is_new and item.is_batch_new and item.import_quantity <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SKU {item.sku} 新批次数量必须大于 0：{item.import_quantity}",
+            )
+
     # 校验所有显式传入的 contact_id 都属于本租户（防止跨租户写入引用）— uses its own SA read.
     target_tenant_for_contacts = resolve_tenant_id_for_write(current_user, wh_id)
     seen_contact_ids = {item.contact_id for item in request.changes if item.contact_id}
     for cid in seen_contact_ids:
         ensure_contact_tenant(None, current_user, cid, target_tenant_for_contacts)
 
-    with get_engine().begin() as sa_conn:
-        # 收集导入文件中的所有SKU
-        import_skus = set(item.sku for item in request.changes)
+    for _tx_attempt in range(3):
+        in_count = 0
+        out_count = 0
+        new_count = 0
+        records_created = 0
+        warnings = []
+        try:
+            with get_engine().begin() as sa_conn:
+                # 收集导入文件中的所有SKU
+                import_skus = set(item.sku for item in request.changes)
 
-        # 将不在导入文件中的SKU标记为禁用（需显式确认，仅限当前仓库）
-        mat_scope_preds = list(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
-        if import_skus:
-            if request.confirm_disable_missing_skus:
-                sa_conn.execute(
-                    update(_t_materials)
-                    .where(and_(_t_materials.c.sku.notin_(list(import_skus)), *mat_scope_preds))
-                    .values(is_disabled=1)
-                )
-            else:
-                warnings.append("已跳过禁用导入文件之外的SKU，如需禁用请勾选确认选项后重试。")
-            sa_conn.execute(
-                update(_t_materials)
-                .where(and_(_t_materials.c.sku.in_(list(import_skus)), *mat_scope_preds))
-                .values(is_disabled=0)
-            )
-
-        # 前置：创建新联系方（联系方为租户级，不绑定仓库）
-        contact_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
-        contact_scope_preds = list(build_scope_predicates(_t_contacts, contact_tenant_id, None))
-        contact_name_to_id = {}
-        for item in request.changes:
-            if item.contact_name and not item.contact_id:
-                if item.contact_name not in contact_name_to_id:
-                    existing = sa_conn.execute(
-                        select(_t_contacts.c.id).where(and_(
-                            _t_contacts.c.name == item.contact_name,
-                            _t_contacts.c.is_disabled == 0,
-                            *contact_scope_preds,
-                        ))
-                    ).first()
-                    if existing:
-                        contact_name_to_id[item.contact_name] = existing.id
-                    else:
-                        ins_res = sa_conn.execute(
-                            insert(_t_contacts).values(
-                                name=item.contact_name, is_supplier=1, warehouse_id=None,
-                                tenant_id=contact_tenant_id, created_at=now_dt,
-                            )
-                        )
-                        contact_name_to_id[item.contact_name] = ins_res.inserted_primary_key[0]
-
-        def _get_contact_id(item):
-            if item.contact_id:
-                return item.contact_id
-            if item.contact_name and item.contact_name in contact_name_to_id:
-                return contact_name_to_id[item.contact_name]
-            return None
-
-        wh_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
-        batch_scope_preds = list(build_scope_predicates(_t_batches, wh_tenant_id, wh_id))
-
-        # In-session batch_no allocator. generate_batch_no(material_id) without a
-        # cursor only sees committed rows, so consecutive calls inside one txn
-        # would collide. Track allocated numbers in-memory and bump the suffix
-        # until unique.
-        today_prefix = local_today_str(request_tz, '%Y%m%d')
-        allocated_batch_nos = set()
-        _next_batch_seq = None  # lazily seeded from the committed max on first use
-
-        def _alloc_batch_no(material_id):
-            # Seed once: generate_batch_no opens its own connection, so calling it
-            # per row would re-scan today's batches N times and always return the
-            # same committed-max + 1 anyway.
-            nonlocal _next_batch_seq
-            if _next_batch_seq is None:
-                base = generate_batch_no(material_id, warehouse_id=wh_id, tz=request_tz)
-                try:
-                    _next_batch_seq = int(base.split('-')[-1])
-                except (ValueError, IndexError):
-                    _next_batch_seq = 1
-            while True:
-                candidate = f'{today_prefix}-{_next_batch_seq:03d}'
-                _next_batch_seq += 1
-                if candidate not in allocated_batch_nos:
-                    allocated_batch_nos.add(candidate)
-                    return candidate
-
-        def _create_batch(material_id, quantity, location, contact_id, variant=None, batch_no=None):
-            """创建新批次并返回 batch_id"""
-            bn = batch_no or _alloc_batch_no(material_id)
-            ins_res = sa_conn.execute(
-                insert(_t_batches).values(
-                    batch_no=bn, material_id=material_id, quantity=quantity,
-                    initial_quantity=quantity, contact_id=contact_id,
-                    location=location, variant=variant,
-                    warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
-                )
-            )
-            return ins_res.inserted_primary_key[0]
-
-        def _create_record(material_id, rec_type, quantity, item_reason_category, reason_suffix, batch_id=None, contact_id=None):
-            """创建出入库记录"""
-            # reason_category 从每行 item 读取，reason_note 从全局备注 + 后缀拼接
-            category = item_reason_category or ('purchase' if rec_type == RecordType.IN.value else 'sell')
-            note_parts = []
-            if request.reason_note:
-                note_parts.append(request.reason_note)
-            if reason_suffix:
-                note_parts.append(reason_suffix.strip(' ()（）'))
-            note = '; '.join(note_parts) if note_parts else None
-            ins_res = sa_conn.execute(
-                insert(_t_inventory_records).values(
-                    material_id=material_id, type=rec_type, quantity=quantity,
-                    operator=operator, operator_user_id=operator_user_id,
-                    reason_category=category, reason_note=note,
-                    contact_id=contact_id, batch_id=batch_id,
-                    warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
-                )
-            )
-            return ins_res.inserted_primary_key[0]
-
-        def _lookup_material_id(sku):
-            row = sa_conn.execute(
-                select(_t_materials.c.id).where(and_(_t_materials.c.sku == sku, *mat_scope_preds))
-            ).first()
-            return row.id if row else None
-
-        def _fifo_consume(material_id, quantity, record_id):
-            """Consume `quantity` from the oldest batches of `material_id` and
-            write batch_consumptions rows linked to `record_id`. Returns the
-            unfilled remainder (0 on success). Caller decides how to react to
-            a non-zero remainder (rollback / error response / raise).
-            """
-            remaining = quantity
-            avail = sa_conn.execute(
-                select(_t_batches.c.id, _t_batches.c.quantity)
-                .where(and_(
-                    _t_batches.c.material_id == material_id,
-                    _t_batches.c.is_exhausted == 0,
-                    _t_batches.c.quantity > 0,
-                    *batch_scope_preds,
-                ))
-                .order_by(_t_batches.c.created_at.asc())
-                .with_for_update()
-            ).fetchall()
-            for batch in avail:
-                if remaining <= 0:
-                    break
-                consume = min(batch.quantity, remaining)
-                new_batch_qty = batch.quantity - consume
-                remaining -= consume
-                # 并发门控：rowcount=0 表示批次已被其它事务改动，回滚整个事务
-                upd_res = sa_conn.execute(
-                    update(_t_batches)
-                    .where(and_(
-                        _t_batches.c.id == batch.id,
-                        _t_batches.c.quantity >= consume,
-                        _t_batches.c.is_exhausted == 0,
-                    ))
-                    .values(quantity=new_batch_qty,
-                            is_exhausted=1 if new_batch_qty == 0 else 0)
-                )
-                if upd_res.rowcount != 1:
-                    raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
-                sa_conn.execute(
-                    insert(_t_batch_consumptions).values(
-                        record_id=record_id, batch_id=batch.id,
-                        quantity=consume, created_at=now_dt,
-                    )
-                )
-            return remaining
-
-        if request.is_batch_mode:
-            # === 批次模式 ===
-            for item in request.changes:
-                if item.operation == 'none':
-                    # 无变动，仅更新 batch location
-                    if item.batch_no and item.location:
-                        mid = _lookup_material_id(item.sku)
-                        if mid is not None:
-                            sa_conn.execute(
-                                update(_t_batches)
-                                .where(and_(_t_batches.c.batch_no == item.batch_no,
-                                            _t_batches.c.material_id == mid))
-                                .values(location=item.location)
-                            )
-                    continue
-
-                contact_id = _get_contact_id(item)
-
-                if item.is_new:
-                    # 新SKU + 新批次
-                    if not request.confirm_new_skus:
-                        continue
-                    existing_id = _lookup_material_id(item.sku)
-                    if existing_id is None:
-                        ins_res = sa_conn.execute(
-                            insert(_t_materials).values(
-                                name=item.name, sku=item.sku,
-                                category=item.category or '未分类', quantity=0,
-                                unit=item.unit or '个', safe_stock=item.safe_stock,
-                                location=item.location or '',
-                                warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
-                            )
-                        )
-                        material_id = ins_res.inserted_primary_key[0]
-                        new_count += 1
-                    else:
-                        material_id = existing_id
-
-                    if item.import_quantity > 0:
-                        batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant)
-                        # 单一真相源：不再写 materials.quantity，库存由 batches 派生。
-                        _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新建物料)', batch_id, contact_id)
-                        in_count += 1
-                        records_created += 1
-                elif item.is_batch_new:
-                    # 已有SKU，新批次
-                    material_id = _lookup_material_id(item.sku)
-                    if material_id is None:
-                        continue
-                    batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant, item.batch_no)
-                    # 单一真相源：不再写 materials.quantity
-                    _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新批次)', batch_id, contact_id)
-                    in_count += 1
-                    records_created += 1
-                else:
-                    # 已有批次有变动
-                    material_id = _lookup_material_id(item.sku)
-                    if material_id is None:
-                        continue
-                    # FOR UPDATE 锁批次行：Excel 导入是 overwrite quantity 语义，
-                    # 两份并发 Excel 同时 import 同批次会丢更新；锁让它们串行化
-                    # （codex audit adf4d1b463d92850e HIGH）。
-                    batch = sa_conn.execute(
-                        select(_t_batches.c.id, _t_batches.c.quantity)
-                        .where(and_(_t_batches.c.batch_no == item.batch_no,
-                                    _t_batches.c.material_id == material_id,
-                                    *batch_scope_preds))
-                        .with_for_update()
-                    ).first()
-                    if not batch:
-                        continue
-
-                    diff = item.difference
-                    # 复活已耗尽批次：用户用 Excel 给历史 is_exhausted=1 的批次写回正数时，
-                    # 必须同步清掉 is_exhausted 标记，否则所有 WHERE is_exhausted=0 的读端
-                    # 会无视这一行 → 库存静默丢失。反向：若新值 <= 0 则标记耗尽。
-                    upd_res = sa_conn.execute(
-                        update(_t_batches).where(and_(
-                            _t_batches.c.id == batch.id,
-                            _t_batches.c.quantity == batch.quantity,
-                        ))
-                        .values(quantity=item.import_quantity,
-                                location=item.location or '', variant=item.variant,
-                                is_exhausted=0 if item.import_quantity > 0 else 1)
-                    )
-                    if upd_res.rowcount != 1:
-                        # 行被并发其它事务改过（虽然 FOR UPDATE 应该兜底，但加这层
-                        # 校验避免任何 corner case 静默丢更新）
-                        raise HTTPException(status_code=409,
-                                            detail=f"批次 {item.batch_no} 在导入期间被其它操作修改，请重试")
-                    # 单一真相源：不再写 materials.quantity（batch 写入已是真相）
-
-                    rec_type = RecordType.IN.value if diff > 0 else RecordType.OUT.value
-                    new_record_id = _create_record(
-                        material_id, rec_type, abs(diff), item.reason_category,
-                        '', batch.id, contact_id,
-                    )
-                    if diff < 0:
-                        # Pair the OUT inventory_record with a batch_consumptions
-                        # row so per-batch SUM matches materials.quantity.
+                # 将不在导入文件中的SKU标记为禁用（需显式确认，仅限当前仓库）
+                mat_scope_preds = list(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
+                if import_skus:
+                    if request.confirm_disable_missing_skus:
                         sa_conn.execute(
-                            insert(_t_batch_consumptions).values(
-                                record_id=new_record_id, batch_id=batch.id,
-                                quantity=abs(diff), created_at=now_dt,
-                            )
+                            update(_t_materials)
+                            .where(and_(_t_materials.c.sku.notin_(list(import_skus)), *mat_scope_preds))
+                            .values(is_disabled=1)
                         )
-                    if diff > 0:
-                        in_count += 1
                     else:
-                        out_count += 1
-                    records_created += 1
-
-                # 更新 materials.location 为最新
-                if item.location:
+                        warnings.append("已跳过禁用导入文件之外的SKU，如需禁用请勾选确认选项后重试。")
                     sa_conn.execute(
                         update(_t_materials)
-                        .where(and_(_t_materials.c.sku == item.sku, *mat_scope_preds))
-                        .values(location=item.location)
+                        .where(and_(_t_materials.c.sku.in_(list(import_skus)), *mat_scope_preds))
+                        .values(is_disabled=0)
                     )
-        else:
-            # === 简化模式（统一创建批次）===
-            for item in request.changes:
-                contact_id = _get_contact_id(item)
 
-                if item.is_new:
-                    if not request.confirm_new_skus:
-                        continue
-
-                    existing = sa_conn.execute(
-                        select(_t_materials.c.id).where(and_(_t_materials.c.sku == item.sku, *mat_scope_preds))
-                    ).first()
-
-                    if existing is not None:
-                        # SKU已存在，按已有物料处理
-                        # 单一真相源：当前库存读自 active batches sum
-                        material_id = existing.id
-                        current_qty = int(sa_conn.execute(
-                            select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
-                            .where(and_(
-                                _t_batches.c.material_id == material_id,
-                                _t_batches.c.is_exhausted == 0,
-                            ))
-                        ).scalar() or 0)
-                        if item.import_quantity != current_qty:
-                            diff = item.import_quantity - current_qty
-                            # 单一真相源：不再写 materials.quantity
-                            rec_type = RecordType.IN.value if diff > 0 else RecordType.OUT.value
-                            if diff > 0:
-                                batch_id = _create_batch(material_id, abs(diff), item.location, contact_id, item.variant)
-                                _create_record(material_id, rec_type, abs(diff), item.reason_category, ' (SKU已存在，调整库存)', batch_id, contact_id)
+                # 前置：创建新联系方（联系方为租户级，不绑定仓库）
+                contact_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
+                contact_scope_preds = list(build_scope_predicates(_t_contacts, contact_tenant_id, None))
+                contact_name_to_id = {}
+                for item in request.changes:
+                    if item.contact_name and not item.contact_id:
+                        if item.contact_name not in contact_name_to_id:
+                            existing = sa_conn.execute(
+                                select(_t_contacts.c.id).where(and_(
+                                    _t_contacts.c.name == item.contact_name,
+                                    _t_contacts.c.is_disabled == 0,
+                                    *contact_scope_preds,
+                                ))
+                            ).first()
+                            if existing:
+                                contact_name_to_id[item.contact_name] = existing.id
                             else:
-                                # Negative diff: route through FIFO so per-batch
-                                # totals stay consistent with materials.quantity
-                                # instead of writing a phantom OUT with no
-                                # batch_consumptions linkage.
-                                new_record_id = _create_record(
-                                    material_id, rec_type, abs(diff),
-                                    item.reason_category,
-                                    ' (SKU已存在，调整库存)', None, contact_id,
+                                ins_res = sa_conn.execute(
+                                    insert(_t_contacts).values(
+                                        name=item.contact_name, is_supplier=1, warehouse_id=None,
+                                        tenant_id=contact_tenant_id, created_at=now_dt,
+                                    )
                                 )
-                                remaining = _fifo_consume(material_id, abs(diff), new_record_id)
+                                contact_name_to_id[item.contact_name] = ins_res.inserted_primary_key[0]
+
+                def _get_contact_id(item):
+                    if item.contact_id:
+                        return item.contact_id
+                    if item.contact_name and item.contact_name in contact_name_to_id:
+                        return contact_name_to_id[item.contact_name]
+                    return None
+
+                wh_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
+                batch_scope_preds = list(build_scope_predicates(_t_batches, wh_tenant_id, wh_id))
+
+                # In-session batch_no allocator. generate_batch_no(material_id) without a
+                # cursor only sees committed rows, so consecutive calls inside one txn
+                # would collide. Track allocated numbers in-memory and bump the suffix
+                # until unique.
+                today_prefix = local_today_str(request_tz, '%Y%m%d')
+                allocated_batch_nos = set()
+                _next_batch_seq = None  # lazily seeded from the committed max on first use
+
+                def _alloc_batch_no(material_id):
+                    # Seed once: generate_batch_no opens its own connection, so calling it
+                    # per row would re-scan today's batches N times and always return the
+                    # same committed-max + 1 anyway.
+                    nonlocal _next_batch_seq
+                    if _next_batch_seq is None:
+                        base = generate_batch_no(material_id, warehouse_id=wh_id, tz=request_tz)
+                        try:
+                            _next_batch_seq = int(base.split('-')[-1])
+                        except (ValueError, IndexError):
+                            _next_batch_seq = 1
+                    while True:
+                        candidate = f'{today_prefix}-{_next_batch_seq:03d}'
+                        _next_batch_seq += 1
+                        if candidate not in allocated_batch_nos:
+                            allocated_batch_nos.add(candidate)
+                            return candidate
+
+                def _create_batch(material_id, quantity, location, contact_id, variant=None, batch_no=None):
+                    """创建新批次并返回 batch_id"""
+                    bn = batch_no or _alloc_batch_no(material_id)
+                    ins_res = sa_conn.execute(
+                        insert(_t_batches).values(
+                            batch_no=bn, material_id=material_id, quantity=quantity,
+                            initial_quantity=quantity, contact_id=contact_id,
+                            location=location, variant=variant,
+                            warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
+                        )
+                    )
+                    return ins_res.inserted_primary_key[0]
+
+                def _resolve_reason_category(rec_type: str, item_reason_category: Optional[str]) -> str:
+                    """确保 reason_category 与服务端重算后的出入库方向一致。"""
+                    valid = REASON_CATEGORIES.get(rec_type, ())
+                    if item_reason_category and item_reason_category in valid:
+                        return item_reason_category
+                    if item_reason_category:
+                        # 方向在预览后发生翻转（例如预览为 out/sell，确认时重算为 in）→ 兜底到方向兼容的默认分类
+                        return 'other_in' if rec_type == RecordType.IN.value else 'other_out'
+                    return 'purchase' if rec_type == RecordType.IN.value else 'sell'
+
+                def _create_record(material_id, rec_type, quantity, item_reason_category, reason_suffix, batch_id=None, contact_id=None):
+                    """创建出入库记录"""
+                    # reason_category 从每行 item 读取并校验方向一致性，reason_note 从全局备注 + 后缀拼接
+                    category = _resolve_reason_category(rec_type, item_reason_category)
+                    note_parts = []
+                    if request.reason_note:
+                        note_parts.append(request.reason_note)
+                    if reason_suffix:
+                        note_parts.append(reason_suffix.strip(' ()（）'))
+                    note = '; '.join(note_parts) if note_parts else None
+                    ins_res = sa_conn.execute(
+                        insert(_t_inventory_records).values(
+                            material_id=material_id, type=rec_type, quantity=quantity,
+                            operator=operator, operator_user_id=operator_user_id,
+                            reason_category=category, reason_note=note,
+                            contact_id=contact_id, batch_id=batch_id,
+                            warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
+                        )
+                    )
+                    return ins_res.inserted_primary_key[0]
+
+                def _lookup_material_id(sku):
+                    row = sa_conn.execute(
+                        select(_t_materials.c.id).where(and_(_t_materials.c.sku == sku, *mat_scope_preds))
+                    ).first()
+                    return row.id if row else None
+
+                def _fifo_consume(material_id, quantity, record_id):
+                    """Consume `quantity` from the oldest batches of `material_id` and
+                    write batch_consumptions rows linked to `record_id`. Returns the
+                    unfilled remainder (0 on success). Caller decides how to react to
+                    a non-zero remainder (rollback / error response / raise).
+                    """
+                    remaining = quantity
+                    avail = sa_conn.execute(
+                        select(_t_batches.c.id, _t_batches.c.quantity)
+                        .where(and_(
+                            _t_batches.c.material_id == material_id,
+                            _t_batches.c.is_exhausted == 0,
+                            _t_batches.c.quantity > 0,
+                            *batch_scope_preds,
+                        ))
+                        .order_by(_t_batches.c.created_at.asc(), _t_batches.c.id.asc())
+                        .with_for_update()
+                    ).fetchall()
+                    for batch in avail:
+                        if remaining <= 0:
+                            break
+                        consume = min(batch.quantity, remaining)
+                        new_batch_qty = batch.quantity - consume
+                        remaining -= consume
+                        # 并发门控：精确 CAS，rowcount=0 表示批次已被其它事务改动，回滚整个事务
+                        upd_res = sa_conn.execute(
+                            update(_t_batches)
+                            .where(and_(
+                                _t_batches.c.id == batch.id,
+                                _t_batches.c.quantity == batch.quantity,
+                                _t_batches.c.is_exhausted == 0,
+                                *batch_scope_preds,
+                            ))
+                            .values(quantity=new_batch_qty,
+                                    is_exhausted=1 if new_batch_qty == 0 else 0)
+                        )
+                        if upd_res.rowcount != 1:
+                            raise HTTPException(status_code=409, detail="批次并发冲突，请重试")
+                        sa_conn.execute(
+                            insert(_t_batch_consumptions).values(
+                                record_id=record_id, batch_id=batch.id,
+                                quantity=consume, created_at=now_dt,
+                            )
+                        )
+                    return remaining
+
+                if request.is_batch_mode:
+                    # === 批次模式 ===
+                    for item in request.changes:
+                        # 无批次号的零库存占位行（导出混合库存表里的 0 库存 SKU）直接跳过
+                        if not item.is_new and not item.is_batch_new and not item.batch_no:
+                            continue
+
+                        contact_id = _get_contact_id(item)
+
+                        if item.is_new:
+                            # 新SKU + 新批次
+                            if not request.confirm_new_skus:
+                                continue
+                            existing_id = _lookup_material_id(item.sku)
+                            if existing_id is None:
+                                ins_res = sa_conn.execute(
+                                    insert(_t_materials).values(
+                                        name=item.name, sku=item.sku,
+                                        category=item.category or '未分类', quantity=0,
+                                        unit=item.unit or '个', safe_stock=item.safe_stock,
+                                        location=item.location or '',
+                                        warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
+                                    )
+                                )
+                                material_id = ins_res.inserted_primary_key[0]
+                                new_count += 1
+                            else:
+                                material_id = existing_id
+
+                            if item.import_quantity > 0:
+                                batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant)
+                                # 单一真相源：不再写 materials.quantity，库存由 batches 派生。
+                                _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新建物料)', batch_id, contact_id)
+                                in_count += 1
+                                records_created += 1
+                        elif item.is_batch_new:
+                            # 已有SKU，新批次
+                            material_id = _lookup_material_id(item.sku)
+                            if material_id is None:
+                                continue
+                            batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant, item.batch_no)
+                            # 单一真相源：不再写 materials.quantity
+                            _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新批次)', batch_id, contact_id)
+                            in_count += 1
+                            records_created += 1
+                        else:
+                            # 已有批次有变动
+                            material_id = _lookup_material_id(item.sku)
+                            if material_id is None:
+                                continue
+                            _lock_material_row(sa_conn, material_id)
+                            # FOR UPDATE 锁批次行：Excel 导入是 overwrite quantity 语义，
+                            # 锁后以数据库真实余量重算 diff，避免过期预览写反流水。
+                            batch = sa_conn.execute(
+                                select(_t_batches.c.id, _t_batches.c.quantity, _t_batches.c.location, _t_batches.c.variant)
+                                .where(and_(_t_batches.c.batch_no == item.batch_no,
+                                            _t_batches.c.material_id == material_id,
+                                            *batch_scope_preds))
+                                .with_for_update()
+                            ).first()
+                            if not batch:
+                                continue
+
+                            diff = item.import_quantity - batch.quantity
+                            # 复活已耗尽批次：若新值 > 0 清掉 is_exhausted；仅在显式提供非空
+                            # location / 非 None variant 时覆盖原值，避免缺列导入擦除既有元数据。
+                            upd_values = {
+                                "quantity": item.import_quantity,
+                                "is_exhausted": 0 if item.import_quantity > 0 else 1,
+                            }
+                            if item.location:
+                                upd_values["location"] = item.location
+                            if item.variant is not None:
+                                upd_values["variant"] = item.variant
+                            needs_update = (
+                                diff != 0
+                                or (bool(item.location) and item.location != (batch.location or ''))
+                                or (item.variant is not None and item.variant != batch.variant)
+                            )
+                            if needs_update:
+                                upd_res = sa_conn.execute(
+                                    update(_t_batches).where(and_(
+                                        _t_batches.c.id == batch.id,
+                                        _t_batches.c.quantity == batch.quantity,
+                                        *batch_scope_preds,
+                                    ))
+                                    .values(**upd_values)
+                                )
+                                if upd_res.rowcount != 1:
+                                    raise HTTPException(status_code=409,
+                                                        detail=f"批次 {item.batch_no} 在导入期间被其它操作修改，请重试")
+
+                            if diff != 0:
+                                rec_type = RecordType.IN.value if diff > 0 else RecordType.OUT.value
+                                new_record_id = _create_record(
+                                    material_id, rec_type, abs(diff), item.reason_category,
+                                    '', batch.id, contact_id,
+                                )
+                                if diff < 0:
+                                    sa_conn.execute(
+                                        insert(_t_batch_consumptions).values(
+                                            record_id=new_record_id, batch_id=batch.id,
+                                            quantity=abs(diff), created_at=now_dt,
+                                        )
+                                    )
+                                if diff > 0:
+                                    in_count += 1
+                                else:
+                                    out_count += 1
+                                records_created += 1
+
+                        # 更新 materials.location 为最新
+                        if item.location:
+                            sa_conn.execute(
+                                update(_t_materials)
+                                .where(and_(_t_materials.c.sku == item.sku, *mat_scope_preds))
+                                .values(location=item.location)
+                            )
+                else:
+                    # === 简化模式（统一创建批次）===
+                    for item in request.changes:
+                        contact_id = _get_contact_id(item)
+
+                        if item.is_new:
+                            if not request.confirm_new_skus:
+                                continue
+
+                            existing = sa_conn.execute(
+                                select(_t_materials.c.id).where(and_(_t_materials.c.sku == item.sku, *mat_scope_preds))
+                            ).first()
+
+                            if existing is not None:
+                                # SKU已存在，按已有物料处理
+                                # 单一真相源：当前库存读自 active batches sum
+                                material_id = existing.id
+                                current_qty = int(sa_conn.execute(
+                                    select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
+                                    .where(and_(
+                                        _t_batches.c.material_id == material_id,
+                                        _t_batches.c.is_exhausted == 0,
+                                    ))
+                                ).scalar() or 0)
+                                if item.import_quantity != current_qty:
+                                    diff = item.import_quantity - current_qty
+                                    # 单一真相源：不再写 materials.quantity
+                                    rec_type = RecordType.IN.value if diff > 0 else RecordType.OUT.value
+                                    if diff > 0:
+                                        batch_id = _create_batch(material_id, abs(diff), item.location, contact_id, item.variant)
+                                        _create_record(material_id, rec_type, abs(diff), item.reason_category, ' (SKU已存在，调整库存)', batch_id, contact_id)
+                                    else:
+                                        # Negative diff: route through FIFO so per-batch
+                                        # totals stay consistent with materials.quantity
+                                        # instead of writing a phantom OUT with no
+                                        # batch_consumptions linkage.
+                                        new_record_id = _create_record(
+                                            material_id, rec_type, abs(diff),
+                                            item.reason_category,
+                                            ' (SKU已存在，调整库存)', None, contact_id,
+                                        )
+                                        remaining = _fifo_consume(material_id, abs(diff), new_record_id)
+                                        if remaining > 0:
+                                            sa_conn.rollback()
+                                            return ExcelImportResponse(
+                                                success=False, in_count=in_count, out_count=out_count,
+                                                new_count=new_count, records_created=records_created,
+                                                message=(
+                                                    f"出库失败：SKU {item.sku} 在可用批次中仅消耗到 "
+                                                    f"{abs(diff) - remaining}，仍缺 {remaining}，已终止导入。"
+                                                ),
+                                            )
+                                    records_created += 1
+                                new_count += 1
+                                continue
+
+                            ins_res = sa_conn.execute(
+                                insert(_t_materials).values(
+                                    name=item.name, sku=item.sku,
+                                    category=item.category or '未分类',
+                                    quantity=0,
+                                    unit=item.unit or '个', safe_stock=item.safe_stock,
+                                    location=item.location or '',
+                                    warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
+                                )
+                            )
+                            material_id = ins_res.inserted_primary_key[0]
+                            if item.import_quantity > 0:
+                                batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id)
+                                _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新建物料)', batch_id, contact_id)
+                                records_created += 1
+                            new_count += 1
+                        else:
+                            material = sa_conn.execute(
+                                select(_t_materials.c.id)
+                                .where(and_(_t_materials.c.sku == item.sku, *mat_scope_preds))
+                            ).first()
+                            if not material:
+                                continue
+
+                            material_id = material.id
+                            _lock_material_row(sa_conn, material_id)
+                            # 更新基本信息（含 variant 提取后可能变更的物料名称）
+                            sa_conn.execute(
+                                update(_t_materials).where(_t_materials.c.id == material_id)
+                                .values(
+                                    name=item.name, safe_stock=item.safe_stock,
+                                    category=item.category or '未分类',
+                                    unit=item.unit or '个', location=item.location or '',
+                                )
+                            )
+
+                            # 简化模式重复 SKU 行（is_batch_new=True，不同库位/联系方）：
+                            # 语义为追加一个新批次入库，不能按绝对库存重算而把首行库位扣掉。
+                            if item.is_batch_new:
+                                if item.import_quantity > 0:
+                                    batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant)
+                                    _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, '', batch_id, contact_id)
+                                    in_count += 1
+                                    records_created += 1
+                                continue
+
+                            # 单一真相源：在材料锁边界内读当前库存，并按服务端真实余量重算 diff
+                            current_qty = int(sa_conn.execute(
+                                select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
+                                .where(and_(
+                                    _t_batches.c.material_id == material_id,
+                                    _t_batches.c.is_exhausted == 0,
+                                ))
+                            ).scalar() or 0)
+
+                            server_diff = item.import_quantity - current_qty
+                            if server_diff == 0:
+                                continue
+
+                            abs_diff = abs(server_diff)
+
+                            if server_diff > 0:
+                                batch_id = _create_batch(material_id, abs_diff, item.location, contact_id, item.variant)
+                                _create_record(material_id, RecordType.IN.value, abs_diff, item.reason_category, '', batch_id, contact_id)
+                                in_count += 1
+                                records_created += 1
+                            else:
+                                if current_qty - abs_diff < 0:
+                                    # Roll back partial mutations from this batch import
+                                    # (preserves original sqlite get_db() semantics where
+                                    # an early return without conn.commit() discarded
+                                    # all in-progress writes).
+                                    sa_conn.rollback()
+                                    return ExcelImportResponse(
+                                        success=False, in_count=in_count, out_count=out_count,
+                                        new_count=new_count, records_created=records_created,
+                                        message=f"出库失败：SKU {item.sku} 出库 {abs_diff} 超过当前库存 {current_qty}，已终止导入。"
+                                    )
+                                # 单一真相源：不再写 materials.quantity；FIFO 在 _fifo_consume 中扣 batches
+                                out_reason = _resolve_reason_category(RecordType.OUT.value, item.reason_category)
+                                out_ins = sa_conn.execute(
+                                    insert(_t_inventory_records).values(
+                                        material_id=material_id, type=RecordType.OUT.value, quantity=abs_diff,
+                                        operator=operator, operator_user_id=operator_user_id,
+                                        reason_category=out_reason, reason_note=request.reason_note,
+                                        contact_id=contact_id,
+                                        warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
+                                    )
+                                )
+                                record_id = out_ins.inserted_primary_key[0]
+
+                                remaining = _fifo_consume(material_id, abs_diff, record_id)
                                 if remaining > 0:
+                                    # Materials.quantity says we have stock but no batch
+                                    # rows back it (e.g. orphan adjustments). Roll back
+                                    # the partial txn rather than commit a phantom OUT.
                                     sa_conn.rollback()
                                     return ExcelImportResponse(
                                         success=False, in_count=in_count, out_count=out_count,
                                         new_count=new_count, records_created=records_created,
                                         message=(
                                             f"出库失败：SKU {item.sku} 在可用批次中仅消耗到 "
-                                            f"{abs(diff) - remaining}，仍缺 {remaining}，已终止导入。"
+                                            f"{abs_diff - remaining}，仍缺 {remaining}，已终止导入。"
                                         ),
                                     )
-                            records_created += 1
-                        new_count += 1
-                        continue
 
-                    ins_res = sa_conn.execute(
-                        insert(_t_materials).values(
-                            name=item.name, sku=item.sku,
-                            category=item.category or '未分类',
-                            quantity=0,
-                            unit=item.unit or '个', safe_stock=item.safe_stock,
-                            location=item.location or '',
-                            warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
-                        )
-                    )
-                    material_id = ins_res.inserted_primary_key[0]
-                    if item.import_quantity > 0:
-                        batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id)
-                        _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新建物料)', batch_id, contact_id)
-                        records_created += 1
-                    new_count += 1
-                else:
-                    material = sa_conn.execute(
-                        select(_t_materials.c.id)
-                        .where(and_(_t_materials.c.sku == item.sku, *mat_scope_preds))
-                    ).first()
-                    if not material:
-                        continue
+                                out_count += 1
+                                records_created += 1
 
-                    material_id = material.id
-                    # 单一真相源：当前库存读自 active batches sum
-                    current_qty = int(sa_conn.execute(
-                        select(_sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0))
-                        .where(and_(
-                            _t_batches.c.material_id == material_id,
-                            _t_batches.c.is_exhausted == 0,
-                        ))
-                    ).scalar() or 0)
-
-                    # 更新基本信息（含 variant 提取后可能变更的物料名称）
-                    sa_conn.execute(
-                        update(_t_materials).where(_t_materials.c.id == material_id)
-                        .values(
-                            name=item.name, safe_stock=item.safe_stock,
-                            category=item.category or '未分类',
-                            unit=item.unit or '个', location=item.location or '',
-                        )
-                    )
-
-                    if item.operation == 'none':
-                        continue
-
-                    abs_diff = abs(item.difference)
-
-                    if item.operation == RecordType.IN.value:
-                        batch_id = _create_batch(material_id, abs_diff, item.location, contact_id, item.variant)
-                        # 单一真相源：不再写 materials.quantity
-                        _create_record(material_id, RecordType.IN.value, abs_diff, item.reason_category, '', batch_id, contact_id)
-                        in_count += 1
-                        records_created += 1
-                    elif item.operation == RecordType.OUT.value:
-                        if current_qty - abs_diff < 0:
-                            # Roll back partial mutations from this batch import
-                            # (preserves original sqlite get_db() semantics where
-                            # an early return without conn.commit() discarded
-                            # all in-progress writes).
-                            sa_conn.rollback()
-                            return ExcelImportResponse(
-                                success=False, in_count=in_count, out_count=out_count,
-                                new_count=new_count, records_created=records_created,
-                                message=f"出库失败：SKU {item.sku} 出库 {abs_diff} 超过当前库存 {current_qty}，已终止导入。"
-                            )
-                        # 单一真相源：不再写 materials.quantity；FIFO 在 _fifo_consume 中扣 batches
-                        out_reason = item.reason_category or 'sell'
-                        out_ins = sa_conn.execute(
-                            insert(_t_inventory_records).values(
-                                material_id=material_id, type=RecordType.OUT.value, quantity=abs_diff,
-                                operator=operator, operator_user_id=operator_user_id,
-                                reason_category=out_reason, reason_note=request.reason_note,
-                                contact_id=contact_id,
-                                warehouse_id=wh_id, tenant_id=wh_tenant_id, created_at=now_dt,
-                            )
-                        )
-                        record_id = out_ins.inserted_primary_key[0]
-
-                        remaining = _fifo_consume(material_id, abs_diff, record_id)
-                        if remaining > 0:
-                            # Materials.quantity says we have stock but no batch
-                            # rows back it (e.g. orphan adjustments). Roll back
-                            # the partial txn rather than commit a phantom OUT.
-                            sa_conn.rollback()
-                            return ExcelImportResponse(
-                                success=False, in_count=in_count, out_count=out_count,
-                                new_count=new_count, records_created=records_created,
-                                message=(
-                                    f"出库失败：SKU {item.sku} 在可用批次中仅消耗到 "
-                                    f"{abs_diff - remaining}，仍缺 {remaining}，已终止导入。"
-                                ),
-                            )
-
-                        out_count += 1
-                        records_created += 1
+            break
+        except OperationalError as exc:
+            if _is_transient_db_lock_error(exc) and _tx_attempt < 2:
+                continue
+            if _is_transient_db_lock_error(exc):
+                raise HTTPException(status_code=409, detail="导入并发锁冲突，请重试")
+            raise
 
     # R5: import only writes to materials/batches → material partition only
     get_fuzzy_matcher().invalidate_cache(entity_type="material")

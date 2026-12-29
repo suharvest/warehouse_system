@@ -112,10 +112,12 @@ def test_records_returns_actual_operator(admin_client,
 
     _seed_record(material_id=mid, type_='in', quantity=1,
                  warehouse_id=default_warehouse_id, tenant_id=1,
-                 operator='seeed', actual_operator='张三')
+                 operator='seeed', actual_operator='张三',
+                 created_at='2026-01-01 00:00:01')
     _seed_record(material_id=mid, type_='in', quantity=2,
                  warehouse_id=default_warehouse_id, tenant_id=1,
-                 operator='seeed')
+                 operator='seeed',
+                 created_at='2026-01-01 00:00:02')
 
     resp = admin_client.get("/api/inventory/records", params={
         "page_size": 100, "product_name": name, "sort_order": "asc",

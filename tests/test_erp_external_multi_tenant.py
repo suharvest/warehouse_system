@@ -38,14 +38,20 @@ def _restore_admin_tenant():
 
 
 def _set_system_mode(mode: str):
-    from database import get_db_connection
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('system_mode', ?)",
-        (mode,))
-    conn.commit()
-    conn.close()
+    from sqlalchemy import insert, update
+    from db import get_engine
+    from metadata import system_settings
+
+    with get_engine().begin() as conn:
+        upd = conn.execute(
+            update(system_settings)
+            .where(system_settings.c.key == "system_mode")
+            .values(value=mode)
+        )
+        if upd.rowcount == 0:
+            conn.execute(
+                insert(system_settings).values(key="system_mode", value=mode)
+            )
 
 
 def _make_tenant(admin_client, suffix=None):
@@ -157,49 +163,61 @@ def mt_env(admin_client, monkeypatch):
         _set_system_mode("self_owned")
         _restore_admin_tenant()
         conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT id FROM tenants")
-        new_tenants = [r[0] for r in cur.fetchall() if r[0] not in before]
-        # 文件删了但 custom/<tenant_id>/ 目录会留下（里面还有动态导入生成的
-        # __pycache__，按"空目录"判定删不掉）。这些目录会被 _discover() 扫描，
-        # 残留 .pyc 可能让后续进程加载到已删除的 Provider。
-        # 只删**本次 fixture 建出来的**那几个，按"所有数字目录"删会误伤别人。
-        import shutil
-        from routers import erp as erp_router
-        _base = os.path.join(erp_router._mcp_dir, "providers", "custom")
-        for _tid in new_tenants:
-            _full = os.path.join(_base, str(_tid))
-            if os.path.isdir(_full):
-                shutil.rmtree(_full, ignore_errors=True)
-        cur.execute("DELETE FROM erp_providers WHERE provider_name LIKE 'mt_%'")
-        # 只删本次新增的用户/仓库，且**先删子表再删父行**——反过来在开启外键约束的
-        # 环境下会因悬挂引用直接 teardown 失败。
-        cur.execute("SELECT id FROM users")
-        for _uid in [r[0] for r in cur.fetchall() if r[0] not in before_users]:
-            cur.execute("DELETE FROM sessions WHERE user_id = ?", (_uid,))
-            cur.execute("DELETE FROM api_keys WHERE user_id = ?", (_uid,))
-            cur.execute("DELETE FROM user_warehouses WHERE user_id = ?", (_uid,))
-            cur.execute("DELETE FROM users WHERE id = ?", (_uid,))
-        cur.execute("SELECT id FROM warehouses")
-        for _wid in [r[0] for r in cur.fetchall() if r[0] not in before_whs]:
-            cur.execute("DELETE FROM user_warehouses WHERE warehouse_id = ?", (_wid,))
-            cur.execute("DELETE FROM mcp_connections WHERE warehouse_id = ?", (_wid,))
-            cur.execute("DELETE FROM api_keys WHERE warehouse_id = ?", (_wid,))
-            cur.execute("DELETE FROM warehouses WHERE id = ?", (_wid,))
-        for tid in new_tenants:
-            # 顺序：会话 → api_key → 关联 → 用户 → 仓库 → 租户，避免外键悬挂
-            cur.execute("DELETE FROM sessions WHERE user_id IN "
-                        "(SELECT id FROM users WHERE tenant_id = ?)", (tid,))
-            cur.execute("DELETE FROM api_keys WHERE tenant_id = ?", (tid,))
-            cur.execute("DELETE FROM user_warehouses WHERE user_id IN "
-                        "(SELECT id FROM users WHERE tenant_id = ?)", (tid,))
-            cur.execute("DELETE FROM mcp_connections WHERE tenant_id = ?", (tid,))
-            cur.execute("DELETE FROM users WHERE tenant_id = ?", (tid,))
-            cur.execute("DELETE FROM warehouses WHERE tenant_id = ?", (tid,))
-            cur.execute("DELETE FROM erp_providers WHERE tenant_id = ?", (tid,))
-            cur.execute("DELETE FROM tenants WHERE id = ?", (tid,))
-        conn.commit()
-        conn.close()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM tenants")
+            new_tenants = [r[0] for r in cur.fetchall() if r[0] not in before]
+            # 文件删了但 custom/<tenant_id>/ 目录会留下（里面还有动态导入生成的
+            # __pycache__，按"空目录"判定删不掉）。这些目录会被 _discover() 扫描，
+            # 残留 .pyc 可能让后续进程加载到已删除的 Provider。
+            # 只删**本次 fixture 建出来的**那几个，按"所有数字目录"删会误伤别人。
+            import shutil
+            from routers import erp as erp_router
+            _base = os.path.join(erp_router._mcp_dir, "providers", "custom")
+            for _tid in new_tenants:
+                _full = os.path.join(_base, str(_tid))
+                if os.path.isdir(_full):
+                    shutil.rmtree(_full, ignore_errors=True)
+            cur.execute("DELETE FROM erp_providers WHERE provider_name LIKE 'mt_%'")
+            # 只删本次新增的用户/仓库，且**先删子表再删父行**——反过来在开启外键约束的
+            # 环境下会因悬挂引用直接 teardown 失败。
+            cur.execute("SELECT id FROM users")
+            new_uids = sorted(
+                (r[0] for r in cur.fetchall() if r[0] not in before_users),
+                reverse=True,
+            )
+            for _uid in new_uids:
+                cur.execute(
+                    "UPDATE users SET created_by = NULL WHERE id = ? AND created_by IS NOT NULL",
+                    (_uid,),
+                )
+            for _uid in new_uids:
+                cur.execute("DELETE FROM sessions WHERE user_id = ?", (_uid,))
+                cur.execute("DELETE FROM api_keys WHERE user_id = ?", (_uid,))
+                cur.execute("DELETE FROM user_warehouses WHERE user_id = ?", (_uid,))
+                cur.execute("DELETE FROM users WHERE id = ?", (_uid,))
+            cur.execute("SELECT id FROM warehouses")
+            for _wid in [r[0] for r in cur.fetchall() if r[0] not in before_whs]:
+                cur.execute("DELETE FROM user_warehouses WHERE warehouse_id = ?", (_wid,))
+                cur.execute("DELETE FROM mcp_connections WHERE warehouse_id = ?", (_wid,))
+                cur.execute("DELETE FROM api_keys WHERE warehouse_id = ?", (_wid,))
+                cur.execute("DELETE FROM warehouses WHERE id = ?", (_wid,))
+            for tid in new_tenants:
+                # 顺序：会话 → api_key → 关联 → 用户 → 仓库 → 租户，避免外键悬挂
+                cur.execute("DELETE FROM sessions WHERE user_id IN "
+                            "(SELECT id FROM users WHERE tenant_id = ?)", (tid,))
+                cur.execute("DELETE FROM api_keys WHERE tenant_id = ?", (tid,))
+                cur.execute("DELETE FROM user_warehouses WHERE user_id IN "
+                            "(SELECT id FROM users WHERE tenant_id = ?)", (tid,))
+                cur.execute("DELETE FROM mcp_connections WHERE tenant_id = ?", (tid,))
+                cur.execute("UPDATE users SET created_by = NULL WHERE tenant_id = ?", (tid,))
+                cur.execute("DELETE FROM users WHERE tenant_id = ?", (tid,))
+                cur.execute("DELETE FROM warehouses WHERE tenant_id = ?", (tid,))
+                cur.execute("DELETE FROM erp_providers WHERE tenant_id = ?", (tid,))
+                cur.execute("DELETE FROM tenants WHERE id = ?", (tid,))
+            conn.commit()
+        finally:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------

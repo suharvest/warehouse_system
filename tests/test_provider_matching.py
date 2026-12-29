@@ -11,8 +11,17 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
 
 import pytest
+
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_PARTS_WMS_REL = "mcp/providers/custom/1/parts_wms.py"
+_PARTS_WMS_PATH = _ROOT_DIR / _PARTS_WMS_REL
+_SKIP_NO_PARTS_WMS = pytest.mark.skipif(
+    not _PARTS_WMS_PATH.exists(),
+    reason=f"gitignored local custom provider missing: {_PARTS_WMS_REL}",
+)
 
 _MCP_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mcp")
 if _MCP_DIR not in sys.path:
@@ -258,7 +267,7 @@ class TestRefactoredProvidersUseCommonLayer:
     """防回归：两个 Provider 必须继承公共层，别再各写一份。"""
 
     @pytest.mark.parametrize("path,cls", [
-        ("mcp/providers/custom/1/parts_wms.py", "PartsWmsProvider"),
+        pytest.param("mcp/providers/custom/1/parts_wms.py", "PartsWmsProvider", marks=_SKIP_NO_PARTS_WMS),
         ("tests/fixtures/mock_wms/provider.py", "CustomWmsProvider"),
     ])
     def test_inherits_mixin_and_declares_fields(self, path, cls):
@@ -268,7 +277,7 @@ class TestRefactoredProvidersUseCommonLayer:
         assert "MATCH = MatchConfig(" in src
 
     @pytest.mark.parametrize("path", [
-        "mcp/providers/custom/1/parts_wms.py",
+        pytest.param("mcp/providers/custom/1/parts_wms.py", marks=_SKIP_NO_PARTS_WMS),
         "tests/fixtures/mock_wms/provider.py",
     ])
     def test_no_duplicate_scoring_implementation(self, path):
@@ -499,7 +508,7 @@ class TestReviewFindings:
     # ── P0-1 ──
 
     @pytest.mark.parametrize("path,cls", [
-        ("mcp/providers/custom/1/parts_wms.py", "PartsWmsProvider"),
+        pytest.param("mcp/providers/custom/1/parts_wms.py", "PartsWmsProvider", marks=_SKIP_NO_PARTS_WMS),
         ("tests/fixtures/mock_wms/provider.py", "CustomWmsProvider"),
     ])
     def test_no_dangling_norm_reference(self, path, cls):
@@ -513,6 +522,7 @@ class TestReviewFindings:
         assert not re.search(r"(?<![\w.])_norm\s*\(", src), \
             f"{path} 仍引用已删除的 _norm"
 
+    @_SKIP_NO_PARTS_WMS
     def test_search_with_status_filter_does_not_crash(self):
         """走 search 的非默认参数路径，这正是 P0-1 逃逸的地方。"""
         import importlib.util

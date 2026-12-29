@@ -19,13 +19,27 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 
 # Ensure backend is importable (mirrors conftest)
 BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
 sys.path.insert(0, str(BACKEND_DIR))
 
 FIXTURE_FACE = Path(__file__).resolve().parent / "fixtures" / "we2_test_face.jpg"
+
+
+def _pil_image():
+    """Skip only simulator-enabled tests when optional `we2-sim` extra is absent.
+
+    `test_simulator_disabled_when_env_off` does not depend on Pillow or
+    ai-edge-litert and MUST continue running in default CI.
+    """
+    pytest.importorskip("PIL", reason="we2-sim optional extra (Pillow) not installed")
+    pytest.importorskip(
+        "ai_edge_litert",
+        reason="we2-sim optional extra (ai-edge-litert) not installed",
+    )
+    from PIL import Image
+    return Image
 
 
 def _reload_app_with_env(monkeypatch, enabled: bool):
@@ -48,6 +62,7 @@ def _reload_app_with_env(monkeypatch, enabled: bool):
 
 @pytest.fixture
 def app_we2_on(monkeypatch):
+    _pil_image()
     return _reload_app_with_env(monkeypatch, True)
 
 
@@ -66,7 +81,7 @@ def client_we2_off(app_we2_off):
     return TestClient(app_we2_off)
 
 
-def _image_to_b64(img: Image.Image, fmt: str = "JPEG") -> str:
+def _image_to_b64(img, fmt: str = "JPEG") -> str:
     buf = io.BytesIO()
     img.save(buf, format=fmt)
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -117,7 +132,7 @@ def test_simulator_health_endpoint(client_we2_on):
     not FIXTURE_FACE.exists(), reason="WE2 test face fixture missing"
 )
 def test_simulator_returns_face_rec_api_shape(client_we2_on):
-    img = Image.open(FIXTURE_FACE).convert("RGB")
+    img = _pil_image().open(FIXTURE_FACE).convert("RGB")
     payload = {"image_b64": _image_to_b64(img, "JPEG")}
 
     resp = client_we2_on.post("/api/face/we2/infer", json=payload)
@@ -161,7 +176,7 @@ def test_simulator_returns_face_rec_api_shape(client_we2_on):
     not FIXTURE_FACE.exists(), reason="WE2 test face fixture missing"
 )
 def test_simulator_deterministic_via_http(client_we2_on):
-    img = Image.open(FIXTURE_FACE).convert("RGB")
+    img = _pil_image().open(FIXTURE_FACE).convert("RGB")
     payload = {"image_b64": _image_to_b64(img, "JPEG")}
 
     r1 = client_we2_on.post("/api/face/we2/infer", json=payload).json()
@@ -176,6 +191,7 @@ def test_simulator_deterministic_via_http(client_we2_on):
 
 
 def test_simulator_deterministic_direct():
+    _pil_image()
     """Direct (non-HTTP) call: same numpy input → identical bytes.
 
     Uses a fixed RGB array (not the fixture) so the test is meaningful even
@@ -187,11 +203,11 @@ def test_simulator_deterministic_direct():
     sim = get_simulator()
 
     if FIXTURE_FACE.exists():
-        img = Image.open(FIXTURE_FACE).convert("RGB")
+        img = _pil_image().open(FIXTURE_FACE).convert("RGB")
     else:
         rng = np.random.default_rng(seed=42)
         arr = rng.integers(0, 256, size=(320, 320, 3), dtype=np.uint8)
-        img = Image.fromarray(arr)
+        img = _pil_image().fromarray(arr)
 
     res_a = sim.infer(img)
     res_b = sim.infer(img)
@@ -223,7 +239,7 @@ def test_simulator_handles_no_face_gracefully(client_we2_on):
     arr = np.full((320, 320, 3), 255, dtype=np.uint8)
     y, x = np.ogrid[:320, :320]
     arr[(x - 160) ** 2 + (y - 160) ** 2 < 60 ** 2] = 0
-    img = Image.fromarray(arr)
+    img = _pil_image().fromarray(arr)
     payload = {"image_b64": _image_to_b64(img, "PNG")}
 
     resp = client_we2_on.post("/api/face/we2/infer", json=payload)
@@ -239,6 +255,7 @@ def test_simulator_handles_no_face_gracefully(client_we2_on):
 # ---------------------------------------------------------------------------
 
 def test_simulator_dequant_matches_manual():
+    _pil_image()
     """Lock the dequant formula: scale * (int8 - zp), float32 LE bytes.
 
     The simulator exposes the raw INT8 MFN output via
@@ -257,11 +274,11 @@ def test_simulator_dequant_matches_manual():
     sim = get_simulator()
 
     if FIXTURE_FACE.exists():
-        img = Image.open(FIXTURE_FACE).convert("RGB")
+        img = _pil_image().open(FIXTURE_FACE).convert("RGB")
     else:
         rng = np.random.default_rng(seed=42)
         arr = rng.integers(0, 256, size=(320, 320, 3), dtype=np.uint8)
-        img = Image.fromarray(arr)
+        img = _pil_image().fromarray(arr)
 
     res = sim.infer(img)
     if res["face_count"] == 0:

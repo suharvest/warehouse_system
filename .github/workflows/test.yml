@@ -90,7 +90,9 @@ jobs:
         run: uv run pytest tests/ --ignore=tests/e2e -v
 
   e2e-tests:
-    runs-on: ubuntu-latest
+    # Pin to ubuntu-24.04: locked playwright 1.57.0 does not support ubuntu26.04-x64
+    # (which ubuntu-latest rolled over to).
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: .

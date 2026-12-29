@@ -161,17 +161,38 @@ def test_deactivate_also_restarts(admin_client, fake_manager):
 
 def test_other_tenant_connections_are_not_touched(admin_client, fake_manager):
     """重启范围必须限定在本租户 —— 误伤别人的手表比不重启更糟。"""
+    from database import get_db_connection
     tid = _tenant_of(admin_client)
     mine = _seed_connection(tid, name="本租户手表")
-    # 另造一个租户 id，确保不等于当前租户（None 时用 999）
-    other_tid = 999 if tid != 999 else 998
+    # 另造一个真实租户，满足 MySQL 外键约束并确保不等于当前租户
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO tenants (slug, name) VALUES (?, ?)",
+            (f"other-{uuid.uuid4().hex[:8]}", "Other Tenant"),
+        )
+        other_tid = cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
     theirs = _seed_connection(other_tid, name="他人手表")
     pid = _seed_provider(tid)
     mgr = fake_manager(_FakeManager(running_ids=[mine, theirs]))
 
-    r = admin_client.post(f"/api/erp/providers/{pid}/activate")
-    assert r.status_code == 200, r.text
-    assert mgr.restarted == [mine], "只应重启本租户的连接"
+    try:
+        r = admin_client.post(f"/api/erp/providers/{pid}/activate")
+        assert r.status_code == 200, r.text
+        assert mgr.restarted == [mine], "只应重启本租户的连接"
+    finally:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM mcp_connections WHERE id = ?", (theirs,))
+            cur.execute("DELETE FROM tenants WHERE id = ?", (other_tid,))
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def test_partial_failure_continues_with_remaining_connections(admin_client,
