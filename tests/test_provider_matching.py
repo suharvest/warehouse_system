@@ -76,6 +76,10 @@ class TestNormalization:
 
     def test_applies_itn(self):
         assert norm_for_match("一零零二零一") == "100201"
+        assert norm_for_match("螺母 M四") == "螺母m4"
+        assert norm_for_match("伺服电机 四百瓦") == "伺服电机400w"
+        assert norm_for_match("拖链电缆 四x零七十五") == "拖链电缆4x0.75"
+        assert norm_for_match("开关电源 二十四伏五安") == norm_for_match("开关电源 24V 5A")
 
     def test_lowercases(self):
         assert norm_for_match("LV0045") == norm_for_match("lv0045")
@@ -747,3 +751,360 @@ class TestReviewFindings:
         a, b = P("secret-a")._cache_key(), P("secret-b")._cache_key()
         assert a != b
         assert not any("secret" in str(x) for x in a), "凭据明文进了缓存 key"
+
+    def test_norm_for_match_aligns_english_and_cn_spaces(self):
+        """m-R2-02 & M-R2-09: 去空格前先跑中/英文规格 ITN，与 FuzzyMatcher._normalize 完全对齐。"""
+        assert norm_for_match("M Four") == "m4"
+        assert norm_for_match("CM Four") == "cm4"
+        assert norm_for_match("四百瓦 风扇") == "400w风扇"
+        assert norm_for_match("400W 风扇") == "400w风扇"
+
+    def test_dedupe_does_not_collapse_literal_m4_and_m_cn_four(self):
+        """B-R2-02: M4 与 M四 共存时不得被去重塌缩，fuzzy=True 须澄清，fuzzy=False 须严格字面匹配。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "partName", "code": "partNo", "spec": "partType"})
+
+            def __init__(self, items):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TM4"}
+                self._items = items
+
+            def _fetch_items(self):
+                return list(self._items), None
+
+        both = P([
+            {"partName": "螺母A", "partNo": "M4", "partType": "标准"},
+            {"partName": "螺母B", "partNo": "M四", "partType": "非标"},
+        ])
+        # fuzzy=True: 两者并存满分并列 -> ambiguous_name，绝不静默选 M4
+        item, err = both._locate("M四", fuzzy=True)
+        assert item is None and err["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err["candidates"]} == {"M4", "M四"}
+
+        # fuzzy=False: 严格字面命中 M四（而非 M4）
+        item_exact, err_exact = both._locate("M四", fuzzy=False)
+        assert err_exact is None and item_exact["partNo"] == "M四"
+
+        # 仅有 M4 时，fuzzy=False 查 M四 必须返回 not_found（绝不套用 ITN 错选）
+        self._fresh()
+        only_m4 = P([{"partName": "螺母A", "partNo": "M4", "partType": "标准"}])
+        item_nf, err_nf = only_m4._locate("M四", fuzzy=False)
+        assert item_nf is None and err_nf["error"] == "not_found"
+
+    def test_non_destructive_prefix_matching_without_losing_literal(self):
+        """B-R2-01: 外部 ERP 侧支持引导前缀非破坏性匹配，同时保留字面冲突检测。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "partName", "code": "partNo", "spec": "partType"})
+
+            def __init__(self, items):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TPFX"}
+                self._items = items
+
+            def _fetch_items(self):
+                return list(self._items), None
+
+        # 只有 100201 时，"型号幺零零二零一" 仍可非破坏性命中
+        p_single = P([{"partName": "上钳口", "partNo": "100201", "partType": "X"}])
+        item, err = p_single._locate("型号幺零零二零一", fuzzy=True)
+        assert err is None and item["partNo"] == "100201"
+
+        # B一二三 与 B123 共存时，fuzzy=True 查 B一二三 必须澄清
+        self._fresh()
+        p_conflict = P([
+            {"partName": "B一二三", "partNo": "B一二三", "partType": "X"},
+            {"partName": "B123", "partNo": "B123", "partType": "Y"},
+        ])
+        item_c, err_c = p_conflict._locate("B一二三", fuzzy=True)
+        assert item_c is None and err_c["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err_c["candidates"]} == {"B一二三", "B123"}
+
+    def test_custom_score_subclass_cannot_bypass_strict_literal_fuzzy_false(self):
+        """B-R3-05: 覆写 _score() 的子类在 fuzzy=False 下也必须遵守严格字面匹配；
+        _locate_fallback 返回的非字面项在 fuzzy=False 下同样拦截。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class CustomScoreP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+
+            def __init__(self, items, err=None, tenant="TCS"):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+                self._items = items
+                self._err = err
+                self.fallback_calls = 0
+
+            def _fetch_items(self):
+                return (None, self._err) if self._err else (list(self._items), None)
+
+            def _score(self, query, item):
+                return super()._score(query, item)
+
+            def _locate_fallback(self, query, err):
+                self.fallback_calls += 1
+                return {"name": "螺母", "code": "M4", "spec": ""}, None
+
+        p = CustomScoreP([{"name": "螺母", "code": "M4", "spec": ""}])
+        item, err = p._locate("M四", fuzzy=False)
+        assert item is None and err["error"] == "not_found"
+
+        # m-R4-02: 清理缓存并使用独立 scope，确保真正调用 _locate_fallback 且被严格字面校验拦截
+        self._fresh()
+        p_fb = CustomScoreP([], err={"error": "boom"}, tenant="TCS-FB")
+        item_fb, err_fb = p_fb._locate("M四", fuzzy=False)
+        assert p_fb.fallback_calls == 1
+        assert item_fb is None and err_fb["error"] == "not_found"
+
+        # M-R4-01: 覆写 _score() 的子类同样不得以归一化 1.0 分跳过缓存刷新，
+        # 且刷新返回空目录时必须清除旧缓存命中。
+        self._fresh()
+        live = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p_custom = CustomScoreP(live, tenant="TCS-REFRESH")
+        p_custom.CACHE_TTL = 3600
+        assert p_custom._locate("M4", fuzzy=True)[0]["code"] == "M4"
+        live.append({"name": "螺母B", "code": "M四", "spec": ""})
+        p_custom._items = live
+        item_c, err_c = p_custom._locate("M四", fuzzy=True)
+        assert item_c is None and err_c["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err_c["candidates"]} == {"M4", "M四"}
+
+        # 刷新返回空目录时不得残留旧排序
+        p_custom._items = []
+        from providers.matching import _item_cache
+        entry = _item_cache.get(p_custom._cache_key())
+        entry.last_refresh_attempt -= 60.0
+        item_empty, err_empty = p_custom._locate("M四", fuzzy=True)
+        assert item_empty is None and err_empty["error"] == "not_found"
+
+    def test_cached_normalized_hit_refreshes_to_discover_new_literal_conflict(self):
+        """M-R3-05: 缓存里已有 M4，ERP 新增 M四 后，fuzzy=True 查 M四 必须刷新缓存并返回歧义。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+        live_items = [{"partName": "螺母A", "partNo": "M4", "partType": "标准"}]
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "partName", "code": "partNo", "spec": "partType"})
+            CACHE_TTL = 3600
+
+            def __init__(self):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TCACHEM4"}
+
+            def _fetch_items(self):
+                return list(live_items), None
+
+        p = P()
+        assert p._locate("M4", fuzzy=True)[0]["partNo"] == "M4"
+        live_items.append({"partName": "螺母B", "partNo": "M四", "partType": "非标"})
+
+        item, err = p._locate("M四", fuzzy=True)
+        assert item is None and err["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err["candidates"]} == {"M4", "M四"}
+
+    def test_erp_prefix_and_synonym_preserve_all_competing_targets(self):
+        """B-R7-02: 外部 ERP 匹配同时保留原文、无同音去前缀/ITN、原始同音、完整归一化四类解释，
+        Indexed 快路径与自定义 _score 慢路径均不得因配置同音词静默改写目标。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        from providers.normalize import configure_synonyms
+
+        catalog = [
+            {"name": "丝通M4", "code": "AA", "spec": ""},
+            {"name": "轴承M4", "code": "BB", "spec": ""},
+        ]
+
+        class FastP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+
+            def __init__(self, tenant):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+
+            def _fetch_items(self):
+                return list(catalog), None
+
+        class SlowP(FastP):
+            def _score(self, query, item):
+                return super()._score(query, item)
+
+        try:
+            for idx, syn_map in enumerate((
+                {"丝通M4": "轴承M4"},   # post-ITN 同音键
+                {"丝通M四": "轴承M4"},  # pre-ITN 原始同音键
+            )):
+                configure_synonyms(syn_map)
+                for cls in (FastP, SlowP):
+                    self._fresh()
+                    p = cls(f"TERPSYN-{idx}-{cls.__name__}")
+                    item, err = p._locate("型号丝通M四", fuzzy=True)
+                    assert item is None and err["error"] == "ambiguous_name", (
+                        f"{cls.__name__} with {syn_map} should return ambiguous_name, got {item}, {err}"
+                    )
+                    assert {c["extra"]["sku"] for c in err["candidates"]} == {"AA", "BB"}
+        finally:
+            configure_synonyms({})
+
+    def test_failed_mandatory_refresh_never_authorizes_stale_normalized_match(self):
+        """M-R7-02: 缓存仅靠归一化命中（如 M四 -> M4）且强制刷新失败时，
+        绝不得回退过期缓存授权旧目标，必须返回结构化刷新失败错误。"""
+        from providers.matching import LocalMatchMixin, MatchConfig
+        self._fresh()
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TSTALENORM"}
+                self.fail = False
+
+            def _fetch_items(self):
+                if self.fail:
+                    return None, {"success": False, "error": "timeout", "message": "ERP 超时"}
+                return [{"name": "螺母", "code": "M4", "spec": ""}], None
+
+        p = P()
+        # 1) 预热缓存（含 M4）
+        hit, err = p._locate("M4", fuzzy=True)
+        assert err is None and hit["code"] == "M4"
+
+        # 2) ERP 故障后查 M四（非字面命中，强制刷新失败）-> 必须 fail-closed，绝不返回旧 M4
+        p.fail = True
+        hit_stale, err_stale = p._locate("M四", fuzzy=True)
+        assert hit_stale is None
+        assert err_stale is not None and err_stale["success"] is False
+        assert err_stale["error"] == "timeout"
+
+        # 3) 查字面精确存在的 M4 仍可安全命中缓存
+        hit_lit, err_lit = p._locate("M4", fuzzy=True)
+        assert err_lit is None and hit_lit["code"] == "M4"
+
+        # 4) B-R9-01: 强制刷新受防抖/策略抑制（_may_force_refresh() 为 False）时，
+        # 绝不得回退旧缓存授权依赖归一化/同音词的 M4 目标。
+        self._fresh()
+        live = [{"name": "螺母", "code": "M4", "spec": ""}]
+
+        class SuppressedP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": "TSUPP"}
+
+            def _fetch_items(self):
+                return list(live), None
+
+        sp = SuppressedP()
+        assert sp._locate("M4", fuzzy=True)[0]["code"] == "M4"
+        # 先触发一次 miss 强制刷新进入防抖窗口（真实抑制），随后上游新增 M四
+        assert sp._locate("绝不存在的料", fuzzy=True)[0] is None
+        assert sp._may_force_refresh() is False
+        live.append({"name": "螺母B", "code": "M四", "spec": ""})
+        hit_sup, err_sup = sp._locate("M四", fuzzy=True)
+        assert hit_sup is None
+        assert err_sup is not None and err_sup["success"] is False
+        assert err_sup["error"] == "catalog_refresh_suppressed"
+        # 字面精确命中的 M4 在防抖期内仍可安全返回
+        assert sp._locate("M4", fuzzy=True)[0]["code"] == "M4"
+
+    def test_case_folded_cache_hit_refreshes_for_distinct_case_item(self):
+        """M-R30-01: 缓存含 'M4' 后上游新增精确大小写不同的 'm4'，查 'm4' 不得跳过刷新：
+        - fuzzy=True 刷新后检出双命中并返回 ambiguous_name；
+        - fuzzy=False 刷新后精确命中 'm4'；
+        - 刷新受防抖抑制时 fuzzy=False 亦不得静默授权旧缓存的 'M4'。"""
+        from providers.matching import LocalMatchMixin, MatchConfig, _item_cache
+
+        class P(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self, tenant, items_ref):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+                self._items_ref = items_ref
+
+            def _fetch_items(self):
+                return list(self._items_ref), None
+
+        # 1) fuzzy=True: 温缓存仅含 M4，新增 m4 后查 m4 -> 触发刷新并报歧义
+        self._fresh()
+        live1 = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p1 = P("TCASE-FUZZY", live1)
+        assert p1._locate("M4", fuzzy=True)[0]["code"] == "M4"
+        live1.append({"name": "螺母B", "code": "m4", "spec": ""})
+        hit1, err1 = p1._locate("m4", fuzzy=True)
+        assert hit1 is None and err1 is not None and err1["error"] == "ambiguous_name"
+        assert {c["extra"]["sku"] for c in err1["candidates"]} == {"M4", "m4"}
+
+        # 2) fuzzy=False: 温缓存仅含 M4，新增 m4 后查 m4 -> 触发刷新并精确命中 m4
+        self._fresh()
+        live2 = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p2 = P("TCASE-EXACT", live2)
+        assert p2._locate("M4", fuzzy=False)[0]["code"] == "M4"
+        live2.append({"name": "螺母B", "code": "m4", "spec": ""})
+        hit2, err2 = p2._locate("m4", fuzzy=False)
+        assert err2 is None and hit2["code"] == "m4"
+
+        # 3) 防抖期内 fuzzy=False 查 'm4'（缓存仅有 'M4'）须返回 catalog_refresh_suppressed
+        self._fresh()
+        live3 = [{"name": "螺母A", "code": "M4", "spec": ""}]
+        p3 = P("TCASE-SUPP", live3)
+        assert p3._locate("M4", fuzzy=False)[0]["code"] == "M4"
+        assert p3._locate("不存在", fuzzy=False)[0] is None
+        assert p3._may_force_refresh() is False
+        live3.append({"name": "螺母B", "code": "m4", "spec": ""})
+        hit3, err3 = p3._locate("m4", fuzzy=False)
+        assert hit3 is None and err3 is not None and err3["error"] == "catalog_refresh_suppressed"
+        # 防抖期内大小写完全一致的 'M4' 仍可走缓存快路径
+        assert p3._locate("M4", fuzzy=False)[0]["code"] == "M4"
+        # 防抖期过后可刷新并命中 'm4'
+        _item_cache.get(p3._cache_key()).last_refresh_attempt -= 60.0
+        hit3b, err3b = p3._locate("m4", fuzzy=False)
+        assert err3b is None and hit3b["code"] == "m4"
+
+        # 4) M-R31-01: 缓存中次要 spec 字段恰等于 'm4'（code='M4', name='Bolt', spec='m4'），
+        # 上游新增 code='m4', name='Washer', spec='flat'：
+        # 无论 fuzzy=False 或 fuzzy=True 均不得以 spec 跳过刷新，且刷新失败/受抑制时 fail-closed。
+        class _FailToggleP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self, tenant, items_ref):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+                self._items_ref = items_ref
+                self.fail = False
+
+            def _fetch_items(self):
+                if self.fail:
+                    return None, {"success": False, "error": "timeout", "message": "ERP 超时"}
+                return list(self._items_ref), None
+
+        for mode_fuzzy in (False, True):
+            self._fresh()
+            live_s = [{"name": "Bolt", "code": "M4", "spec": "m4"}]
+            ps = _FailToggleP(f"TSPEC-COLL-{mode_fuzzy}", live_s)
+            assert ps._locate("M4", fuzzy=mode_fuzzy)[0]["code"] == "M4"
+            live_s.append({"name": "Washer", "code": "m4", "spec": "flat"})
+            hit_s, err_s = ps._locate("m4", fuzzy=mode_fuzzy)
+            assert hit_s is None and err_s is not None and err_s["error"] == "ambiguous_name"
+            assert {c["extra"]["sku"] for c in err_s["candidates"]} == {"M4", "m4"}
+
+            # 刷新失败时绝不授权仅靠 spec 匹配的旧缓存 M4
+            self._fresh()
+            live_f = [{"name": "Bolt", "code": "M4", "spec": "m4"}]
+            pf = _FailToggleP(f"TSPEC-FAIL-{mode_fuzzy}", live_f)
+            assert pf._locate("M4", fuzzy=mode_fuzzy)[0]["code"] == "M4"
+            pf.fail = True
+            hit_f, err_f = pf._locate("m4", fuzzy=mode_fuzzy)
+            assert hit_f is None and err_f is not None and err_f["error"] == "timeout"
+
+            # 刷新受防抖抑制时亦绝不授权仅靠 spec 匹配的旧缓存 M4
+            self._fresh()
+            live_d = [{"name": "Bolt", "code": "M4", "spec": "m4"}]
+            pd = _FailToggleP(f"TSPEC-SUPP-{mode_fuzzy}", live_d)
+            assert pd._locate("M4", fuzzy=mode_fuzzy)[0]["code"] == "M4"
+            assert pd._locate("绝不存在", fuzzy=mode_fuzzy)[0] is None
+            assert pd._may_force_refresh() is False
+            live_d.append({"name": "Washer", "code": "m4", "spec": "flat"})
+            hit_d, err_d = pd._locate("m4", fuzzy=mode_fuzzy)
+            assert hit_d is None and err_d is not None and err_d["error"] == "catalog_refresh_suppressed"

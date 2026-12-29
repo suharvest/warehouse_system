@@ -286,6 +286,12 @@ async def get_active_provider_for_mcp(
         if mode != 'external_erp':
             return {"mode": "self_owned", "provider": None}
 
+        if current_user.tenant_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="全局管理员未绑定租户，无法解析激活的 ERP Provider",
+            )
+
         preds = [_t_erp_providers.c.is_active == 1]
         preds.extend(build_scope_predicates(_t_erp_providers, current_user.tenant_id, None))
         provider_row = sa_conn.execute(

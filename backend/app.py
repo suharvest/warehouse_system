@@ -73,6 +73,7 @@ from models import (
     RoleName, RecordType,
 )
 from fuzzy_match import FuzzyMatcher
+from spoken_itn import apply_spoken_itn, normalize_for_match, normalize_spoken_query
 from sqlalchemy import select, and_, or_, insert, update, delete, case, text, false
 from sqlalchemy.exc import IntegrityError, OperationalError
 from db import get_engine
@@ -1574,7 +1575,8 @@ async def get_current_user_info(current_user: CurrentUser = Depends(require_perm
         username=current_user.username,
         display_name=current_user.display_name,
         role=current_user.role,
-        tenant_id=current_user.tenant_id
+        tenant_id=current_user.tenant_id,
+        warehouse_id=current_user.warehouse_id,
     )
 
 
@@ -3548,7 +3550,7 @@ def get_low_stock_alert(
 
 @app.get("/api/fuzzy-match", response_model=FuzzyMatchResponse)
 def fuzzy_match_endpoint(
-    q: str = Query(..., description="搜索文本"),
+    q: str = Query(..., max_length=512, description="搜索文本"),
     entity_type: str = Query("all", description="实体类型: material/contact/operator/all"),
     top_k: int = Query(5, ge=1, le=50, description="返回前k个结果"),
     threshold: float = Query(50.0, ge=0, le=100, description="最低分数阈值"),
@@ -3889,18 +3891,21 @@ def _search_operators(cursor, q, fuzzy, fmt, page, page_size, scope_filter='', s
 @app.get("/api/materials/all", response_model=List[MaterialItem])
 def get_all_materials(
     warehouse_id: Optional[int] = Query(None, description="仓库ID"),
+    limit: Optional[int] = Query(None, ge=1, le=5000, description="最多返回条数（活跃库存优先）"),
     current_user: CurrentUser = Depends(require_permission(Resource.MATERIALS, Action.READ))
 ):
     """获取所有库存（兼容旧API）— Phase 2e: SA Core read."""
     wh_id = resolve_warehouse_id(current_user, warehouse_id)
     preds = [_t_materials.c.is_disabled == 0]
     preds.extend(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
+    b_preds = [_t_batches.c.is_exhausted == 0]
+    b_preds.extend(build_authorized_scope_predicates(_t_batches, current_user, wh_id))
     batch_sum = (
         select(
             _t_batches.c.material_id.label('material_id'),
             _sa_func.coalesce(_sa_func.sum(_t_batches.c.quantity), 0).label('qty'),
         )
-        .where(_t_batches.c.is_exhausted == 0)
+        .where(and_(*b_preds))
         .group_by(_t_batches.c.material_id)
         .subquery()
     )
@@ -3910,7 +3915,15 @@ def get_all_materials(
         _t_materials.c.name, _t_materials.c.sku, _t_materials.c.category,
         qty_col, _t_materials.c.unit, _t_materials.c.safe_stock,
         _t_materials.c.location, _t_materials.c.is_disabled,
-    ).select_from(j_all).where(and_(*preds)).order_by(_t_materials.c.name.asc())
+    ).select_from(j_all).where(and_(*preds))
+    if limit is not None:
+        stmt = stmt.order_by(
+            case((_sa_func.coalesce(batch_sum.c.qty, 0) > 0, 0), else_=1).asc(),
+            _sa_func.coalesce(batch_sum.c.qty, 0).desc(),
+            _t_materials.c.name.asc(),
+        ).limit(limit)
+    else:
+        stmt = stmt.order_by(_t_materials.c.name.asc())
     with get_engine().connect() as sa_conn:
         rows = sa_conn.execute(stmt).fetchall()
 
@@ -4280,6 +4293,7 @@ def get_product_stats(
         return ProductStats(
             name=product.name,
             sku=product.sku or "",
+            material_id=material_id,
             current_stock=current_stock,
             unit=unit,
             safe_stock=safe_stock,
@@ -4864,20 +4878,238 @@ def _list_active_variants(material_id: int, warehouse_id: Optional[int]) -> list
         ).fetchall()})
 
 
-def _disambiguate_rows_by_variant(rows, wh_id, variant):
-    """同名多行 + 用户给了 variant：逐行做规格归一，恰好一行 confident 命中则选定。
+def _disambiguate_rows_by_variant(
+    rows,
+    wh_id,
+    variant,
+    *,
+    tenant_id: int | None = None,
+    include_exhausted: bool = False,
+    allow_fuzzy: bool = True,
+):
+    """同名多行 + 用户给了 variant：逐行做规格归一。
 
-    返回 (row, normalized_variant)；无法唯一确定时返回 (None, None)。
+    B-R4-01 / B-R20-02 / B-R20-03 / B-R22-01 / B-R23-01：
+    - 仅当恰好一行 confident 命中、且没有任何其他行存在同等或近分竞争候选
+      （含内部变体平分导致的 confident=False 竞争）时才选定；否则返回 (None, None) 强制人工澄清；
+    - 当 ``include_exhausted=True``（入库补货）时，已耗尽历史变体**仅**参与精确/规范化等价匹配
+      （score >= 100.0），绝不允许已耗尽的近似规格替用户选定同名物料；
+    - 当 ``allow_fuzzy=False``（如 ``allow_new_variant=True``）时，仅接受精确/规范化等价变体，
+      绝不让近似变体（如活跃 M40）替用户选定同名物料并覆盖显式新规格。
     """
     matcher = get_fuzzy_matcher()
-    matches = []
+    var_norm = normalize_for_match(variant)
+    # B-R25-01: 对完整作用域变体集做规范化精确等价查询（绝不受模糊匹配 [:5] 截断影响）
+    hist_by_mid: dict[int, list[str]] = {}
+    if (include_exhausted or not allow_fuzzy) and var_norm and rows:
+        h_preds = [
+            _t_batches.c.material_id.in_([r.id for r in rows]),
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if not include_exhausted:
+            h_preds.append(_t_batches.c.is_exhausted == 0)
+            h_preds.append(_t_batches.c.quantity > 0)
+        if tenant_id is not None:
+            h_preds.append(_t_batches.c.tenant_id == tenant_id)
+        if wh_id is not None:
+            h_preds.append(_t_batches.c.warehouse_id == wh_id)
+        with get_engine().connect() as sa_conn:
+            for vr in sa_conn.execute(
+                select(_t_batches.c.material_id, _t_batches.c.variant)
+                .where(and_(*h_preds))
+                .distinct()
+            ).fetchall():
+                if vr.variant and normalize_for_match(vr.variant) == var_norm:
+                    hist_by_mid.setdefault(vr.material_id, []).append(vr.variant)
+
+    confident_matches = []
+    competing_scores = []
     for r in rows:
-        vres = matcher.resolve_variant_in_scope(r.id, wh_id, variant)
-        if vres['confident'] and vres['best_match']:
-            matches.append((r, vres['best_match']['name']))
-    if len(matches) == 1:
-        return matches[0]
-    return None, None
+        if include_exhausted or not allow_fuzzy:
+            exact_hist = sorted(set(hist_by_mid.get(r.id, ())))
+            if len(exact_hist) == 1:
+                confident_matches.append((r, exact_hist[0], 100.0))
+                continue
+            if len(exact_hist) > 1:
+                competing_scores.append((r.id, 100.0))
+                continue
+            if not allow_fuzzy:
+                continue
+            # 无精确/规范化等价历史变体时，仅对活跃批次做模糊回退（绝不采信已耗尽近似项）
+            vres = matcher.resolve_variant_in_scope(
+                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=False
+            )
+        else:
+            vres = matcher.resolve_variant_in_scope(
+                r.id, wh_id, variant, tenant_id=tenant_id, include_exhausted=False
+            )
+        cands = vres.get("candidates") or []
+        top_score = float(cands[0]["score"]) if cands else 0.0
+        if vres.get("confident") and vres.get("best_match"):
+            confident_matches.append((r, vres["best_match"]["name"], top_score))
+        elif cands:
+            competing_scores.append((r.id, top_score))
+    if len(confident_matches) != 1:
+        return None, None
+    win_row, win_variant, win_score = confident_matches[0]
+    if any(score >= win_score - 5.0 for _, score in competing_scores):
+        return None, None
+    return win_row, win_variant
+
+
+def _lookup_material_exact_with_itn_conflict(
+    product_name: str,
+    m_scope,
+    cols,
+    *,
+    check_normalized_conflict: bool = True,
+    tenant_id: int | None = None,
+    warehouse_id: int | None = None,
+):
+    """字面精确优先 + O(1) 规范化等价冲突检测（含 name+variant，无嵌套连接池借用）。
+
+    1. 用短连接查精确 SQL 命中（A）后立即归还连接（M-R5-05：严禁持有外层连接时
+       触发 FuzzyMatcher 索引重建二次借用连接池导致死锁）。
+    2. 当 ``check_normalized_conflict=True`` 且字面命中非空时，通过
+       ``FuzzyMatcher.find_material_ids_by_norm_keys`` 做 O(1) 倒排查询
+       （覆盖名称、SKU 与 ``name + variant`` 组合，关闭 B-R5-01），
+       再用独立短连接按主键 ``id IN (...)`` 权威核验作用域、启用状态与变体。
+    3. 若存在不同物料 ID 碰撞，返回合并去重后的候选集与 ``has_conflict=True``，
+       由调用方强制返回 ``ambiguous_name``，绝不静默挑其中一个扣库存。
+    """
+    with get_engine().connect() as sa_conn:
+        literal_rows = sa_conn.execute(
+            select(*cols).where(
+                and_(
+                    or_(_t_materials.c.name == product_name, _t_materials.c.sku == product_name),
+                    _t_materials.c.is_disabled == 0,
+                    *m_scope,
+                )
+            )
+        ).fetchall()
+    if not literal_rows or not check_normalized_conflict:
+        return list(literal_rows), False
+
+    target_norms = set()
+    for cand in (product_name, apply_spoken_itn(product_name), normalize_spoken_query(product_name)):
+        n = normalize_for_match(cand)
+        if n:
+            target_norms.add(n)
+    if not target_norms:
+        return list(literal_rows), False
+
+    seen_ids = {r.id for r in literal_rows}
+    matcher = get_fuzzy_matcher()
+    candidate_ids = matcher.find_material_ids_by_norm_keys(
+        target_norms, tenant_id=tenant_id, warehouse_id=warehouse_id
+    ) - seen_ids
+    if not candidate_ids:
+        return list(literal_rows), False
+
+    with get_engine().connect() as sa_conn:
+        conflict_rows = sa_conn.execute(
+            select(*cols).where(
+                and_(
+                    _t_materials.c.id.in_(candidate_ids),
+                    _t_materials.c.is_disabled == 0,
+                    *m_scope,
+                )
+            )
+        ).fetchall()
+        # m-R11-02: 变体校验同样施加租户与仓库作用域过滤，与物料主表 m_scope 严格对齐
+        v_preds = [
+            _t_batches.c.material_id.in_(candidate_ids),
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if tenant_id is not None:
+            v_preds.append(_t_batches.c.tenant_id == tenant_id)
+        if warehouse_id is not None:
+            v_preds.append(_t_batches.c.warehouse_id == warehouse_id)
+        v_rows = sa_conn.execute(
+            select(_t_batches.c.material_id, _t_batches.c.variant)
+            .where(and_(*v_preds))
+            .distinct()
+        ).fetchall()
+
+    variants_by_mid: dict[int, list[str]] = {}
+    for vr in v_rows:
+        variants_by_mid.setdefault(vr.material_id, []).append(vr.variant)
+
+    merged = list(literal_rows)
+    has_conflict = False
+    for r in conflict_rows:
+        if r.id in seen_ids:
+            continue
+        r_name = getattr(r, "name", "") or ""
+        r_sku = getattr(r, "sku", "") or ""
+        # 权威核验全部 5 类 FuzzyMatcher 索引形式（name / sku / sku+name / name+sku / name+variant）
+        cand_forms = [r_name, r_sku]
+        if r_sku and r_sku != r_name and r_name:
+            cand_forms.append(f"{r_sku} {r_name}")
+            cand_forms.append(f"{r_name} {r_sku}")
+        if r_name:
+            for v in variants_by_mid.get(r.id, ()):
+                cand_forms.append(f"{r_name} {v}")
+        if any(normalize_for_match(form) in target_norms for form in cand_forms if form):
+            seen_ids.add(r.id)
+            merged.append(r)
+            has_conflict = True
+    return merged, has_conflict
+
+
+def _find_same_material_variant_conflicts(
+    row, product_name: str, wh_id: int | None, *, tenant_id: int | None = None
+) -> list[dict]:
+    """B-R8-01 / M-R12-03: 单条字面命中（如 SKU='轴承M4'）在 fuzzy=True 且未显式指定 variant 时，
+    在当前租户与仓库作用域内检查该物料自身是否存在 >=2 个不同规格在 ITN/规范化后与输入碰撞。"""
+    r_name = getattr(row, "name", "") or ""
+    if not r_name or not product_name:
+        return []
+    target_norms = set()
+    for cand in (product_name, apply_spoken_itn(product_name), normalize_spoken_query(product_name)):
+        n = normalize_for_match(cand)
+        if n:
+            target_norms.add(n)
+    if not target_norms:
+        return []
+
+    preds = [
+        _t_batches.c.material_id == row.id,
+        _t_batches.c.variant.is_not(None),
+        _t_batches.c.variant != "",
+    ]
+    if tenant_id is not None:
+        preds.append(_t_batches.c.tenant_id == tenant_id)
+    if wh_id is not None:
+        preds.append(_t_batches.c.warehouse_id == wh_id)
+    with get_engine().connect() as sa_conn:
+        v_rows = sa_conn.execute(
+            select(_t_batches.c.variant).where(and_(*preds)).distinct()
+        ).fetchall()
+
+    matched_variants = sorted({
+        vr.variant for vr in v_rows
+        if vr.variant and normalize_for_match(f"{r_name} {vr.variant}") in target_norms
+    })
+    if len(matched_variants) < 2:
+        return []
+    r_sku = getattr(row, "sku", "") or ""
+    return [
+        {
+            "name": f"{r_name} {v}",
+            "score": 100.0,
+            "entity_type": "material",
+            "entity_id": row.id,
+            "extra": {
+                "sku": r_sku,
+                "canonical_name": r_name,
+                "variant": v,
+            },
+        }
+        for v in matched_variants
+    ]
 
 
 def _ambiguous_name_candidates(rows, wh_id):
@@ -4920,6 +5152,7 @@ async def stock_in(
     operator = request.operator if request.operator and request.operator != "MCP系统" else current_user.get_operator_name()
     operator_user_id = current_user.id
     resolved_from = None
+    resolved_variant = None
     resolved_material_id = None
     wh_id = require_warehouse_id(current_user, request.warehouse_id)
 
@@ -4944,33 +5177,62 @@ async def stock_in(
 
     m_scope = build_authorized_scope_predicates(_t_materials, current_user, wh_id)
 
-    # 查询产品（先精确匹配，按仓库过滤；排除已禁用物料）
+    # 查询产品（字面精确优先 + ITN 冲突检测，按仓库过滤；排除已禁用物料）
     normalized_variant = None
-    with get_engine().connect() as sa_conn:
-        exact_rows = sa_conn.execute(
-            select(_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
-                   _t_materials.c.unit).where(
-                and_(
-                    or_(_t_materials.c.name == product_name, _t_materials.c.sku == product_name),
-                    _t_materials.c.is_disabled == 0,
-                    *m_scope,
-                )
-            )
-        ).fetchall()
+    exact_rows, itn_conflict = await asyncio.to_thread(
+        _lookup_material_exact_with_itn_conflict,
+        product_name,
+        m_scope,
+        (_t_materials.c.id, _t_materials.c.name, _t_materials.c.sku, _t_materials.c.unit),
+        check_normalized_conflict=bool(request.fuzzy),
+        tenant_id=current_user.tenant_id,
+        warehouse_id=wh_id,
+    )
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
-        # 同名多行：若带 variant，逐行做规格归一，恰好一行命中则选定；否则请用户澄清
-        if request.variant:
+        # 同名多行或字面/ITN 冲突：仅同名行可用 variant 消歧；字面/ITN 冲突强制人工澄清；
+        # 入库消歧须纳入授权租户/仓库下的历史（含已耗尽）变体（B-R20-02 / B-R20-03）；
+        # allow_new_variant=True 时禁止近似模糊回退覆盖新规格（B-R23-01）。
+        if not itn_conflict and request.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
-                exact_rows, wh_id, request.variant)
+                exact_rows,
+                wh_id,
+                request.variant,
+                tenant_id=current_user.tenant_id,
+                include_exhausted=True,
+                allow_fuzzy=not request.allow_new_variant,
+            )
         if row is None:
             cand = _ambiguous_name_candidates(exact_rows, wh_id)
             return StockInResponse(
                 success=False,
                 error="ambiguous_name",
-                message=f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
-                        f"{_fmt_ambiguous_names(cand)}。请提供规格以区分",
+                message=(
+                    f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
+                    f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
+                    if itn_conflict
+                    else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
+                         f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
+                ),
                 candidates=cand,
+            )
+    if row is not None and request.fuzzy and not request.variant:
+        same_mat_v_cands = await asyncio.to_thread(
+            _find_same_material_variant_conflicts,
+            row,
+            product_name,
+            wh_id,
+            tenant_id=current_user.tenant_id,
+        )
+        if same_mat_v_cands:
+            return StockInResponse(
+                success=False,
+                error="ambiguous_name",
+                message=(
+                    f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
+                    f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
+                ),
+                candidates=same_mat_v_cands,
             )
     if row and row.name != product_name:
         resolved_from = product_name
@@ -4987,7 +5249,11 @@ async def stock_in(
             best = result['best_match']
             extra = best.get('extra') or {}
             resolved_material_id = best.get('entity_id')
-            product_name = extra.get('canonical_name') or best['name']
+            resolved_variant = extra.get('variant')
+            resolved_name = extra.get('canonical_name') or best['name']
+            if resolved_variant and not extra.get('canonical_name'):
+                resolved_name = resolved_name.replace(f" {resolved_variant}", "").strip()
+            product_name = resolved_name
             with get_engine().connect() as sa_conn:
                 row_preds = [_t_materials.c.is_disabled == 0, *m_scope]
                 if resolved_material_id is not None:
@@ -5002,7 +5268,10 @@ async def stock_in(
                 if row:
                     product_name = row.name
         elif result['candidates']:
-            names = [c['name'] for c in result['candidates'][:5]]
+            names = [
+                (c.get('extra') or {}).get('canonical_name') or c['name']
+                for c in result['candidates'][:5]
+            ]
             return StockInResponse(
                 success=False,
                 error="ambiguous_name",
@@ -5020,23 +5289,88 @@ async def stock_in(
     material_id = row.id
     unit = row.unit
 
-    # variant 归一：material 已存在且带 variant 时，把语音表述归一到库内实际值。
-    # confident → 替换；不 confident 且库内有相近规格 → 先追问（variant_ambiguous），
-    # 用户确认新建（allow_new_variant=True）或库内无相近规格 → 保留原值创建新规格。
-    effective_variant = normalized_variant or request.variant
-    if request.variant and not normalized_variant:
-        vres = get_fuzzy_matcher().resolve_variant_in_scope(
-            material_id, wh_id, request.variant)
-        if vres['confident'] and vres['best_match']:
-            effective_variant = vres['best_match']['name']
-        elif vres['candidates'] and not request.allow_new_variant:
-            v_names = [c['name'] for c in vres['candidates'][:5]]
+    # variant 归一（B-R19-01 / B-R19-02）：
+    # 1) 先查当前租户 + 当前仓库下该物料的全部历史规格（含已耗尽批次），避免补货已耗尽规格
+    #    （如 M4）时被仅查活跃批次的 resolve_variant_in_scope 静默覆盖成另一活跃规格（如 M40）；
+    # 2) 若 resolved_variant 来自模糊组合索引而非显式 request.variant，必须核验其属于本仓历史规格，
+    #    防止异仓变体泄漏到当前仓库入库。
+    candidate_variant = request.variant or resolved_variant
+    effective_variant = normalized_variant or candidate_variant
+    if candidate_variant and not normalized_variant:
+        hist_preds = [
+            _t_batches.c.material_id == material_id,
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if current_user.tenant_id is not None:
+            hist_preds.append(_t_batches.c.tenant_id == current_user.tenant_id)
+        if wh_id is not None:
+            hist_preds.append(_t_batches.c.warehouse_id == wh_id)
+        with get_engine().connect() as sa_conn:
+            hist_variants = sorted({
+                r.variant
+                for r in sa_conn.execute(
+                    select(_t_batches.c.variant).where(and_(*hist_preds)).distinct()
+                ).fetchall()
+                if r.variant
+            })
+
+        if resolved_variant and not request.variant and resolved_variant not in hist_variants:
             return StockInResponse(
-                success=False, error="variant_ambiguous",
-                message=f"库里已有相近规格：{'、'.join(v_names)}。"
-                        f"你要的是其中一个，还是新建规格 '{request.variant}'？",
-                candidates=vres['candidates'],
+                success=False,
+                error="variant_ambiguous",
+                message=f"当前仓库未找到规格 '{resolved_variant}'，请明确规格后再入库",
+                candidates=[],
             )
+
+        cand_norm = normalize_for_match(candidate_variant)
+        hist_norm_matches = [
+            v for v in hist_variants if cand_norm and normalize_for_match(v) == cand_norm
+        ]
+        if len(hist_norm_matches) > 1 and candidate_variant not in hist_variants:
+            return StockInResponse(
+                success=False,
+                error="variant_ambiguous",
+                message=f"库里已有多个规范化等价规格：{'、'.join(hist_norm_matches)}，请明确具体规格",
+                candidates=[
+                    {
+                        "name": v,
+                        "score": 100.0,
+                        "entity_type": "variant",
+                        "entity_id": None,
+                        "extra": {"variant": v},
+                    }
+                    for v in hist_norm_matches[:5]
+                ],
+            )
+        if candidate_variant in hist_variants:
+            # 精确命中本仓授权历史规格（含已耗尽补货场景），直接保留，不被其他活跃规格替换
+            effective_variant = candidate_variant
+        elif len(hist_norm_matches) == 1:
+            # B-R20-01: 显式传入归一化等价的历史规格（如 'M Four' / 'm4' / 'Ｍ４' -> 已耗尽 'M4'）
+            # 须在调用模糊匹配前直接保留唯一历史规格，避免被活跃 'M40' 以 96.7 分替换。
+            effective_variant = hist_norm_matches[0]
+        elif not request.allow_new_variant:
+            # B-R20-03 / B-R21-01: 仅模糊相似回退保持 active-only（include_exhausted=False）
+            # 且按当前租户与仓库隔离，防止已耗尽近似规格（如 M40）静默覆盖用户显式新规格（如 M4）；
+            # allow_new_variant=True 时直接保留新规格。
+            vres = get_fuzzy_matcher().resolve_variant_in_scope(
+                material_id,
+                wh_id,
+                candidate_variant,
+                tenant_id=current_user.tenant_id,
+                include_exhausted=False,
+            )
+            if vres['confident'] and vres['best_match']:
+                effective_variant = vres['best_match']['name']
+            elif vres['candidates']:
+                v_names = [c['name'] for c in vres['candidates'][:5]]
+                return StockInResponse(
+                    success=False, error="variant_ambiguous",
+                    message=f"库里已有相近规格：{'、'.join(v_names)}。"
+                            f"你要的是其中一个，还是新建规格 '{candidate_variant}'？",
+                    candidates=vres['candidates'],
+                )
 
     record_tenant_id = resolve_tenant_id_for_write(current_user, wh_id)
     effective_tz = request_tz if isinstance(request_tz, tzinfo) else resolve_timezone()
@@ -5167,26 +5501,31 @@ async def stock_out(
     b_scope = build_authorized_scope_predicates(_t_batches, current_user, wh_id)
 
     normalized_variant = None
-    with get_engine().connect() as sa_conn:
-        exact_rows = sa_conn.execute(
-            select(
-                _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
-                _t_materials.c.unit, _t_materials.c.safe_stock,
-            ).where(
-                and_(
-                    or_(_t_materials.c.name == product_name, _t_materials.c.sku == product_name),
-                    _t_materials.c.is_disabled == 0,
-                    *m_scope,
-                )
-            )
-        ).fetchall()
+    exact_rows, itn_conflict = await asyncio.to_thread(
+        _lookup_material_exact_with_itn_conflict,
+        product_name,
+        m_scope,
+        (
+            _t_materials.c.id, _t_materials.c.name, _t_materials.c.sku,
+            _t_materials.c.unit, _t_materials.c.safe_stock,
+        ),
+        check_normalized_conflict=bool(stock_data.fuzzy),
+        tenant_id=current_user.tenant_id,
+        warehouse_id=wh_id,
+    )
     row = exact_rows[0] if len(exact_rows) == 1 else None
     if len(exact_rows) > 1:
-        # 同名多行：若带 variant，逐行做规格归一，恰好一行命中则选定；否则请用户澄清
-        if stock_data.variant:
+        # 同名多行或字面/ITN 冲突：字面/ITN 冲突必须强制澄清，绝不静默选定；
+        # B-R30-01: 消歧须纳入历史（含已耗尽）变体，防止料 A 已耗尽 M4 时被料 B 活跃 M40 近似选中。
+        if not itn_conflict and stock_data.variant:
             row, normalized_variant = _disambiguate_rows_by_variant(
-                exact_rows, wh_id, stock_data.variant)
-        if row is None and stock_data.batch_no:
+                exact_rows,
+                wh_id,
+                stock_data.variant,
+                tenant_id=current_user.tenant_id,
+                include_exhausted=True,
+            )
+        if not itn_conflict and row is None and stock_data.batch_no:
             # 带 batch_no 时批次已能唯一定位物料：批次归属恰是同名行之一 → 选定该行
             with get_engine().connect() as sa_conn:
                 bn_row = sa_conn.execute(
@@ -5200,9 +5539,32 @@ async def stock_out(
             cand = _ambiguous_name_candidates(exact_rows, wh_id)
             return StockOutResponse(
                 success=False, error="ambiguous_name",
-                message=f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
-                        f"{_fmt_ambiguous_names(cand)}。请提供规格以区分",
+                message=(
+                    f"'{product_name}' 与口语规格归一化结果同时命中 {len(exact_rows)} 个不同产品："
+                    f"{_fmt_ambiguous_names(cand)}。请明确具体名称或 SKU"
+                    if itn_conflict
+                    else f"'{product_name}' 有 {len(exact_rows)} 个同名产品："
+                         f"{_fmt_ambiguous_names(cand)}。请提供规格以区分"
+                ),
                 candidates=cand,
+            )
+    if row is not None and stock_data.fuzzy and not stock_data.variant and not stock_data.batch_no:
+        same_mat_v_cands = await asyncio.to_thread(
+            _find_same_material_variant_conflicts,
+            row,
+            product_name,
+            wh_id,
+            tenant_id=current_user.tenant_id,
+        )
+        if same_mat_v_cands:
+            return StockOutResponse(
+                success=False,
+                error="ambiguous_name",
+                message=(
+                    f"'{product_name}' 与物料 '{row.name}' 的多个规格冲突："
+                    f"{_fmt_ambiguous_names(same_mat_v_cands)}。请明确具体规格"
+                ),
+                candidates=same_mat_v_cands,
             )
     if row and row.name != product_name:
         resolved_from = product_name
@@ -5239,7 +5601,10 @@ async def stock_out(
                 if row:
                     product_name = row.name
         elif result['candidates']:
-            names = [c['name'] for c in result['candidates'][:5]]
+            names = [
+                (c.get('extra') or {}).get('canonical_name') or c['name']
+                for c in result['candidates'][:5]
+            ]
             return StockOutResponse(
                 success=False, error="ambiguous_name",
                 message=f"无法确定产品 '{product_name}'，候选：{', '.join(names)}",
@@ -5257,21 +5622,70 @@ async def stock_out(
 
     effective_variant = normalized_variant or stock_data.variant or resolved_variant
     # variant 归一：把语音表述（"黑色 10 毫米"）归一到库内实际值（"黑色 10mm"）。
-    # confident → 替换；不 confident 但有候选 → 返回失败请用户澄清；
-    # 无候选 → 保持原值（走既有的"库存不足/0"报错路径）。
+    # B-R30-01: 必须先校验当前租户/仓库下该物料的历史规格（含已耗尽批次），
+    # 防止请求的已耗尽规格（如 'M Four' -> 已耗尽 'M4'）被 active-only 模糊回退
+    # 静默覆盖成另一活跃规格（如 'M40'）而误扣库存。
     if effective_variant and not normalized_variant:
-        vres = get_fuzzy_matcher().resolve_variant_in_scope(
-            material_id, wh_id, effective_variant)
-        if vres['confident'] and vres['best_match']:
-            effective_variant = vres['best_match']['name']
-        elif vres['candidates']:
-            v_names = [c['name'] for c in vres['candidates'][:5]]
+        hist_preds = [
+            _t_batches.c.material_id == material_id,
+            _t_batches.c.variant.is_not(None),
+            _t_batches.c.variant != "",
+        ]
+        if current_user.tenant_id is not None:
+            hist_preds.append(_t_batches.c.tenant_id == current_user.tenant_id)
+        if wh_id is not None:
+            hist_preds.append(_t_batches.c.warehouse_id == wh_id)
+        with get_engine().connect() as sa_conn:
+            hist_variants = sorted({
+                r.variant
+                for r in sa_conn.execute(
+                    select(_t_batches.c.variant).where(and_(*hist_preds)).distinct()
+                ).fetchall()
+                if r.variant
+            })
+
+        cand_norm = normalize_for_match(effective_variant)
+        hist_norm_matches = [
+            v for v in hist_variants if cand_norm and normalize_for_match(v) == cand_norm
+        ]
+        if len(hist_norm_matches) > 1 and effective_variant not in hist_variants:
             return StockOutResponse(
-                success=False, error="variant_ambiguous",
-                message=f"规格 '{effective_variant}' 匹配到多个：{'、'.join(v_names)}。"
+                success=False,
+                error="variant_ambiguous",
+                message=f"规格 '{effective_variant}' 匹配到多个历史规格：{'、'.join(hist_norm_matches)}。"
                         f"请明确是哪一种规格",
-                candidates=vres['candidates'],
+                candidates=[
+                    {
+                        "name": v,
+                        "score": 100.0,
+                        "entity_type": "variant",
+                        "entity_id": None,
+                        "extra": {"variant": v},
+                    }
+                    for v in hist_norm_matches[:5]
+                ],
             )
+        if effective_variant in hist_variants:
+            # 精确命中本仓历史规格（含已耗尽）：直接保留，走后续库存不足校验，绝不被活跃近似规格替换
+            pass
+        elif len(hist_norm_matches) == 1:
+            # B-R30-01: 唯一规范化等价历史规格（如 'M Four' -> 已耗尽 'M4'），保留该规格，
+            # 若已耗尽则后续如实报库存不足，绝不静默扣减其他活跃规格（如 'M40'）。
+            effective_variant = hist_norm_matches[0]
+        else:
+            vres = get_fuzzy_matcher().resolve_variant_in_scope(
+                material_id, wh_id, effective_variant, tenant_id=current_user.tenant_id
+            )
+            if vres['confident'] and vres['best_match']:
+                effective_variant = vres['best_match']['name']
+            elif vres['candidates']:
+                v_names = [c['name'] for c in vres['candidates'][:5]]
+                return StockOutResponse(
+                    success=False, error="variant_ambiguous",
+                    message=f"规格 '{effective_variant}' 匹配到多个：{'、'.join(v_names)}。"
+                            f"请明确是哪一种规格",
+                    candidates=vres['candidates'],
+                )
     effective_location = stock_data.location
 
     if stock_data.location_fuzzy and effective_location:

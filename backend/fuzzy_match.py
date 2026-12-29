@@ -13,7 +13,7 @@ from collections import OrderedDict
 
 from rapidfuzz import fuzz
 from pypinyin import lazy_pinyin, Style
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, or_
 
 from db import get_engine
 from metadata import materials, contacts, users, batches
@@ -27,24 +27,25 @@ _ENTITY_TYPES = ("material", "contact", "operator")
 # 拼音缓存上限。超过后用 LRU 顺序淘汰。
 _PINYIN_CACHE_MAX = 10000
 
-# 中文数字 → 阿拉伯数字。用于把 ASR 逐字念出的编号（"一零零二零一"）还原成
-# 索引里的形式（"100201"）。
-#
-# 只转连续 >=3 个的纯数字单字，且前后不紧邻「十百千万亿」——避免打坏物料名里的
-# "三通" "一字螺丝刀"（单字，不足 3 个）和计量表达 "三十五"（含位词）。
-# _normalize / _tokenize 两侧共用，query 与索引走同一条规则，幂等且对称。
-_CN_DIGIT_MAP = str.maketrans({
-    '零': '0', '〇': '0', '一': '1', '幺': '1', '二': '2', '三': '3',
-    '四': '4', '五': '5', '六': '6', '七': '7', '八': '8', '九': '9',
-})
-_CN_DIGIT_RUN = re.compile(
-    r'(?<![十百千万亿])[零〇一幺二三四五六七八九]{3,}(?![十百千万亿])'
-)
-
-
-def _cn_digits_to_arabic(text: str) -> str:
-    """把连续的中文数字单字串转成阿拉伯数字，其余原样保留。"""
-    return _CN_DIGIT_RUN.sub(lambda m: m.group().translate(_CN_DIGIT_MAP), text)
+# ── 中/英文口语数字与工业规格 ITN（唯一共享实现：backend/spoken_itn.py）──
+try:
+    from spoken_itn import (
+        CN_DIGIT_MAP as _CN_DIGIT_MAP,
+        CN_DIGIT_RUN as _CN_DIGIT_RUN,
+        apply_spoken_itn as _cn_digits_to_arabic,
+        fullwidth_to_halfwidth as _fullwidth_to_halfwidth,
+        normalize_for_match as _normalize_for_match,
+        strip_query_prefix as _strip_query_prefix,
+    )
+except ImportError:
+    from backend.spoken_itn import (
+        CN_DIGIT_MAP as _CN_DIGIT_MAP,
+        CN_DIGIT_RUN as _CN_DIGIT_RUN,
+        apply_spoken_itn as _cn_digits_to_arabic,
+        fullwidth_to_halfwidth as _fullwidth_to_halfwidth,
+        normalize_for_match as _normalize_for_match,
+        strip_query_prefix as _strip_query_prefix,
+    )
 
 
 class FuzzyMatcher:
@@ -63,6 +64,10 @@ class FuzzyMatcher:
         # 反向索引：(entity_type, entity_id) -> list[entry] 引用
         # 便于按 id 精准移除单行而不重建整个分区
         self._by_entity: dict[tuple[str, int], list[dict]] = {}
+        # M-R4-05: 物料规范化键 O(1) 倒排索引（norm_key -> set[material_id]），
+        # 与分区重建/单行失效同步维护，消除精确写路径的全仓 SQL 扫描与事件循环阻塞。
+        self._material_norm_index: dict[str, set[int]] = {}
+        self._material_norm_keys_by_id: dict[int, set[str]] = {}
 
         # 拼音缓存：raw_text -> pinyin_str（LRU）
         self._pinyin_cache: OrderedDict[str, str] = OrderedDict()
@@ -74,13 +79,13 @@ class FuzzyMatcher:
 
     @staticmethod
     def _normalize(text: str) -> str:
-        """去除空格、横杠、斜杠、括号、逗号等干扰字符，统一比较基准
+        """与 ERP LocalMatchMixin 共用 ``spoken_itn.normalize_for_match``。
 
-        先去干扰字符再做中文数字还原，这样被标点打断的编号（"一零零-二零一"）
-        也能合并成一段连续数字串再整体转换。
+        在去空格/标点之前先做中/英文规格 ITN、全角与口播连字符归整，
+        避免 "四百瓦 风扇" / "M Four" 在去空格后丢边界；去标点后再做
+        连续中文数字还原，保留 "一零零-二零一" → "100201"。
         """
-        t = re.sub(r'[\s\-－/／\(\)（）\[\]【】,，、]+', '', text)
-        return _cn_digits_to_arabic(t).lower()
+        return _normalize_for_match(text)
 
     @staticmethod
     def _tokenize(text: str) -> str:
@@ -122,10 +127,23 @@ class FuzzyMatcher:
 
     # ---- index construction --------------------------------------------
 
-    def _add_entry(self, entity_type: str, entity_id: int, entry: dict,
-                   bucket: list[dict]):
+    def _add_entry(
+        self,
+        entity_type: str,
+        entity_id: int,
+        entry: dict,
+        bucket: list[dict],
+        *,
+        norm_index: dict[str, set[int]] | None = None,
+        norm_keys_by_id: dict[int, set[str]] | None = None,
+    ):
         bucket.append(entry)
         self._by_entity.setdefault((entity_type, entity_id), []).append(entry)
+        if entity_type == "material" and norm_index is not None and norm_keys_by_id is not None:
+            nk = self._normalize(entry.get("name") or "")
+            if nk:
+                norm_index.setdefault(nk, set()).add(entity_id)
+                norm_keys_by_id.setdefault(entity_id, set()).add(nk)
 
     def _build_partition(self, entity_type: str) -> list[dict]:
         """重建单个分区。调用方负责加锁。"""
@@ -146,6 +164,15 @@ class FuzzyMatcher:
                         materials.c.is_disabled == 0,
                         batches.c.variant.isnot(None),
                         batches.c.variant != "",
+                        # B-R19-02: 仅索引与物料主表同租户、同仓库的批次变体，防异仓变体污染本地仓库索引
+                        or_(
+                            materials.c.tenant_id.is_(None),
+                            batches.c.tenant_id == materials.c.tenant_id,
+                        ),
+                        or_(
+                            materials.c.warehouse_id.is_(None),
+                            batches.c.warehouse_id == materials.c.warehouse_id,
+                        ),
                     )
                 ).distinct()
                 variant_rows = conn.execute(variant_stmt).fetchall()
@@ -159,24 +186,29 @@ class FuzzyMatcher:
                     materials.c.id, materials.c.name, materials.c.sku,
                     materials.c.category, materials.c.tenant_id, materials.c.warehouse_id,
                 ).where(materials.c.is_disabled == 0)
+                norm_index: dict[str, set[int]] = {}
+                norm_keys_by_id: dict[int, set[str]] = {}
+                idx_kw = {"norm_index": norm_index, "norm_keys_by_id": norm_keys_by_id}
                 for row in conn.execute(stmt).fetchall():
                     mid, name, sku, category = row.id, row.name, row.sku, row.category
                     tid, whid = row.tenant_id, row.warehouse_id
+                    norm_name = self._normalize(name)
+                    norm_sku = self._normalize(sku) if sku else ""
                     extra = {"sku": sku, "category": category, "canonical_name": name,
                              "variants": variants_by_mid.get(mid, [])}
                     self._add_entry("material", mid, {
                         "name": name, "entity_type": "material", "entity_id": mid,
                         "tenant_id": tid, "warehouse_id": whid, "extra": extra,
                         "tokens": self._tokenize(name),
-                        "pinyin": self._get_pinyin(self._normalize(name)),
-                    }, bucket)
+                        "pinyin": self._get_pinyin(norm_name),
+                    }, bucket, **idx_kw)
                     if sku and sku != name:
                         self._add_entry("material", mid, {
                             "name": sku, "entity_type": "material", "entity_id": mid,
                             "tenant_id": tid, "warehouse_id": whid, "extra": extra,
                             "tokens": self._tokenize(sku),
-                            "pinyin": self._get_pinyin(self._normalize(sku)),
-                        }, bucket)
+                            "pinyin": self._get_pinyin(norm_sku),
+                        }, bucket, **idx_kw)
                         combined = f"{sku} {name}"
                         self._add_entry("material", mid, {
                             "name": combined, "entity_type": "material", "entity_id": mid,
@@ -184,7 +216,7 @@ class FuzzyMatcher:
                             "extra": extra,
                             "tokens": self._tokenize(combined),
                             "pinyin": self._get_pinyin(self._normalize(combined)),
-                        }, bucket)
+                        }, bucket, **idx_kw)
                         combined_rev = f"{name} {sku}"
                         self._add_entry("material", mid, {
                             "name": combined_rev, "entity_type": "material", "entity_id": mid,
@@ -192,9 +224,9 @@ class FuzzyMatcher:
                             "extra": extra,
                             "tokens": self._tokenize(combined_rev),
                             "pinyin": self._get_pinyin(self._normalize(combined_rev)),
-                        }, bucket)
-
-                # 索引 "name + variant" 组合（复用上面查好的 variant_rows）
+                        }, bucket, **idx_kw)
+                # 索引 "name + variant" 组合（复用上面查好的 variant_rows）；
+                # 全部 5 类物料条目均经 _add_entry 统一写入 _material_norm_index，彻底消除口径漂移（B-R6-01）。
                 for row in variant_rows:
                     mid, name, sku, category, tid, whid, variant = (
                         row.id, row.name, row.sku, row.category,
@@ -211,7 +243,9 @@ class FuzzyMatcher:
                         },
                         "tokens": self._tokenize(combined),
                         "pinyin": self._get_pinyin(self._normalize(combined)),
-                    }, bucket)
+                    }, bucket, **idx_kw)
+                self._material_norm_index = norm_index
+                self._material_norm_keys_by_id = norm_keys_by_id
 
             elif entity_type == "contact":
                 stmt = select(
@@ -300,7 +334,7 @@ class FuzzyMatcher:
                 return
 
             if entity_id is not None:
-                # 精准单行移除：从分区和反向索引里同时清理
+                # 精准单行移除：从分区、反向索引与规范化键倒排表中同时清理
                 key = (entity_type, entity_id)
                 entries = self._by_entity.pop(key, None)
                 if entries:
@@ -310,6 +344,15 @@ class FuzzyMatcher:
                         self._partitions[entity_type] = [
                             e for e in bucket if id(e) not in ent_set
                         ]
+                if entity_type == "material":
+                    nkeys = self._material_norm_keys_by_id.pop(entity_id, None)
+                    if nkeys:
+                        for nk in nkeys:
+                            bucket_ids = self._material_norm_index.get(nk)
+                            if bucket_ids is not None:
+                                bucket_ids.discard(entity_id)
+                                if not bucket_ids:
+                                    self._material_norm_index.pop(nk, None)
                 # 不标 dirty：单行已剔除，无需重建
                 return
 
@@ -328,7 +371,10 @@ class FuzzyMatcher:
             return False
         if len(candidates) == 1:
             return best["score"] >= 75.0
-        if best["score"] >= 95.0:
+        # 只有精确匹配（score >= 100.0 且严格高于次优，上面已排除平分）才跳过 gap 检查；
+        # 非精确的短串子串命中（如 "M4" 命中 "螺母 M4" 得 95.0）若同时存在相近的
+        # 次优候选（如 93.3 / 92.9），必须经过 gap > 5.0 校验才能判 confident。
+        if best["score"] >= 100.0:
             return True
         gap = best["score"] - candidates[1]["score"]
         if best["score"] >= 90.0:
@@ -400,6 +446,40 @@ class FuzzyMatcher:
             return 90.0 + (best_token_score - 80.0) * 0.4
         return None
 
+    # ---- O(1) normalized conflict lookup -------------------------------
+
+    def find_material_ids_by_norm_keys(
+        self,
+        norm_keys: set[str],
+        *,
+        tenant_id: int | None = None,
+        warehouse_id: int | None = None,
+        warehouse_ids: set[int] | None = None,
+    ) -> set[int]:
+        """O(1) 查找当前作用域内与指定规范化键集合碰撞的启用物料 ID。"""
+        if not norm_keys:
+            return set()
+        self._ensure_index()
+        matched: set[int] = set()
+        with self._lock:
+            for nk in norm_keys:
+                mids = self._material_norm_index.get(nk)
+                if not mids:
+                    continue
+                for mid in mids:
+                    entries = self._by_entity.get(("material", mid))
+                    if not entries:
+                        continue
+                    e0 = entries[0]
+                    if tenant_id is not None and e0.get("tenant_id") is not None and e0.get("tenant_id") != tenant_id:
+                        continue
+                    if warehouse_id is not None and e0.get("warehouse_id") is not None and e0.get("warehouse_id") != warehouse_id:
+                        continue
+                    if warehouse_ids is not None and e0.get("warehouse_id") not in warehouse_ids:
+                        continue
+                    matched.add(mid)
+        return matched
+
     # ---- public search -------------------------------------------------
 
     def search(self, query: str, entity_type: str = "all",
@@ -420,6 +500,18 @@ class FuzzyMatcher:
         query_pinyin = self._get_pinyin(norm_query)
         # 用原始 query（保留中英文边界信息）做 tokenize，给 token_set_ratio 用
         query_tokens = self._tokenize(query)
+        # 非破坏性前缀候选：仅在查询侧支持剥离引导词（如 "型号幺零零二零一" → "100201"），
+        # 绝不改写索引侧真实物料名。
+        stripped_raw = _strip_query_prefix(_fullwidth_to_halfwidth(query))
+        alt_query = None
+        if stripped_raw and stripped_raw != query:
+            alt_norm = self._normalize(stripped_raw)
+            if alt_norm and alt_norm != norm_query:
+                alt_query = (
+                    alt_norm,
+                    self._get_pinyin(alt_norm),
+                    self._tokenize(stripped_raw),
+                )
         results = []
 
         # 在锁内拍快照，避免并发写入时迭代损坏
@@ -456,6 +548,14 @@ class FuzzyMatcher:
             sku_name_score = self._sku_name_score(norm_query, entry)
             if sku_name_score is not None:
                 score = max(score, sku_name_score)
+            if alt_query is not None:
+                alt_norm, alt_py, alt_tok = alt_query
+                alt_score = self._calc_score(alt_norm, alt_py, norm_name, name_pinyin,
+                                             query_tokens=alt_tok, name_tokens=name_tokens)
+                alt_sku_score = self._sku_name_score(alt_norm, entry)
+                if alt_sku_score is not None:
+                    alt_score = max(alt_score, alt_sku_score)
+                score = max(score, alt_score)
 
             if score >= threshold:
                 results.append({
@@ -468,13 +568,41 @@ class FuzzyMatcher:
 
         results.sort(key=lambda x: x["score"], reverse=True)
 
-        seen = set()
+        # B-R8-01: 按实体计算最高分及同分具体变体集合（与索引顺序完全无关）。
+        # 只要同一物料存在与最高分持平的具体 name+variant 条目（如 SKU='轴承M4' 与
+        # variant='M4'/'M四' 同得 100 分），一律优先并保留全部同分具体变体，
+        # 避免因基础 SKU 条目先入索引而吞掉竞争变体。
+        base_top_score: dict[tuple[str, int], float] = {}
+        base_top_variants: dict[tuple[str, int], set[str]] = {}
+        for r in results:
+            base_key = (r["entity_type"], r["entity_id"])
+            top_s = base_top_score.get(base_key)
+            if top_s is None:
+                base_top_score[base_key] = r["score"]
+                top_s = r["score"]
+            variant = (r.get("extra") or {}).get("variant")
+            if variant and r["score"] >= top_s:
+                base_top_variants.setdefault(base_key, set()).add(variant)
+
+        seen_base: set[tuple[str, int]] = set()
+        seen_variants: set[tuple[str, int, str]] = set()
         deduped = []
         for r in results:
-            key = (r["entity_type"], r["entity_id"])
-            if key not in seen:
-                seen.add(key)
-                deduped.append(r)
+            base_key = (r["entity_type"], r["entity_id"])
+            variant = (r.get("extra") or {}).get("variant")
+            if base_top_variants.get(base_key):
+                # 该物料在最高分存在具体变体：保留所有具体变体（按 (entity, variant) 去重），
+                # 忽略同物料的无变体基础条目以免顺序依赖覆盖变体。
+                if not variant:
+                    continue
+                vkey = (r["entity_type"], r["entity_id"], variant)
+                if vkey not in seen_variants:
+                    seen_variants.add(vkey)
+                    deduped.append(r)
+            else:
+                if base_key not in seen_base:
+                    seen_base.add(base_key)
+                    deduped.append(r)
 
         if deduped:
             top_score = deduped[0]["score"]
@@ -553,12 +681,21 @@ class FuzzyMatcher:
         confident = self._judge_confident(scored)
         return {"best_match": best, "confident": confident, "candidates": scored[:5]}
 
-    def resolve_variant_in_scope(self, material_id: int, warehouse_id: int | None,
-                                  query: str) -> dict:
-        """按产品（+可选仓库）作用域对 variant 做模糊匹配（绕过全局索引）。
+    def resolve_variant_in_scope(
+        self,
+        material_id: int,
+        warehouse_id: int | None,
+        query: str,
+        *,
+        tenant_id: int | None = None,
+        include_exhausted: bool = False,
+    ) -> dict:
+        """按产品（+可选租户/仓库）作用域对 variant 做模糊匹配（绕过全局索引）。
 
         用于把语音表述的规格（"黑色 10 毫米"）归一到库内实际值（"黑色 10mm"）。
-        warehouse_id 为 None 时不过滤仓库。
+        - ``tenant_id`` 非 None 时强制按租户隔离（B-R20-03）；
+        - ``include_exhausted=True`` 时包含已耗尽历史批次（供补货入库保留历史规格，B-R20-01/02）；
+        - ``warehouse_id`` 为 None 时不过滤仓库。
         """
         if not query:
             return {"best_match": None, "confident": False, "candidates": []}
@@ -566,11 +703,14 @@ class FuzzyMatcher:
         engine = get_engine()
         preds = [
             batches.c.material_id == material_id,
-            batches.c.is_exhausted == 0,
-            batches.c.quantity > 0,
             batches.c.variant.isnot(None),
             batches.c.variant != "",
         ]
+        if not include_exhausted:
+            preds.append(batches.c.is_exhausted == 0)
+            preds.append(batches.c.quantity > 0)
+        if tenant_id is not None:
+            preds.append(batches.c.tenant_id == tenant_id)
         if warehouse_id is not None:
             preds.append(batches.c.warehouse_id == warehouse_id)
         stmt = select(batches.c.variant).where(and_(*preds)).distinct()

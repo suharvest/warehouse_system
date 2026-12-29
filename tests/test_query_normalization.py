@@ -22,6 +22,7 @@ from providers.normalize import (  # noqa: E402
     cn_digits_to_arabic,
     fullwidth_to_halfwidth,
     normalize_query,
+    normalize_query_literal,
     strip_query_prefix,
 )
 
@@ -54,6 +55,239 @@ class TestChineseNumerals:
     ])
     def test_leaves_non_serial_text_intact(self, src):
         assert cn_digits_to_arabic(src) == src
+
+
+class TestSpokenSpecNormalization:
+    """中文口语规格 ITN：尺寸乘积、字母+数字型号、数值+单位。"""
+
+    @pytest.mark.parametrize("src,want", [
+        # 字母 + 中文数字型号
+        ("M四", "M4"),
+        ("CM四", "CM4"),
+        ("E三Z", "E3Z"),
+        ("螺母 M四", "螺母 M4"),
+        ("罗姆M四", "罗姆M4"),
+        # 数值 + 单位
+        ("四百瓦", "400W"),
+        ("四百瓦特", "400W"),
+        ("伺服电机 四百瓦", "伺服电机 400W"),
+        ("一百五瓦", "150W"),
+        ("一百零五瓦", "105W"),
+        ("二十四伏五安", "24V 5A"),
+        ("二十四伏 五安", "24V 5A"),
+        ("开关电源 二十四伏五安", "开关电源 24V 5A"),
+        ("三点三伏", "3.3V"),
+        ("五安培", "5A"),
+        ("十千瓦", "10kW"),
+        ("三千瓦", "3kW"),
+        ("一点五千瓦", "1.5kW"),
+        ("三千五百瓦", "3500W"),
+        ("一千二百三十四瓦", "1234W"),
+        ("八路", "8路"),
+        ("八路 继电器", "8路 继电器"),
+        ("五米", "5m"),
+        ("五米 线缆", "5m 线缆"),
+        # NxM 乘积（必须在字母+数字之前执行，防止 x零七 被提前切分）
+        ("四x零七十五", "4x0.75"),
+        ("四X零七十五", "4x0.75"),
+        ("四乘零七十五", "4x0.75"),
+        ("四×零七十五", "4x0.75"),
+        ("四x零点七五", "4x0.75"),
+        ("四x零零五", "4x0.05"),
+        ("三x一点五", "3x1.5"),
+        ("二点五乘三", "2.5x3"),
+        ("零点五乘三", "0.5x3"),
+        ("四x十二", "4x12"),
+        # M-R3-07: 百/千位完整尺寸操作数正确转换，不截断半截数字
+        ("一百二十乘三十毫米", "120x30毫米"),
+        ("三乘一百二十", "3x120"),
+        ("一千二百乘三百", "1200x300"),
+        ("拖链电缆 四x零七十五", "拖链电缆 4x0.75"),
+    ])
+    def test_converts_spoken_specs(self, src, want):
+        assert cn_digits_to_arabic(src) == want
+        assert normalize_query(src) == want
+
+    @pytest.mark.parametrize("src", [
+        "三通",
+        "一字螺丝刀",
+        "四氟垫片",
+        "六角螺栓",
+        "三十五",
+        "一二三十五",
+        "两百三十五个",
+        "10-8四通",
+        "A-三十五个",
+        "X二十个",
+        # Blocker 1.1: 中文单字单位紧跟汉字是词素而非物理单位
+        "三安光电",
+        "九安医疗",
+        "五瓦楞纸箱",
+        "一安装支架",
+        "一米白色胶带",
+        "三伏贴",
+        "八路继电器",
+        "五米线缆",
+        # M-R2-08: 字母前缀后紧跟汉语词素绝不误改
+        "A一字螺丝刀",
+    ])
+    def test_does_not_corrupt_ordinary_names_or_counts(self, src):
+        assert cn_digits_to_arabic(src) == src
+        assert normalize_query(src) == src
+
+    def test_long_pathological_inputs_do_not_recurse_or_hang(self):
+        """M-R2-07: 超长重复中文/英文输入不得触发 RecursionError 或平方复杂度。"""
+        import time
+        for payload in ("一瓦" * 1100, "一瓦" * 120 + "楞", "one " * 500):
+            t0 = time.perf_counter()
+            out = cn_digits_to_arabic(payload)
+            elapsed = time.perf_counter() - t0
+            assert isinstance(out, str)
+            assert elapsed < 0.2, f"ITN 处理过慢 ({elapsed:.3f}s)"
+
+    @pytest.mark.parametrize("src", [
+        "M四", "CM四", "四百瓦", "二十四伏五安", "四x零七十五",
+        "拖链电缆 四x零七十五", "螺母 M四", "开关电源 二十四伏五安",
+    ])
+    def test_spoken_spec_idempotent(self, src):
+        once = normalize_query(src)
+        assert normalize_query(once) == once
+
+
+class TestEnglishSpokenSpecNormalization:
+    """英文口语数字/工业规格 ITN 与严格词边界防误伤。"""
+
+    @pytest.mark.parametrize("src,want", [
+        # 字母型号前缀 + 英文数词
+        ("M Four", "M4"),
+        ("M-four", "M4"),
+        ("m four", "m4"),
+        ("CM Four", "CM4"),
+        ("M Four by Twelve", "M4x12"),
+        ("M Four x Twelve", "M4x12"),
+        ("M Four by Twelve millimeters", "M4x12mm"),
+        ("M4 by 12 mm", "M4x12mm"),
+        ("M4 by 12mm", "M4x12mm"),
+        ("4 by 12 millimeters", "4x12mm"),
+        ("bolt 4 by 12 mm", "bolt 4x12mm"),
+        ("size 4 by 12 mm", "size 4x12mm"),
+        ("bolt-4x12mm", "bolt-4x12mm"),
+        ("bolt four x twelve millimeters", "bolt 4x12mm"),
+        ("M4 by 12", "M4x12"),
+        ("4 by 0.75", "4x0.75"),
+        ("four by zero point seven five", "4x0.75"),
+        ("four x twelve", "4x12"),
+        ("E Three Z", "E3Z"),
+        ("E Three A", "E3A"),
+        ("SHT Thirty", "SHT30"),
+        ("Cat Six", "Cat6"),
+        ("Sixteen G", "16G"),
+        ("Sixteen GB", "16GB"),
+        ("16 GB", "16GB"),
+        ("F One dash Zero Two", "F1-02"),
+        ("F One Oh Two", "F102"),
+        ("F1-Zero Two", "F1-02"),
+        ("R three oh five", "R305"),
+        ("R three zero five", "R305"),
+        ("M twenty four", "M24"),
+        ("M four hundred", "M400"),
+        ("螺母 M Four", "螺母 M4"),
+        ("螺母M Four", "螺母M4"),
+        ("M four o ring", "M4 o ring"),
+        # 英文数词/阿拉伯数字 + 工业单位
+        ("four hundred watts", "400W"),
+        ("400 watts", "400W"),
+        ("four hundred watt", "400W"),
+        ("twenty four volts", "24V"),
+        ("twenty-four volts", "24V"),
+        ("24 volts", "24V"),
+        ("24 volt", "24V"),
+        ("five amps", "5A"),
+        ("5 amps", "5A"),
+        ("5 amp", "5A"),
+        ("twenty four volts five amps", "24V 5A"),
+        ("three hundred five meters", "305m"),
+        ("three hundred and five meters", "305m"),
+        ("three oh five meters", "305m"),
+        ("three zero five meters", "305m"),
+        ("305 meters", "305m"),
+        ("twelve millimeters", "12mm"),
+        ("12 mm", "12mm"),
+        ("servo motor four hundred watts", "servo motor 400W"),
+        ("three point three volts", "3.3V"),
+        ("two thousand four hundred watts", "2400W"),
+        ("10 M four", "10 M4"),
+        ("24 V 5 A", "24V 5A"),
+        ("Check stock on M Four.", "Check stock on M4."),
+    ])
+    def test_converts_english_spoken_specs(self, src, want):
+        assert cn_digits_to_arabic(src) == want
+        assert normalize_query(src) == want
+
+    @pytest.mark.parametrize("src", [
+        "motor",
+        "sensor",
+        "format",
+        "someone",
+        "stone",
+        "motion",
+        "raspberry pi",
+        "for",
+        "to",
+        "too",
+        "for one",
+        "to two",
+        "too four",
+        "this one",
+        "no one",
+        "need four",
+        "a dash of salt",
+        "5 a day",
+        "give me five a day",
+        "16 g",
+        "five g",
+        # Blocker 1.2 / M-R2-08: 非法英文复合数词语法绝不相加或拼接
+        "twenty thirty watts",
+        "twenty twelve volts",
+        "ten ten amps",
+        "one hundred hundred watts",
+        "one and two watts",
+        # Blocker 1.3: 普通英文名词前缀与习语绝不改写
+        "nut four",
+        "bolt ten",
+        "size six",
+        "one by one",
+        "two by two",
+        "four by twelve",
+        "NUT FOUR",
+        "SIZE SIX",
+        "ONE BY ONE",
+    ])
+    def test_does_not_corrupt_ordinary_english(self, src):
+        assert cn_digits_to_arabic(src) == src
+        assert normalize_query(src) == src
+
+    @pytest.mark.parametrize("src", [
+        "三安光电", "M Four", "M-four", "四百瓦", "十千瓦",
+        "twenty thirty watts", "nut four", "bolt ten", "size six", "one by one",
+        # B-R2-01: 精确 SQL 前严禁改写连续中文数字、全角、口播连字符与引导前缀
+        "B一二三", "ＡＢＣ", "一零杠八", "型号100201", "丝通阀",
+    ])
+    def test_literal_entry_is_non_destructive(self, src):
+        """MCP 入口默认走非破坏性 normalize_query_literal，严禁在精确 SQL 前改写输入。"""
+        assert normalize_query_literal(src) == src
+        assert normalize_query_literal(f"  {src}  ") == src
+
+    @pytest.mark.parametrize("src", [
+        "M Four", "M-four", "CM Four", "M Four by Twelve", "M Four x Twelve",
+        "E Three Z", "SHT Thirty", "Cat Six", "Sixteen G", "Sixteen GB",
+        "F One dash Zero Two", "F One Oh Two", "four hundred watts",
+        "twenty four volts five amps", "three hundred five meters",
+        "twelve millimeters", "M four o ring",
+    ])
+    def test_english_spoken_spec_idempotent(self, src):
+        once = normalize_query(src)
+        assert normalize_query(once) == once
 
 
 class TestQueryPrefix:
@@ -132,6 +366,11 @@ class TestNormalizeQuery:
         ("M3 螺丝", "M3 螺丝"),
         ("1950110011073A", "1950110011073A"),
         ("100201", "100201"),
+        # m-R11-01: 非法中文数词序列绝不得在内部重启局部转换
+        ("十百瓦", "十百瓦"),
+        ("十十瓦", "十十瓦"),
+        ("百百瓦", "百百瓦"),
+        ("十百千瓦", "十百千瓦"),
     ])
     def test_normalize(self, src, want):
         assert normalize_query(src) == want
@@ -182,6 +421,31 @@ class TestConsistencyWithFuzzyMatch:
             "二三", "三十五", "一二三十五", "两百三十五个",
             "100201", "上钳口", "M3 螺丝", "1950110011073A",
             "查询型号一零零二零一的库存", "",
+            "M四", "CM四", "E三Z", "四百瓦", "一百五瓦", "一百零五瓦",
+            "二十四伏五安", "二十四伏 五安", "三点三伏", "八路继电器", "五米线缆",
+            "四x零七十五", "四x零点七五", "四x零零五", "三x一点五", "四x十二",
+            "螺母 M四", "罗姆M四", "伺服电机 四百瓦", "拖链电缆 四x零七十五",
+            "开关电源 二十四伏五安", "10-8四通", "X二十个",
+            "三安光电", "九安医疗", "五瓦楞纸箱", "一安装支架", "一米白色胶带",
+            "三伏贴", "十千瓦", "三千瓦", "一点五千瓦", "三千五百瓦",
+            "twenty thirty watts", "nut four", "bolt ten", "size six", "one by one",
+            "4 by 0.75", "four by zero point seven five",
+            "M Four", "M-four", "CM Four", "M Four by Twelve", "M Four x Twelve",
+            "M Four by Twelve millimeters", "M4 by 12 mm", "M4 by 12mm", "4 by 12 millimeters",
+            "bolt 4 by 12 mm", "size 4 by 12 mm", "bolt-4x12mm", "bolt four x twelve millimeters",
+            "E Three Z", "E Three A", "SHT Thirty", "Cat Six",
+            "Sixteen G", "Sixteen GB", "F One dash Zero Two", "F One Oh Two",
+            "R three oh five", "R three zero five", "M twenty four", "M four hundred",
+            "four hundred watts", "400 watts", "four hundred watt",
+            "twenty four volts", "twenty-four volts", "24 volts", "24 volt",
+            "five amps", "5 amps", "5 amp", "twenty four volts five amps",
+            "three hundred five meters", "305 meters", "twelve millimeters", "12 mm",
+            "three oh five meters", "three zero five meters",
+            "three point three volts", "two thousand four hundred watts",
+            "motor", "sensor", "format", "someone", "stone", "motion",
+            "raspberry pi", "for one", "to two", "too four", "this one",
+            "no one", "need four", "M four o ring", "10 M four", "24 V 5 A",
+            "Check stock on M Four.",
         ]
         mismatched = [
             (s, cn_digits_to_arabic(s), backend_itn(s))
@@ -192,24 +456,24 @@ class TestConsistencyWithFuzzyMatch:
 
 
 class TestToolDecorator:
-    """装饰器在工具入口生效，且客户 Provider 无需改动。"""
+    """装饰器在工具入口做非破坏性字面透传（仅去首尾空白），不抢在精确 SQL 前改写字面值。"""
 
     @staticmethod
     def _make(param_names, fn):
         import warehouse_mcp
         return warehouse_mcp._normalize_query_args(*param_names)(fn)
 
-    def test_normalizes_keyword_argument(self):
+    def test_trims_keyword_argument_without_rewriting_literal(self):
         seen = {}
 
         def tool(product_name=None):
             seen["v"] = product_name
             return {"success": True}
 
-        self._make(["product_name"], tool)(product_name="型号幺零零二零一")
-        assert seen["v"] == "100201"
+        self._make(["product_name"], tool)(product_name="  B一二三  ")
+        assert seen["v"] == "B一二三"
 
-    def test_normalizes_positional_argument(self):
+    def test_trims_positional_argument_without_rewriting_literal(self):
         """MCP 走 kwargs，但内部/测试可能用位置参数。"""
         seen = {}
 
@@ -217,8 +481,8 @@ class TestToolDecorator:
             seen["v"] = product_name
             return {"success": True}
 
-        self._make(["product_name"], tool)("型号幺零零二零一")
-        assert seen["v"] == "100201"
+        self._make(["product_name"], tool)("  型号幺零零二零一  ")
+        assert seen["v"] == "型号幺零零二零一"
 
     def test_leaves_untargeted_params_alone(self):
         seen = {}
@@ -228,23 +492,21 @@ class TestToolDecorator:
             return {"success": True}
 
         self._make(["product_name"], tool)(
-            product_name="型号幺零零二零一", reason_note="一零零二零一"
+            product_name="  B一二三  ", reason_note="  一零零二零一  "
         )
-        assert seen["product_name"] == "100201"
-        assert seen["reason_note"] == "一零零二零一", "未标注的参数不该被改写"
+        assert seen["product_name"] == "B一二三"
+        assert seen["reason_note"] == "  一零零二零一  ", "未标注的参数不该被改写"
 
     def test_multiple_params(self):
         seen = {}
 
-        def tool(batch_no=None, new_location=None):
-            seen.update(batch_no=batch_no, new_location=new_location)
+        def tool(a=None, b=None):
+            seen.update(a=a, b=b)
             return {"success": True}
 
-        self._make(["batch_no", "new_location"], tool)(
-            batch_no="编号幺二三", new_location="库位四五六"
-        )
-        assert seen["batch_no"] == "123"
-        assert seen["new_location"] == "库位456"
+        self._make(["a", "b"], tool)(a="  编号幺二三 ", b=" 库位四五六 ")
+        assert seen["a"] == "编号幺二三"
+        assert seen["b"] == "库位四五六"
 
     def test_missing_optional_param_is_skipped(self):
         def tool(query=None, entity_type="material"):
@@ -281,17 +543,16 @@ class TestToolDecorator:
 
 
 class TestToolsAreDecorated:
-    """防回归：新增工具时别忘了挂装饰器。"""
+    """防回归：物料查询工具挂非破坏性装饰器，精确批次/库位工具绝不挂通用查询规整装饰器。"""
 
     EXPECTED = {
         "resolve_name": ["text"],
         "query_stock": ["product_name"],
-        "query_batch": ["batch_no"],
         "stock_in": ["product_name"],
         "stock_out": ["product_name"],
         "search": ["query"],
-        "move_batch_location": ["batch_no", "new_location"],
     }
+    UNDECORATED_EXACT_TOOLS = ("query_batch", "move_batch_location")
 
     def test_all_text_taking_tools_declare_normalization(self):
         import re
@@ -311,6 +572,13 @@ class TestToolsAreDecorated:
             declared = re.findall(r'"([^"]+)"', m.group(1))
             if declared != params:
                 missing.append(f"{fname}: 参数为 {declared}，期望 {params}")
+        for fname in self.UNDECORATED_EXACT_TOOLS:
+            pat = (
+                r'@_normalize_query_args\([^)]*\)\s*\n'
+                r'@_antihallucination\("' + re.escape(fname) + r'"\)'
+            )
+            if re.search(pat, src):
+                missing.append(f"{fname}: 精确批次/库位工具不得挂 @_normalize_query_args")
         assert not missing, "\n".join(missing)
 
     def test_decorator_sits_below_log_mcp_call(self):

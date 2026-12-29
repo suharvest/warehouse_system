@@ -36,7 +36,7 @@ from collections import OrderedDict
 from pypinyin import Style, lazy_pinyin
 from rapidfuzz import fuzz
 
-from .normalize import cn_digits_to_arabic
+from .normalize import apply_synonyms, cn_digits_to_arabic, normalize_for_match, normalize_query
 
 logger = logging.getLogger("WarehouseMCP")
 
@@ -57,17 +57,12 @@ _pinyin_lock = threading.Lock()
 
 
 def norm_for_match(text) -> str:
-    """匹配用归一化：去干扰字符 → 中文数字还原 → 小写。
+    """匹配用归一化：与 ``FuzzyMatcher._normalize`` 共用唯一实现。
 
-    与 ``FuzzyMatcher._normalize`` 逐字对齐。注意这里**会**去掉横杠括号等
-    标点，和 ``normalize.normalize_query``（工具入口那层）的边界不同 ——
-    那层的结果要原样发给外部 ERP 做精确查询，不能破坏字面值；这层只用于
-    本地打分，去标点能让 "4IO-2.0" 和 "4IO2.0" 对上。
+    在去空格/标点前先执行中/英文规格 ITN，确保 "M Four" → "m4"、
+    "四百瓦 风扇" → "400w风扇" 与后端完全一致，零漂移。
     """
-    if not text:
-        return ""
-    t = re.sub(r'[\s\-－/／\(\)（）\[\]【】,，、]+', '', str(text))
-    return cn_digits_to_arabic(t).lower()
+    return normalize_for_match(text)
 
 
 def tokenize_for_match(text) -> str:
@@ -417,28 +412,51 @@ class LocalMatchMixin:
 
         ``items`` 既可以是原始 dict 列表，也可以是 ``_Indexed`` 列表；后者
         走预计算快路径。子类覆盖了 ``_score`` 时一律走 dict 慢路径。
+        同时以非破坏性方式评估全部适用解释（原文、无同音归一化、原始同音替换、
+        原始同音后再归一化、完整归一化含同音替换），若不同解释各自命中不同条目，
+        均保留满分触发歧义澄清，绝不静默丢弃任一解释（B-R7-02）。
         """
-        q = _Query(query)
+        raw_syn = apply_synonyms(query) if isinstance(query, str) else query
+        variants: list[str] = []
+        for cand_q in (
+            query,
+            normalize_query(query, synonyms={}),
+            raw_syn,
+            normalize_query(raw_syn, synonyms={}) if raw_syn != query else "",
+            normalize_query(query),
+        ):
+            if isinstance(cand_q, str) and cand_q and cand_q not in variants:
+                variants.append(cand_q)
+        queries = [_Query(v) for v in variants] if variants else [_Query(query)]
         if items and isinstance(items[0], _Indexed) and not self._uses_custom_score():
-            scored = [(self._score_indexed(q, e), e.raw) for e in items]
+            if len(queries) == 1:
+                q0 = queries[0]
+                scored = [(self._score_indexed(q0, e), e.raw) for e in items]
+            else:
+                scored = [
+                    (max(self._score_indexed(qv, e) for qv in queries), e.raw)
+                    for e in items
+                ]
         else:
             plain = [e.raw if isinstance(e, _Indexed) else e for e in items]
-            scored = [(self._score(q, it), it) for it in plain]
+            if len(queries) == 1:
+                q0 = queries[0]
+                scored = [(self._score(q0, it), it) for it in plain]
+            else:
+                scored = [
+                    (max(self._score(qv, it) for qv in queries), it)
+                    for it in plain
+                ]
         scored = [x for x in scored if x[0] >= self.MATCH.candidate_floor]
         scored.sort(key=lambda x: x[0], reverse=True)
         return scored
 
     def _dedupe(self, ranked: list) -> list:
-        """按编码去重，保留每个编码的最高分。
+        """按不可变原始字面编码去重，保留每个编码的最高分。
 
-        取全量的接口未必保证每个物料只有一行 —— parts_wms 的 _fetch_products
-        是拿不带过滤的查询碰运气，多仓 / 多批次会返回同一 partNo 的多行。
-        不去重的话两条同编码记录都是 1.0 分，撞进并列分支返回
-        「上钳口（X）、上钳口（X）」这种完全一样的候选，用户报编号也澄清
-        不掉，对话卡死。
-
-        编码为空的记录按对象身份保留，不与他人合并 —— 没有编码就没有判定
-        重复的依据，宁可多留也不能误并。
+        **严禁**按 ``norm_for_match(code)`` 去重：库内若并存 ``M4`` 与 ``M四``
+        （或 ``B123`` 与 ``B一二三``），归一化去重会直接丢弃后者并导致错选。
+        编码为空的记录按对象身份保留，不与他人合并。
         """
         code_key = self.MATCH.fields.get("code")
         if not code_key:
@@ -447,13 +465,64 @@ class LocalMatchMixin:
         out = []
         for score, item in ranked:           # ranked 已按分降序，先到的即最高分
             code = item.get(code_key)
-            k = norm_for_match(code) if code else None
+            k = str(code).strip() if code is not None and str(code).strip() else None
             if k:
                 if k in seen:
                     continue
                 seen.add(k)
             out.append((score, item))
         return out
+
+    def _is_authoritative_cache_hit(self, query: str, items: list) -> bool:
+        """M-R31-01: 判定缓存命中是否足以跳过强制刷新。
+
+        仅当目标在主标识字段（``code`` 或 ``name``，不含次要 ``spec``）上存在
+        大小写敏感的精确相等，且目标 ``code`` 不与 ``query`` 发生仅大小写差异冲突时，
+        才允许沿用温缓存快路径；仅命中 ``spec`` 或仅大小写折叠命中时一律强制刷新目录。
+        """
+        q_lit = str(query or "").strip()
+        if not q_lit or not items:
+            return False
+        q_cf = q_lit.casefold()
+        code_k = self.MATCH.fields.get("code")
+        name_k = self.MATCH.fields.get("name")
+        for entry in items:
+            it = entry.raw if isinstance(entry, _Indexed) else entry
+            if not isinstance(it, dict):
+                continue
+            code_v = str(it.get(code_k)).strip() if code_k and it.get(code_k) is not None else ""
+            name_v = str(it.get(name_k)).strip() if name_k and it.get(name_k) is not None else ""
+            if code_v and code_v == q_lit:
+                return True
+            if name_v and name_v == q_lit:
+                if code_v and code_v.casefold() == q_cf and code_v != q_lit:
+                    continue
+                return True
+        return False
+
+    def _literal_matches(self, query: str, items: list, *, case_sensitive_only: bool = False) -> list:
+        """严格字面匹配（供 ``fuzzy=False`` 与缓存权威性校验使用，绝不套用 ITN 或去标点）。
+
+        先检查大小写敏感的精确相等（仅去首尾空白）；若 ``case_sensitive_only=False``
+        且无精确命中，再允许纯大小写差异（casefold，不做任何中文数字/单位/标点改写，
+        确保 ``M四`` 绝不命中 ``M4``）。缓存快路径须传 ``case_sensitive_only=True``（M-R30-01），
+        防止旧缓存里的大小写回退遮蔽新增的精确大小写物料。
+        """
+        q_lit = str(query or "").strip()
+        if not q_lit:
+            return []
+        plain = [e.raw if isinstance(e, _Indexed) else e for e in (items or [])]
+        fields = [self.MATCH.fields.get(r) for r in ("code", "name", "spec")]
+        exact = []
+        ci = []
+        q_cf = q_lit.casefold()
+        for it in plain:
+            vals = [str(it.get(k)).strip() for k in fields if k and it.get(k) is not None]
+            if any(v == q_lit for v in vals if v):
+                exact.append((1.0, it))
+            elif not case_sensitive_only and any(v.casefold() == q_cf for v in vals if v):
+                ci.append((1.0, it))
+        return self._dedupe(exact if exact else ci)
 
     # ── 候选与响应 ──
 
@@ -525,10 +594,11 @@ class LocalMatchMixin:
             auth_fp,
         )
 
-    def _load_items(self, force: bool = False):
+    def _load_items(self, force: bool = False, allow_stale: bool = True):
         """取全量列表，带缓存和预计算索引。
 
-        返回 ``(indexed_list, error, from_cache)``。``force=True`` 跳过缓存。
+        返回 ``(indexed_list, error, from_cache)``。``force=True`` 跳过缓存；
+        ``allow_stale=False`` 时拉取失败直接上报错误，绝不回退过期缓存（M-R7-02）。
         """
         key = self._cache_key()
         now = time.monotonic()
@@ -552,17 +622,17 @@ class LocalMatchMixin:
                 if force and (before_ts is None or cur.fetched_at > before_ts):
                     # 等锁期间别的线程刚拉过，直接复用，别再打一次对方接口
                     return cur.indexed, None, True
-            return self._do_fetch(key, force)
+            return self._do_fetch(key, force, allow_stale=allow_stale)
 
-    def _do_fetch(self, key, force: bool):
+    def _do_fetch(self, key, force: bool, allow_stale: bool = True):
         """真正发起一次拉取并回填缓存。调用方必须已持有该 key 的取数锁。"""
         now = time.monotonic()
         entry = _item_cache.get(key)
         items, err = self._fetch_items()
         if err:
-            # 拉取失败时宁可用过期数据也不要直接失败 —— 对方 ERP 抖一下不该
-            # 让用户完全查不了东西。但要留痕，否则会掩盖长时间的接口故障。
-            if entry is not None:
+            # 常规查询失败时宁可用过期数据也不要直接失败；但强制权威复核
+            # （allow_stale=False，如缓存仅靠归一化命中）必须如实报错，绝不静默授权旧缓存。
+            if allow_stale and entry is not None:
                 logger.warning(
                     "拉取全量失败，回退到 %.0fs 前的缓存: %s",
                     now - entry.fetched_at, (err or {}).get("message", err))
@@ -604,23 +674,81 @@ class LocalMatchMixin:
             # 拉全量失败不等于查不到 —— 有的 WMS 没有列表接口，只能靠不带过滤
             # 的查询碰运气，失败时退化成按名称/编码单点查询仍可能命中。
             # 默认不退化（直接返回错误），需要的 Provider 覆盖这个钩子。
-            return self._locate_fallback(query, err)
+            fb_item, fb_err = self._locate_fallback(query, err)
+            if not fuzzy and fb_item is not None and not self._literal_matches(query, [fb_item]):
+                nf = self._not_found(query)
+                nf["message"] = nf.get("message", "").replace("未找到", "未精确匹配到")
+                return None, nf
+            return fb_item, fb_err
+
+        if not fuzzy:
+            lit = self._literal_matches(query, indexed)
+            # M-R30-01 / M-R31-01: 缓存中若无主标识（code/name）上的大小写敏感精确命中
+            # （包括未命中、仅靠 casefold 命中、或仅命中次要 spec 字段），
+            # 必须先强制权威刷新目录再判定，防止旧缓存记录（如 code='M4', spec='m4'）
+            # 遮蔽新增精确编码物料 'm4'。
+            has_auth_lit = bool(lit) and self._is_authoritative_cache_hit(query, [it for _, it in lit])
+            if from_cache and not has_auth_lit:
+                if self._may_force_refresh():
+                    logger.info("缓存中无主标识精确字面命中 %r，强制刷新后重试", query)
+                    fresh, err2, _ = self._load_items(force=True, allow_stale=False)
+                    if err2 is not None:
+                        return None, {
+                            "success": False,
+                            "error": (err2.get("error") if isinstance(err2, dict) else None)
+                            or "catalog_refresh_failed",
+                            "message": (err2.get("message") if isinstance(err2, dict) else None)
+                            or "ERP 物料目录刷新失败，无法精确校验物料",
+                        }
+                    lit = self._literal_matches(query, fresh)
+                elif lit:
+                    return None, {
+                        "success": False,
+                        "error": "catalog_refresh_suppressed",
+                        "message": "ERP 物料目录刷新暂受限，无法确认是否存在新增精确编码物料，请稍后重试或提供准确编码",
+                    }
+            if not lit:
+                err = self._not_found(query)
+                err["message"] = err.get("message", "").replace("未找到", "未精确匹配到")
+                return None, err
+            if len(lit) > 1:
+                return None, self._ambiguous(
+                    query, [self._as_candidate(s, it) for s, it in lit[:6]]
+                )
+            return self._refresh_item(lit[0][1]), None
 
         ranked = self._dedupe(self._rank(query, indexed) if indexed else [])
 
-        # 缓存里没有**精确**命中 → 强制刷新一次再判。
-        #
-        # 判据是「有没有精确命中」而不是「有没有结果」：缓存里存着一个 0.9 分
-        # 的旧近似项时 ranked 非空，但它可能不是用户要的那个 —— 用户刚在 ERP
-        # 新增「上钳口B」，缓存里只有「上钳口A」，查 B 会以 0.9 分命中 A，
-        # 出库直接出错货，而且全程 success 没有任何异常。
-        # 非精确命中本就不确定，多花一次拉取换最新数据再判是划算的；
-        # 精确命中（1.0）才跳过刷新，那是绝大多数正常查询的路径。
-        if from_cache and (not ranked or ranked[0][0] < 0.999) and self._may_force_refresh():
-            logger.info("缓存中无精确命中 %r，强制刷新后重试", query)
-            fresh, err2, _ = self._load_items(force=True)
-            if err2 is None and fresh:
-                ranked = self._dedupe(self._rank(query, fresh))
+        # 缓存里没有**主标识（code/name）大小写敏感精确**命中 → 强制权威刷新一次再判
+        # （M-R3-05 / M-R4-01 / M-R7-02 / B-R9-01 / M-R30-01 / M-R31-01）。
+        # 无论是否覆写 _score()，仅靠 ITN/归一化/大小写折叠/次要 spec 字段得到 1.0 分均不算主标识精确命中；
+        # 刷新返回空目录时也必须替换旧排序；刷新失败或受防抖/策略抑制时，
+        # 绝不可回退旧缓存授权非主标识精确匹配目标（空命中允许走防抖直接返回 not_found）。
+        has_literal_top = (
+            bool(ranked)
+            and ranked[0][0] >= 0.999
+            and self._is_authoritative_cache_hit(query, [ranked[0][1]])
+        )
+        if from_cache and not has_literal_top:
+            if self._may_force_refresh():
+                logger.info("缓存中无字面精确命中 %r，强制刷新后重试", query)
+                fresh, err2, _ = self._load_items(force=True, allow_stale=False)
+                if err2 is not None:
+                    return None, {
+                        "success": False,
+                        "error": (err2.get("error") if isinstance(err2, dict) else None)
+                        or "catalog_refresh_failed",
+                        "message": (err2.get("message") if isinstance(err2, dict) else None)
+                        or "ERP 物料目录刷新失败，无法确认是否存在新增字面同名物料，已中止匹配",
+                    }
+                ranked = self._dedupe(self._rank(query, fresh) if fresh else [])
+            elif ranked:
+                # B-R9-01: 强制刷新被防抖或策略抑制时，绝不得授权依赖归一化/同音词的旧缓存目标
+                return None, {
+                    "success": False,
+                    "error": "catalog_refresh_suppressed",
+                    "message": "ERP 物料目录刷新暂受限，无法确认是否存在新增字面同名物料，请稍后重试或提供准确编码",
+                }
 
         if not ranked:
             return None, self._not_found(query)

@@ -16,6 +16,7 @@
 """
 
 from fastmcp import FastMCP
+from pydantic import StrictInt
 import asyncio
 import sys
 import os
@@ -123,7 +124,8 @@ _config = load_config()
 # 确保能找到 providers 包（直接运行 warehouse_mcp.py 时需要）
 sys.path.insert(0, os.path.dirname(__file__))
 from providers import load_provider  # noqa: E402
-from providers.normalize import configure_synonyms, normalize_query  # noqa: E402
+from providers.base import BaseProvider  # noqa: E402
+from providers.normalize import configure_synonyms, normalize_query_literal  # noqa: E402
 
 # ASR 同音/误听词表走配置（config.yml 的 asr_synonyms），缺省空表 ——
 # 同音错法跟声学模型和口音绑定，不同现场不一样，不该硬编码在代码里。
@@ -529,19 +531,37 @@ _RULES_FOOTER = """\
 _WRITE_OPS = {"stock_in", "stock_out", "move_batch_location"}
 
 
-def _fmt_candidate_say(c: dict) -> str:
-    """歧义候选的播报文案：优先 名称（规格），无规格用 名称（SKU），再拼库存。"""
+def _fmt_candidate_say(c: dict, *, include_sku_with_spec: bool = False) -> str:
+    """歧义候选的播报文案：有规格时优先播报规格，无规格用 SKU；
+    仅当多个候选在 (name, spec) 上撞名时额外附带 SKU 以便确定性重试。"""
     n = c.get("name", "")
     spec = c.get("spec") or ""
     sku = c.get("sku") or ""
-    if spec:
+    if spec and include_sku_with_spec and sku and sku != n:
+        n += f"（{spec}，{sku}）"
+    elif spec:
         n += f"（{spec}）"
-    elif sku:
+    elif sku and sku != n:
         n += f"（{sku}）"
     stock = c.get("stock")
     if stock is not None:
         n += f"库存{stock}"
     return n
+
+
+def _fmt_candidates_say(candidates: list[dict]) -> str:
+    """批量格式化候选播报：若存在 (name, spec) 撞名，自动对撞名项附带 SKU。"""
+    counts: dict[tuple[str, str], int] = {}
+    for c in candidates:
+        key = (c.get("name", ""), c.get("spec") or "")
+        counts[key] = counts.get(key, 0) + 1
+    return "、".join(
+        _fmt_candidate_say(
+            c,
+            include_sku_with_spec=counts.get((c.get("name", ""), c.get("spec") or ""), 0) > 1,
+        )
+        for c in candidates
+    )
 
 
 def _clarify_tail(shown: int, total: int) -> str:
@@ -587,6 +607,8 @@ def _low_stock_note(qty, safe_stock, unit: str) -> str:
     分档口径与后端 stock-out 的 warning 一致（低于 50% 算告急，否则偏低），
     但不带 emoji —— 这段文字会被 TTS 直接念出来。
     """
+    if isinstance(qty, bool) or isinstance(safe_stock, bool):
+        return ""
     if not isinstance(qty, int) or not isinstance(safe_stock, int):
         return ""
     if qty >= safe_stock:
@@ -617,18 +639,94 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         """Provider 实际给了多少候选（可能已被它自己截断，见 _clarify_tail）。"""
         return len(resp.get("candidates") or [])
 
+    def _truncate_utf8(s: str, max_bytes: int) -> tuple[str, bool]:
+        if len(s.encode("utf-8")) <= max_bytes:
+            return s, False
+        ell = "…"
+        ell_b = len(ell.encode("utf-8"))
+        budget = max(0, max_bytes - ell_b)
+        out_chars = []
+        used = 0
+        for ch in s:
+            cb = len(ch.encode("utf-8"))
+            if used + cb > budget:
+                break
+            out_chars.append(ch)
+            used += cb
+        return "".join(out_chars) + ell, True
+
+    def _bounded_spec_and_variants(
+        extra: dict,
+        max_variants: int = 5,
+        max_spec_chars: int = 120,
+        max_spec_bytes: int = 240,
+        max_variant_bytes: int = 180,
+        max_variants_total_bytes: int = 720,
+    ):
+        """M-R8-03 / M-R9-02 / M-R10-01: 按条目数与 UTF-8 字节预算限制规格串与 variants 列表尺寸。"""
+        variants_list = extra.get("variants")
+        str_variants = (
+            [str(v) for v in variants_list if v]
+            if isinstance(variants_list, list) and variants_list
+            else []
+        )
+        total_v = len(str_variants)
+        truncated = total_v > max_variants
+        capped_variants: list[str] | None = None
+        if str_variants:
+            kept: list[str] = []
+            used_bytes = 0
+            for v in str_variants[:max_variants]:
+                clipped, was_clipped = _truncate_utf8(v, max_variant_bytes)
+                if was_clipped:
+                    truncated = True
+                vb = len(clipped.encode("utf-8"))
+                if kept and used_bytes + vb > max_variants_total_bytes:
+                    truncated = True
+                    break
+                kept.append(clipped)
+                used_bytes += vb
+            capped_variants = kept or None
+        raw_var = extra.get("variant")
+        if raw_var:
+            spec = str(raw_var)
+        elif capped_variants:
+            spec = "/".join(capped_variants)
+            if truncated:
+                spec = f"{spec} 等{total_v}种"
+        else:
+            spec = ""
+        if len(spec) > max_spec_chars:
+            spec = spec[: max_spec_chars - 1] + "…"
+            truncated = True
+        spec, spec_clipped = _truncate_utf8(spec, max_spec_bytes)
+        if spec_clipped:
+            truncated = True
+        return spec, capped_variants, truncated, total_v
+
     def _candidates(limit=3):
         out = []
         for c in (resp.get("candidates") or [])[:limit]:
             extra = c.get("extra") or {}
-            spec = extra.get("variant") or "/".join(extra.get("variants") or [])
-            out.append({
-                "name": c.get("name", ""),
+            spec, capped_variants, _trunc, _tot = _bounded_spec_and_variants(extra)
+            # SKU / name+variant 组合索引条目的 c["name"] 可能是纯 SKU（如 "ELC-CM4"），
+            # 优先取 extra.canonical_name 展示真实物料名，避免播报成 "ELC-CM4（ELC-CM4）"。
+            name = extra.get("canonical_name") or c.get("name", "")
+            raw_stock = c.get("stock")
+            if raw_stock is None:
+                raw_stock = extra.get("stock")
+            entry = {
+                "name": name,
                 "sku": extra.get("sku", "") or c.get("sku", ""),
                 "spec": spec or "",
                 "score": c.get("score"),
-                "stock": c.get("stock") or extra.get("stock"),
-            })
+                "stock": raw_stock,
+            }
+            if c.get("entity_id") is not None:
+                entry["entity_id"] = c.get("entity_id")
+            if capped_variants:
+                entry["variants"] = capped_variants
+            out.append(entry)
         return out
 
     def _copy(keys):
@@ -640,17 +738,30 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     if operation == "stock_out":
         if success:
-            p = resp.get("product") or {}
-            bcs = resp.get("batch_consumptions") or []
-            unit = p.get("unit") or "个"
+            raw_p = resp.get("product")
+            p = raw_p if isinstance(raw_p, dict) else {}
+            raw_bcs = resp.get("batch_consumptions")
+            bcs = (
+                [b for b in raw_bcs if isinstance(b, dict)]
+                if isinstance(raw_bcs, list)
+                else []
+            )
+            unit = p.get("unit") if isinstance(p.get("unit"), str) and p.get("unit") else "个"
+            # M-R4-04 / M-R30-03: 播报文案最多展开前 3 个批次（与 data.batches[:3] 对齐），
+            # 且对畸形可选字段容错，确保已提交写操作始终返回 ok=True, executed=True。
             details = "、".join(
-                f"批次{b.get('batch_no')}出{b.get('quantity')}{unit}" for b in bcs
+                f"批次{b.get('batch_no')}出{b.get('quantity')}{unit}" for b in bcs[:3]
             )
+            if len(bcs) > 3:
+                details += f"等共{len(bcs)}个批次"
             tail = f"（{details}）" if details else ""
-            say = (
-                f"已出库{p.get('name', '')}共{p.get('out_quantity', '?')}{unit}{tail}，"
-                f"当前库存{p.get('new_quantity', '?')}{unit}。"
-            )
+            if p:
+                say = (
+                    f"已出库{p.get('name', '')}共{p.get('out_quantity', '?')}{unit}{tail}，"
+                    f"当前库存{p.get('new_quantity', '?')}{unit}。"
+                )
+            else:
+                say = f"出库操作已完成{tail}（部分详情缺失，请到系统核对）。"
             data = {
                 "name": p.get("name"),
                 "out_qty": p.get("out_quantity"),
@@ -681,7 +792,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             if candidates:
                 data["candidates"] = candidates
             if err in ("ambiguous_name", "location_ambiguous", "variant_ambiguous"):
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = ("我不确定你说的是哪一个，候选有："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
                 say_kind = "ask"
@@ -708,14 +819,19 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     elif operation == "stock_in":
         if success:
-            p = resp.get("product") or {}
-            b = resp.get("batch") or {}
-            unit = p.get("unit") or "个"
+            raw_p = resp.get("product")
+            p = raw_p if isinstance(raw_p, dict) else {}
+            raw_b = resp.get("batch")
+            b = raw_b if isinstance(raw_b, dict) else {}
+            unit = p.get("unit") if isinstance(p.get("unit"), str) and p.get("unit") else "个"
             bn = b.get("batch_no") or "-"
-            say = (
-                f"已入库{p.get('name', '')}{p.get('in_quantity', '?')}{unit}，"
-                f"批次号{bn}，当前库存{p.get('new_quantity', '?')}{unit}。"
-            )
+            if p or b:
+                say = (
+                    f"已入库{p.get('name', '')}{p.get('in_quantity', '?')}{unit}，"
+                    f"批次号{bn}，当前库存{p.get('new_quantity', '?')}{unit}。"
+                )
+            else:
+                say = "入库操作已完成（部分详情缺失，请到系统核对）。"
             data = {
                 "name": p.get("name"),
                 "in_qty": p.get("in_quantity"),
@@ -729,7 +845,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             if candidates:
                 data["candidates"] = candidates
             if err == "variant_ambiguous" and candidates:
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = (
                     f"库里已有相近规格：{names}。"
                     f"你要的是其中一个已有规格，还是新建规格？"
@@ -738,7 +854,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
                 say_kind = "ask"
                 awaiting_confirm = {"patch": {"allow_new_variant": True}}
             elif candidates:
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = ("我不确定你说的是哪一个，候选有："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
                 say_kind = "ask"
@@ -840,7 +956,7 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             candidates = _candidates()
             if candidates:
                 data["candidates"] = candidates
-                names = "、".join(_fmt_candidate_say(c) for c in candidates)
+                names = _fmt_candidates_say(candidates)
                 say = ("找到多个相似产品："
                        f"{names}{_clarify_tail(len(candidates), _cand_total())}")
                 say_kind = "ask"
@@ -851,11 +967,22 @@ def _wrap_response(operation: str, resp: dict) -> dict:
         total = int(resp.get("total") or 0)
         items = []
         for item in (resp.get("items") or [])[:5]:
-            items.append({
+            raw_qty = item.get("current_stock")
+            if raw_qty is None:
+                raw_qty = item.get("quantity")
+            entry = {
                 "name": item.get("name") or item.get("material_name") or item.get("display_name"),
-                "qty": item.get("current_stock") or item.get("quantity"),
+                "qty": raw_qty,
                 "unit": item.get("unit"),
-            })
+            }
+            # m-R12-01: 保留有界 sku 与 location，便于搜索结果在紧凑帧下区分同名物料
+            sku_val = item.get("sku")
+            if isinstance(sku_val, str) and sku_val.strip():
+                entry["sku"], _ = _truncate_utf8(sku_val.strip(), 64)
+            loc_val = item.get("location")
+            if isinstance(loc_val, str) and loc_val.strip():
+                entry["location"], _ = _truncate_utf8(loc_val.strip(), 64)
+            items.append(entry)
         data = {"total": total, "items": items}
         if success and total > 0:
             count = len(items)
@@ -870,13 +997,30 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     elif operation == "resolve_name":
         if resp.get("confident") and resp.get("best_match"):
+            success = True
+            say_kind = "tell"
             best = resp["best_match"]
-            say = f"我识别为{best.get('name', '')}。"
-            data = {"name": best.get("name")}
+            extra = best.get("extra") or {}
+            best_name = extra.get("canonical_name") or best.get("name", "")
+            best_sku = extra.get("sku") or best.get("sku") or ""
+            best_spec, capped_variants, var_trunc, var_total = _bounded_spec_and_variants(extra)
+            say = f"我识别为{best_name}。"
+            data = {"name": best_name}
+            if best.get("entity_id") is not None:
+                data["entity_id"] = best.get("entity_id")
+            if best_sku:
+                data["sku"] = best_sku
+            if best_spec:
+                data["spec"] = best_spec
+            if capped_variants:
+                data["variants"] = capped_variants
+            if var_trunc:
+                data["variants_truncated"] = True
+                data["variants_total"] = var_total
         elif resp.get("candidates"):
             candidates = _candidates()
             data["candidates"] = candidates
-            names = "、".join(_fmt_candidate_say(c) for c in candidates)
+            names = _fmt_candidates_say(candidates)
             say = ("我不确定你说的是哪一个，候选有："
                    f"{names}{_clarify_tail(len(candidates), _cand_total())}")
             say_kind = "ask"
@@ -926,22 +1070,28 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
     elif operation == "move_batch_location":
         if success:
-            src = resp.get("source_batch") or {}
-            tgt = resp.get("target_batch") or {}
+            raw_src = resp.get("source_batch")
+            src = raw_src if isinstance(raw_src, dict) else {}
+            raw_tgt = resp.get("target_batch")
+            tgt = raw_tgt if isinstance(raw_tgt, dict) else {}
             moved = resp.get("moved_quantity", "?")
             full = bool(resp.get("full_move"))
-            to_loc = resp.get("to_location") or ""
-            if full:
-                say = (
-                    f"已把批次{src.get('batch_no', '')}整体挪到"
-                    f"{to_loc or '新库位'}，共{moved}件。"
-                )
+            raw_to_loc = resp.get("to_location")
+            to_loc = raw_to_loc if isinstance(raw_to_loc, str) else ""
+            if src or tgt:
+                if full:
+                    say = (
+                        f"已把批次{src.get('batch_no', '')}整体挪到"
+                        f"{to_loc or '新库位'}，共{moved}件。"
+                    )
+                else:
+                    say = (
+                        f"已从批次{src.get('batch_no', '')}拆出{moved}件到"
+                        f"{to_loc or '新库位'}，新批次{tgt.get('batch_no', '')}，"
+                        f"原批次还剩{src.get('quantity', '?')}件。"
+                    )
             else:
-                say = (
-                    f"已从批次{src.get('batch_no', '')}拆出{moved}件到"
-                    f"{to_loc or '新库位'}，新批次{tgt.get('batch_no', '')}，"
-                    f"原批次还剩{src.get('quantity', '?')}件。"
-                )
+                say = "批次移位操作已完成（部分详情缺失，请到系统核对）。"
             data = {
                 "batch_no": src.get("batch_no"),
                 "to_location": to_loc,
@@ -968,6 +1118,25 @@ def _wrap_response(operation: str, resp: dict) -> dict:
             }
         else:
             say = _fail_text("统计查询失败。")
+
+    elif operation == "get_domain_vocabulary":
+        if success:
+            terms = list(resp.get("terms") or [])
+            total = int(resp.get("total") if resp.get("total") is not None else len(terms))
+            limit_val = int(resp.get("limit") or len(terms))
+            truncated = bool(resp.get("truncated", len(terms) < total))
+            scope_id = str(resp.get("scope_id") or "default")
+            say = f"已获取领域词表，共{total}条，返回{len(terms)}条。"
+            data = {
+                "terms": terms,
+                "count": len(terms),
+                "total": total,
+                "limit": limit_val,
+                "truncated": truncated,
+                "scope_id": scope_id,
+            }
+        else:
+            say = _fail_text("领域词表获取失败。")[:200]
 
     if say is None:
         say = _fail_text("操作失败。")
@@ -1011,21 +1180,17 @@ def _wrap_response(operation: str, resp: dict) -> dict:
 
 
 def _normalize_query_args(*param_names: str):
-    """装饰器：把指定参数做查询词归一化后再交给 Provider。
+    """装饰器：在 MCP 工具入口对指定参数执行非破坏性字面透传（仅去除首尾空白）。
 
-    语音链路的两类固定噪声（ASR 的中文数字、LLM 塞进来的「型号」前缀）与
-    后端是谁无关，所以在工具入口统一处理一次，而不是让每个 Provider 各修
-    一遍 —— 本地 FuzzyMatcher 有拼音容错、parts_wms 只有 difflib，各修必然
-    行为不一致。放在这里，**客户自己写的 Provider 一行不用改**就能受益。
+    严禁在精确 SQL / ERP 查询前覆写中文数字、单位、引导前缀或同音词；
+    ITN、前缀剥离与同音词均在 Provider/后端层作为非破坏性候选与冲突校验执行
+    （``DefaultProvider`` / ``FuzzyMatcher`` 与 ``LocalMatchMixin`` 已内置；
+    自定义未继承 ``LocalMatchMixin`` 的外部 Provider 可在模糊分支按需调用
+    ``providers.normalize.normalize_query``）。
 
-    位置必须在 ``_antihallucination`` 之上、``log_mcp_call`` 之下：前者要拿到
-    已归一化的参数，后者是 async wrapper（FastMCP 2.13 用 to_thread 跑同步
-    工具），归一化是纯计算，放同步层即可。
-
-    用 ``signature.bind_partial`` 而不是直接翻 kwargs：MCP 过来的都是 kwargs，
-    但内部/测试可能用位置参数，绑定后两种都覆盖到。绑定失败（LLM 传了
-    schema 外的参数）不在这里报错，原样透传给 ``_antihallucination``，由它
-    的 TypeError 分支给出结构化提示。
+    位置必须在 ``_antihallucination`` 之上、``log_mcp_call`` 之下；
+    用 ``signature.bind_partial`` 同时兼容位置与关键字参数，绑定失败原样透传
+    给 ``_antihallucination`` 的 TypeError 分支。
     """
     def deco(fn):
         sig = inspect.signature(fn)
@@ -1042,7 +1207,9 @@ def _normalize_query_args(*param_names: str):
                 if name not in bound.arguments:
                     continue
                 old = bound.arguments[name]
-                new = normalize_query(old)
+                # 非破坏性字面规整：严禁在精确 SQL 查询前执行单位/英文型号 ITN，
+                # 避免误改真实物料名（如 "三安光电" / "nut four"）或 batch_no / new_location。
+                new = normalize_query_literal(old)
                 if new != old:
                     bound.arguments[name] = new
                     changed.append(f"{name}: {old!r} -> {new!r}")
@@ -1167,7 +1334,6 @@ def query_stock(product_name: str) -> dict:
 
 @mcp.tool()
 @log_mcp_call
-@_normalize_query_args("batch_no")
 @_antihallucination("query_batch")
 def query_batch(batch_no: str) -> dict:
     """按批次号查批次。"""
@@ -1228,7 +1394,7 @@ def stock_in(product_name: str, quantity: int,
 @_normalize_query_args("product_name")
 @_antihallucination("stock_out")
 def stock_out(product_name: str, quantity: int,
-              reason_category: str, reason_note: str = "",
+              reason_category: str = "consume", reason_note: str = "",
               operator: str = "MCP系统",
               variant: str = None, location: str = None,
               batch_no: str = None,
@@ -1236,7 +1402,7 @@ def stock_out(product_name: str, quantity: int,
               face_image_b64: str = None,
               face_embedding_b64: str = None,
               face_model_tag: str = None) -> dict:
-    """出库。reason_category: sell|lend|consume|loss|transfer_out|other_out（也接受中文别名/use→consume/scrap→loss）。
+    """出库。reason_category: sell|lend|consume|loss|transfer_out|other_out（默认 consume，也接受中文别名/use→consume/scrap→loss）。
     同名多规格物料歧义时，候选会带规格；追问用户后把规格填入 variant 参数（或"名称 规格"一起放 product_name）。"""
     blocked, face_name = _enforce_face(
         "stock_out",
@@ -1281,7 +1447,6 @@ def search(query: str = None, entity_type: str = "material",
     # 后端直连设备拉图/拉身份），不再靠 xiaozhi 运行时看静态 meta 预抓拍。
 )
 @log_mcp_call
-@_normalize_query_args("batch_no", "new_location")
 @_antihallucination("move_batch_location")
 def move_batch_location(batch_no: str, new_location: str,
                          quantity: int = None,
@@ -1324,6 +1489,127 @@ def get_today_statistics() -> dict:
         return _get_provider().get_today_statistics()
     except Exception as e:
         return _tool_error("统计查询", e)
+
+
+def _resolve_vocab_gate_scope(provider) -> tuple[int | None, dict | None, dict | None]:
+    """实时解析词表导出将访问的本地仓库 ID，供人脸门禁在同一仓库作用域下验权。
+
+    M-R3-02：仅当作用域明确标记 ``is_local_warehouse=True``（自有后端 DefaultProvider）
+    时才把本地整数 warehouse_id 透传给 ``_enforce_face``；外部 ERP 编码（如 ``"W2"`` 或
+    ``"42"``）属于对方系统命名空间，绝不冒充本地仓库 ID，留 ``None`` 由服务端按
+    ``X-API-Key`` 绑定的权威本地仓库完成人脸规则匹配。
+    """
+    resolver = getattr(provider, "resolve_vocabulary_scope", None)
+    if not callable(resolver):
+        return None, None, None
+    try:
+        scope = resolver()
+    except Exception as e:
+        return None, _tool_error("领域词表作用域解析", e), None
+    if isinstance(scope, dict) and not scope.get("success", True):
+        return None, scope, None
+    if not (isinstance(scope, dict) and scope.get("is_local_warehouse") is True):
+        return None, None, scope if isinstance(scope, dict) else None
+    wh_id = scope.get("warehouse_id")
+    if isinstance(wh_id, int) and not isinstance(wh_id, bool):
+        return wh_id, None, scope
+    if isinstance(wh_id, str) and wh_id.strip().isdigit():
+        return int(wh_id.strip()), None, scope
+    return None, None, scope
+
+
+def _fetch_domain_vocabulary(limit: int = 80) -> dict:
+    """只读提取当前租户/仓库的物料词表（统一先实时解析权威仓库作用域并过人脸门禁）。"""
+    eff_limit = BaseProvider._normalize_vocab_limit(limit)
+    try:
+        provider = _get_provider()
+    except Exception as e:
+        return _tool_error("领域词表获取", e)
+    wh_id, scope_err, resolved_scope = _resolve_vocab_gate_scope(provider)
+    blocked, _ = _enforce_face("query", warehouse_id=wh_id)
+    if blocked is not None:
+        return blocked
+    if scope_err is not None:
+        return scope_err
+    try:
+        sig = inspect.signature(provider.get_domain_vocabulary)
+        kwargs: dict = {"limit": eff_limit}
+        if wh_id is not None and "warehouse_id" in sig.parameters:
+            kwargs["warehouse_id"] = wh_id
+        if resolved_scope is not None and "_resolved_scope" in sig.parameters:
+            kwargs["_resolved_scope"] = resolved_scope
+        return provider.get_domain_vocabulary(**kwargs)
+    except Exception as e:
+        return _tool_error("领域词表获取", e)
+
+
+@mcp.tool(
+    annotations={
+        "readOnlyHint": True,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+@log_mcp_call
+@_antihallucination("get_domain_vocabulary")
+def get_domain_vocabulary(limit: StrictInt = 80) -> dict:
+    """只读：返回当前仓库去重物料词表（供客户端 ASR 热词偏置，非库存查询工具）。"""
+    return _fetch_domain_vocabulary(limit=limit)
+
+
+def _domain_vocabulary_resource_payload(limit: int = 80) -> dict:
+    eff_limit = BaseProvider._normalize_vocab_limit(limit)
+    raw = _fetch_domain_vocabulary(limit=eff_limit)
+    if not isinstance(raw, dict) or not raw.get("success"):
+        return {
+            "ok": False,
+            "terms": [],
+            "count": 0,
+            "total": 0,
+            "limit": eff_limit,
+            "truncated": False,
+            "scope_id": "default",
+            "error": str(
+                raw.get("error") if isinstance(raw, dict) else "vocabulary_fetch_failed"
+            )[:120],
+            "message": str(
+                raw.get("message") if isinstance(raw, dict) else "领域词表获取失败"
+            )[:200],
+        }
+    terms = list(raw.get("terms") or [])
+    total = int(raw.get("total") if raw.get("total") is not None else len(terms))
+    out_limit = BaseProvider._normalize_vocab_limit(raw.get("limit") if raw.get("limit") is not None else eff_limit)
+    return {
+        "ok": True,
+        "terms": terms,
+        "count": len(terms),
+        "total": total,
+        "limit": out_limit,
+        "truncated": bool(raw.get("truncated", len(terms) < total)),
+        "scope_id": str(raw.get("scope_id") or "default"),
+    }
+
+
+@mcp.resource(
+    "warehouse://vocabulary",
+    name="domain_vocabulary",
+    description="当前租户/仓库只读物料词表（默认 Top 80，供 ASR 热词偏置）",
+    mime_type="application/json",
+)
+async def domain_vocabulary_resource() -> str:
+    payload = await asyncio.to_thread(_domain_vocabulary_resource_payload, 80)
+    return json.dumps(payload, ensure_ascii=False)
+
+
+@mcp.resource(
+    "warehouse://vocabulary/{limit}",
+    name="domain_vocabulary_limited",
+    description="当前租户/仓库只读物料词表（按 limit 截断，供 ASR 热词偏置）",
+    mime_type="application/json",
+)
+async def domain_vocabulary_limited_resource(limit: int) -> str:
+    payload = await asyncio.to_thread(_domain_vocabulary_resource_payload, limit)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 # 启动服务器

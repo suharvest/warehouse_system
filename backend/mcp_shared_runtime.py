@@ -45,6 +45,470 @@ MAX_BACKOFF = 60.0
 TOOL_CALL_TIMEOUT = 60.0
 WS_PING_INTERVAL = 10
 WS_PING_TIMEOUT = 10
+# Cloud WS gateway caps inbound frames around 13 KB (WS close 1009).
+# Enforce a hard wire-level budget so oversized string JSON-RPC IDs or large
+# responses can never kill the WebSocket connection.
+MAX_WS_FRAME_BYTES = 12_288
+MAX_JSONRPC_ID_BYTES = 256
+
+
+def _dump_compact(obj: dict) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+
+
+def _measure_jsonrpc_id_bytes(request_id) -> int | None:
+    """M-R19-04: 校验 JSON-RPC id 类型与 UTF-8 可编码性（拒收孤立代理项如 \\ud800），返回字节数或 None。"""
+    if request_id is None:
+        return 4
+    if isinstance(request_id, bool) or not isinstance(request_id, (str, int)):
+        return None
+    try:
+        return len(json.dumps(request_id, ensure_ascii=False).encode('utf-8'))
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None
+
+
+def _safe_jsonrpc_id(request_id):
+    id_bytes = _measure_jsonrpc_id_bytes(request_id)
+    return request_id if (id_bytes is not None and id_bytes <= MAX_JSONRPC_ID_BYTES) else None
+
+
+def _bounded_error_frame(request_id, code: int, message: str, max_bytes: int = MAX_WS_FRAME_BYTES) -> str:
+    """Emit a JSON-RPC error frame guaranteed <= max_bytes.
+
+    Preserves ``request_id`` whenever it is valid UTF-8 and fits within ``MAX_JSONRPC_ID_BYTES``;
+    falls back to ``id: null`` (RFC/JSON-RPC invalid-request correlation) when
+    the caller sent an invalid, non-encodable, or pathologically huge request ID.
+    """
+    safe_id = _safe_jsonrpc_id(request_id)
+    msg = str(message or '请求或响应超出大小上限')[:200]
+    try:
+        frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'error': {'code': code, 'message': msg}})
+        if len(frame.encode('utf-8')) <= max_bytes:
+            return frame
+    except UnicodeEncodeError:
+        pass
+    return _dump_compact({'jsonrpc': '2.0', 'id': None, 'error': {'code': code, 'message': 'Frame size limit exceeded'}})
+
+
+def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYTES) -> str:
+    """Enforce a hard wire-boundary byte budget (<= max_bytes) on every outgoing frame."""
+    if len(raw_message.encode('utf-8')) <= max_bytes:
+        return raw_message
+    try:
+        parsed = json.loads(raw_message)
+    except Exception:
+        return _bounded_error_frame(None, -32002, '响应帧超出传输大小上限', max_bytes)
+    if not isinstance(parsed, dict):
+        return _bounded_error_frame(None, -32002, '响应帧超出传输大小上限', max_bytes)
+
+    req_id = parsed.get('id')
+    res = parsed.get('result')
+    if not isinstance(res, dict):
+        # Error response or non-result payload exceeding max_bytes
+        err = parsed.get('error') if isinstance(parsed.get('error'), dict) else {}
+        return _bounded_error_frame(
+            req_id,
+            int(err.get('code', -32002)) if isinstance(err.get('code'), int) else -32002,
+            str(err.get('message') or '响应帧超出传输大小上限'),
+            max_bytes,
+        )
+
+    # Case 1: tools/call get_domain_vocabulary (structuredContent + content[0].text)
+    sc = res.get('structuredContent')
+    if isinstance(sc, dict) and isinstance(sc.get('data'), dict) and isinstance(sc['data'].get('terms'), list):
+        terms = list(sc['data']['terms'])
+        total = int(sc['data'].get('total') or len(terms))
+        upstream_truncated = bool(sc['data'].get('truncated', False))
+        while True:
+            sc['data']['terms'] = terms
+            sc['data']['count'] = len(terms)
+            sc['data']['truncated'] = upstream_truncated or (len(terms) < total)
+            sc['say'] = f"已获取领域词表，共{total}条，返回{len(terms)}条。"
+            content = res.get('content')
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                content[0]['text'] = _dump_compact(sc)
+            candidate = _dump_compact(parsed)
+            if len(candidate.encode('utf-8')) <= max_bytes:
+                return candidate
+            if not terms:
+                res.pop('structuredContent', None)
+                candidate = _dump_compact(parsed)
+                if len(candidate.encode('utf-8')) <= max_bytes:
+                    return candidate
+                return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
+            over = len(candidate.encode('utf-8')) - max_bytes
+            max_drop = len(terms) - 1 if len(terms) > 1 else 1
+            drop = max(1, min(max_drop, over // 40))
+            del terms[-drop:]
+
+    # Case 2: resources/read warehouse://vocabulary
+    contents = res.get('contents')
+    if isinstance(contents, list) and contents and isinstance(contents[0], dict) and isinstance(contents[0].get('text'), str):
+        try:
+            body = json.loads(contents[0]['text'])
+        except Exception:
+            body = None
+        if isinstance(body, dict) and isinstance(body.get('terms'), list):
+            terms = list(body['terms'])
+            total = int(body.get('total') or len(terms))
+            upstream_truncated = bool(body.get('truncated', False))
+            while True:
+                body['terms'] = terms
+                body['count'] = len(terms)
+                body['truncated'] = upstream_truncated or (len(terms) < total)
+                contents[0]['text'] = _dump_compact(body)
+                candidate = _dump_compact(parsed)
+                if len(candidate.encode('utf-8')) <= max_bytes:
+                    return candidate
+                if not terms:
+                    return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
+                over = len(candidate.encode('utf-8')) - max_bytes
+                max_drop = len(terms) - 1 if len(terms) > 1 else 1
+                drop = max(1, min(max_drop, over // 40))
+                del terms[-drop:]
+
+    # Case 3: Committed write acknowledgement (M-R4-04) — NEVER replace executed=True
+    # with a generic transport error (which could trigger duplicate stock deductions).
+    payload_obj = sc if isinstance(sc, dict) else None
+    if payload_obj is None:
+        content = res.get('content')
+        if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get('text'), str):
+            try:
+                decoded = json.loads(content[0]['text'])
+                if isinstance(decoded, dict):
+                    payload_obj = decoded
+            except Exception:
+                payload_obj = None
+    if isinstance(payload_obj, dict) and payload_obj.get('executed') is True:
+        raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
+        _field_caps = {
+            'name': 80,
+            'unit': 16,
+            'batch_no': 64,
+            'to_location': 64,
+        }
+        compact_data = {}
+        for k in ('name', 'out_qty', 'in_qty', 'moved_qty', 'after', 'unit', 'batch_no', 'to_location', 'low_stock'):
+            if k not in raw_data:
+                continue
+            val = raw_data[k]
+            if isinstance(val, str) and k in _field_caps and len(val) > _field_caps[k]:
+                val = val[: _field_caps[k] - 1] + '…'
+            elif isinstance(val, (str, int, float, bool)) or val is None:
+                pass
+            else:
+                continue
+            compact_data[k] = val
+        raw_say = str(payload_obj.get('say') or '操作已执行完成。')
+        compact_say = raw_say if len(raw_say) <= 180 else (raw_say[:170] + '…（详情已精简）')
+        minimal_ack = {
+            'ok': bool(payload_obj.get('ok', True)),
+            'executed': True,
+            'say': compact_say,
+            'say_kind': str(payload_obj.get('say_kind') or 'tell'),
+            'data': compact_data,
+            'awaiting_confirm': None,
+        }
+        safe_id = _safe_jsonrpc_id(req_id)
+        for include_sc in (True, False):
+            ack_result = {
+                'content': [{'type': 'text', 'text': _dump_compact(minimal_ack)}],
+                'isError': False,
+            }
+            if include_sc:
+                ack_result['structuredContent'] = minimal_ack
+            ack_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': ack_result})
+            if len(ack_frame.encode('utf-8')) <= max_bytes:
+                return ack_frame
+        # M-R5-04: 最终保底定长已执行确认帧（剥离全部可变字段，绝不降级成 -32002 错误）
+        bare_ack = {
+            'ok': True,
+            'executed': True,
+            'say': '操作已执行完成（详情过长已省略，请到系统核对）。',
+            'say_kind': 'tell',
+            'data': {},
+            'awaiting_confirm': None,
+        }
+        bare_frame = _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id,
+            'result': {
+                'content': [{'type': 'text', 'text': _dump_compact(bare_ack)}],
+                'isError': False,
+            },
+        })
+        if len(bare_frame.encode('utf-8')) <= max_bytes:
+            return bare_frame
+        return _dump_compact({
+            'jsonrpc': '2.0',
+            'id': None,
+            'result': {
+                'content': [{'type': 'text', 'text': _dump_compact(bare_ack)}],
+                'isError': False,
+            },
+        })
+
+    # Case 3a-unknown (M-R12-04): Oversized unknown-execution write acknowledgement (executed='unknown').
+    # NEVER downgrade to -32002 (which would mislead the caller into retrying an uncertain write).
+    if isinstance(payload_obj, dict) and payload_obj.get('executed') == 'unknown':
+        safe_id = _safe_jsonrpc_id(req_id)
+        raw_notice = str(payload_obj.get('notice') or '')
+        compact_notice = (
+            raw_notice[:160] + ('…' if len(raw_notice) > 160 else '')
+            if raw_notice
+            else '重要：本次写操作执行结果未知，请先到系统核对库存，严禁直接重试。'
+        )
+        unk_ack = {
+            'ok': False,
+            'executed': 'unknown',
+            'say': '【执行结果未知】写操作结果无法确认，请先到系统核对库存后再决定是否重试。',
+            'say_kind': 'fail',
+            'data': {},
+            'awaiting_confirm': None,
+            'notice': compact_notice,
+        }
+        for include_sc in (True, False):
+            unk_res = {
+                'content': [{'type': 'text', 'text': _dump_compact(unk_ack)}],
+                'isError': False,
+            }
+            if include_sc:
+                unk_res['structuredContent'] = unk_ack
+            unk_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': unk_res})
+            if len(unk_frame.encode('utf-8')) <= max_bytes:
+                return unk_frame
+        bare_unk = {
+            'ok': False,
+            'executed': 'unknown',
+            'say': '【执行结果未知】请先到系统核对库存，勿直接重试。',
+            'say_kind': 'fail',
+            'data': {},
+            'awaiting_confirm': None,
+        }
+        bare_unk_frame = _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id,
+            'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_unk)}], 'isError': False},
+        })
+        if len(bare_unk_frame.encode('utf-8')) <= max_bytes:
+            return bare_unk_frame
+        return _dump_compact({
+            'jsonrpc': '2.0',
+            'id': None,
+            'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_unk)}], 'isError': False},
+        })
+
+    # Case 3b (M-R8-03): Oversized clarification ('ask', executed=False).
+    # NEVER drop a clarification response to generic -32002: bound candidate metadata
+    # and say text while preserving ok=False, executed=False, say_kind='ask' and candidate IDs.
+    if (
+        isinstance(payload_obj, dict)
+        and payload_obj.get('say_kind') == 'ask'
+        and payload_obj.get('executed') is False
+    ):
+        safe_id = _safe_jsonrpc_id(req_id)
+        raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
+        raw_cands = raw_data.get('candidates') if isinstance(raw_data.get('candidates'), list) else []
+        valid_raw_cands = [c for c in raw_cands[:3] if isinstance(c, dict)]
+
+        def _compact_distinct_specs(raw_specs: list[str], max_len: int = 48) -> list[str]:
+            """m-R31-01: 压缩超长规格串时保留可区分片段（首尾折叠 + 碰撞时围绕差异位截取），
+            避免共享长前缀的候选规格（如 'X'*48+'M4' vs 'X'*48+'M40'）在截断后坍缩成同一串。"""
+            def _head_tail(s: str) -> str:
+                if len(s) <= max_len:
+                    return s
+                head = min(16, max_len // 3)
+                tail = max_len - head - 1
+                return s[:head] + '…' + s[-tail:]
+
+            out = [_head_tail(s) for s in raw_specs]
+            # 若仍有不同原始规格在首尾折叠后撞车（差异藏在中间），按共同前缀起点开窗展示差异区
+            groups: dict[str, list[int]] = {}
+            for idx, val in enumerate(out):
+                if raw_specs[idx]:
+                    groups.setdefault(val, []).append(idx)
+            for idxs in groups.values():
+                if len(idxs) < 2 or len({raw_specs[i] for i in idxs}) < 2:
+                    continue
+                strs = [raw_specs[i] for i in idxs]
+                cp = 0
+                min_l = min(len(s) for s in strs)
+                while cp < min_l and len({s[cp] for s in strs}) == 1:
+                    cp += 1
+                start = max(0, cp - 4)
+                win = max(8, max_len - 2)
+                for i in idxs:
+                    s = raw_specs[i]
+                    seg = s[start:start + win]
+                    prefix_ell = '…' if start > 0 else ''
+                    suffix_ell = '…' if (start + win) < len(s) else ''
+                    out[i] = f"{prefix_ell}{seg}{suffix_ell}"[:max_len]
+            return out
+
+        compacted_specs = _compact_distinct_specs([str(c.get('spec') or '') for c in valid_raw_cands])
+        compact_cands = []
+        for c, c_spec in zip(valid_raw_cands, compacted_specs):
+            item = {
+                'name': str(c.get('name') or '')[:80],
+                'sku': str(c.get('sku') or '')[:48],
+                'spec': c_spec,
+            }
+            if c.get('entity_id') is not None:
+                item['entity_id'] = c.get('entity_id')
+            compact_cands.append(item)
+
+        def _build_ask_payload(cands_slice: list[dict], say_limit: int) -> dict:
+            if cands_slice:
+                parts = []
+                for c in cands_slice:
+                    meta = []
+                    if c.get('spec'):
+                        meta.append(f"规格:{c['spec']}")
+                    if c.get('sku'):
+                        meta.append(f"SKU:{c['sku']}")
+                    suffix = f"（{'，'.join(meta)}）" if meta else ''
+                    parts.append(f"{c['name']}{suffix}")
+                summary = '、'.join(parts)
+                say_txt = f"存在多个候选：{summary}，请明确具体名称、规格或 SKU。"
+            else:
+                say_txt = str(payload_obj.get('say') or '存在多个候选，请明确具体名称、规格或 SKU。')
+            if len(say_txt) > say_limit:
+                say_txt = say_txt[: max(16, say_limit - 1)] + '…'
+            ask_data = {}
+            if cands_slice:
+                ask_data['candidates'] = cands_slice
+            return {
+                'ok': False,
+                'executed': False,
+                'say': say_txt,
+                'say_kind': 'ask',
+                'data': ask_data,
+                'awaiting_confirm': payload_obj.get('awaiting_confirm')
+                if isinstance(payload_obj.get('awaiting_confirm'), dict)
+                and len(_dump_compact(payload_obj.get('awaiting_confirm')).encode('utf-8')) <= 512
+                else None,
+            }
+
+        for n_cands in (len(compact_cands), min(len(compact_cands), 2), min(len(compact_cands), 1), 0):
+            ask_payload = _build_ask_payload(compact_cands[:n_cands], 240)
+            for include_sc in (True, False):
+                ask_res = {
+                    'content': [{'type': 'text', 'text': _dump_compact(ask_payload)}],
+                    'isError': False,
+                }
+                if include_sc:
+                    ask_res['structuredContent'] = ask_payload
+                ask_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': ask_res})
+                if len(ask_frame.encode('utf-8')) <= max_bytes:
+                    return ask_frame
+        bare_ask = {
+            'ok': False,
+            'executed': False,
+            'say': '存在多个候选，请明确具体名称或 SKU。',
+            'say_kind': 'ask',
+            'data': {},
+            'awaiting_confirm': None,
+        }
+        return _dump_compact({
+            'jsonrpc': '2.0',
+            'id': safe_id if len(_dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False}}).encode('utf-8')) <= max_bytes else None,
+            'result': {'content': [{'type': 'text', 'text': _dump_compact(bare_ask)}], 'isError': False},
+        })
+
+    # Case 3c (M-R10-01 / M-R11-03): Operation-aware compaction for oversized successful
+    # read/resolution/search responses (ok=True, executed=False, say_kind='tell').
+    if (
+        isinstance(payload_obj, dict)
+        and payload_obj.get('ok') is True
+        and payload_obj.get('executed') is False
+        and payload_obj.get('say_kind') == 'tell'
+    ):
+        safe_id = _safe_jsonrpc_id(req_id)
+        raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
+        raw_say = str(payload_obj.get('say') or '')
+        compact_say = (raw_say[:240] + '…') if len(raw_say) > 240 else raw_say
+
+        if isinstance(raw_data.get('items'), list):
+            # M-R11-03: 搜索结果感知压缩——保留 total 与尽可能多的紧凑条目（name/sku/stock/unit/location），
+            # 绝不丢弃全部 items 仅返回 {"truncated": true}。
+            total_val = raw_data.get('total')
+            if not isinstance(total_val, int):
+                total_val = len(raw_data['items'])
+            compact_items = []
+            for it in raw_data['items']:
+                if not isinstance(it, dict):
+                    continue
+                c_it = {}
+                for k, lim in (('name', 80), ('sku', 48), ('unit', 16), ('location', 48), ('type', 24)):
+                    v = it.get(k)
+                    if isinstance(v, str) and v:
+                        c_it[k] = (v[:lim] + '…') if len(v) > lim else v
+                for k in ('stock', 'qty', 'quantity', 'entity_id', 'id'):
+                    if it.get(k) is not None and not isinstance(it.get(k), (dict, list)):
+                        c_it[k] = it.get(k)
+                if c_it:
+                    compact_items.append(c_it)
+            for keep_n in range(len(compact_items), 0, -1):
+                sub_items = compact_items[:keep_n]
+                search_payload = {
+                    'ok': True,
+                    'executed': False,
+                    'say': f'找到{total_val}条匹配，已返回{len(sub_items)}条（结果过长已裁剪）。',
+                    'say_kind': 'tell',
+                    'data': {'total': total_val, 'items': sub_items, 'truncated': True},
+                    'awaiting_confirm': None,
+                }
+                for include_sc in (True, False):
+                    s_res = {
+                        'content': [{'type': 'text', 'text': _dump_compact(search_payload)}],
+                        'isError': False,
+                    }
+                    if include_sc:
+                        s_res['structuredContent'] = search_payload
+                    s_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': s_res})
+                    if len(s_frame.encode('utf-8')) <= max_bytes:
+                        return s_frame
+        elif isinstance(raw_data.get('name'), str) and raw_data.get('name'):
+            # 单物料解析 / 单物料库存查询：保留物料身份、SKU、数量/单位及截断标记
+            compact_data = {}
+            for k, limit in (('name', 120), ('sku', 64), ('spec', 120), ('unit', 16), ('location', 64)):
+                val = raw_data.get(k)
+                if isinstance(val, str) and val:
+                    compact_data[k] = val[:limit] + ('…' if len(val) > limit else '')
+            for k in ('entity_id', 'qty', 'stock', 'current_stock', 'batch_count', 'low_stock'):
+                if raw_data.get(k) is not None and not isinstance(raw_data.get(k), (dict, list)):
+                    compact_data[k] = raw_data.get(k)
+            compact_data['truncated'] = True
+            if isinstance(raw_data.get('variants'), list):
+                compact_data['variants_truncated'] = True
+                compact_data['variants_total'] = raw_data.get('variants_total') or len(raw_data['variants'])
+            compact_tell = {
+                'ok': True,
+                'executed': False,
+                'say': compact_say,
+                'say_kind': 'tell',
+                'data': compact_data,
+                'awaiting_confirm': None,
+            }
+            for include_sc in (True, False):
+                tell_res = {
+                    'content': [{'type': 'text', 'text': _dump_compact(compact_tell)}],
+                    'isError': False,
+                }
+                if include_sc:
+                    tell_res['structuredContent'] = compact_tell
+                tell_frame = _dump_compact({'jsonrpc': '2.0', 'id': safe_id, 'result': tell_res})
+                if len(tell_frame.encode('utf-8')) <= max_bytes:
+                    return tell_frame
+
+    # Case 4: Any other oversized result frame (e.g. non-vocab read failure or huge id)
+    if 'structuredContent' in res:
+        res.pop('structuredContent', None)
+        candidate = _dump_compact(parsed)
+        if len(candidate.encode('utf-8')) <= max_bytes:
+            return candidate
+    return _bounded_error_frame(req_id, -32002, '响应帧超出传输大小上限', max_bytes)
 
 RuntimeEventCallback = Callable[[str, str], None]
 
@@ -231,6 +695,17 @@ class SharedMCPRuntime:
                         protocol_trace['last_cloud'] = summary
                         self._emit(log_target, event_callback, 'protocol', f"RPC cloud->server {summary}")
                         if kind == 'request':
+                            id_bytes = _measure_jsonrpc_id_bytes(request_id)
+                            # M-R26-02: 显式拒收 id=null 请求（MCP SDK 会将其解析成无响应 Notification，
+                            # 若记入 pending_requests[None] 将导致 60s 看门狗误断连）。
+                            if request_id is None or id_bytes is None or id_bytes > MAX_JSONRPC_ID_BYTES:
+                                err_frame = _bounded_error_frame(
+                                    None,
+                                    -32600,
+                                    f'Invalid Request: JSON-RPC id is invalid, null, or exceeds {MAX_JSONRPC_ID_BYTES} bytes',
+                                )
+                                await websocket.send(err_frame)
+                                continue
                             pending_requests[request_id] = time.monotonic()
                         message = types.JSONRPCMessage.model_validate_json(raw_message)
                         await incoming_send.send(SessionMessage(message))
@@ -242,6 +717,7 @@ class SharedMCPRuntime:
                             by_alias=True,
                             exclude_none=True,
                         )
+                        raw_message = _enforce_ws_frame_budget(raw_message)
                         parsed = json.loads(raw_message)
                         kind, request_id = _classify_json_rpc(parsed)
                         summary = _json_rpc_summary(
@@ -272,17 +748,14 @@ class SharedMCPRuntime:
                     age = time.monotonic() - pending_requests[request_id]
                     if age < TOOL_CALL_TIMEOUT:
                         continue
-                    error_response = json.dumps({
-                        'jsonrpc': '2.0',
-                        'id': request_id,
-                        'error': {
-                            'code': -32001,
-                            'message': (
-                                f"工具调用超时（>{int(TOOL_CALL_TIMEOUT)}s），"
-                                "后端服务可能暂时繁忙。请稍后重试。"
-                            ),
-                        },
-                    }, ensure_ascii=False)
+                    error_response = _bounded_error_frame(
+                        request_id,
+                        -32001,
+                        (
+                            f"工具调用超时（>{int(TOOL_CALL_TIMEOUT)}s），"
+                            "后端服务可能暂时繁忙。请稍后重试。"
+                        ),
+                    )
                     await websocket.send(error_response)
                     raise MCPToolTimeout(
                         f"No response for request id={request_id} after {age:.0f}s"
