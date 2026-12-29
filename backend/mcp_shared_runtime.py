@@ -310,14 +310,49 @@ def _enforce_ws_frame_budget(raw_message: str, max_bytes: int = MAX_WS_FRAME_BYT
         safe_id = _safe_jsonrpc_id(req_id)
         raw_data = payload_obj.get('data') if isinstance(payload_obj.get('data'), dict) else {}
         raw_cands = raw_data.get('candidates') if isinstance(raw_data.get('candidates'), list) else []
+        valid_raw_cands = [c for c in raw_cands[:3] if isinstance(c, dict)]
+
+        def _compact_distinct_specs(raw_specs: list[str], max_len: int = 48) -> list[str]:
+            """m-R31-01: 压缩超长规格串时保留可区分片段（首尾折叠 + 碰撞时围绕差异位截取），
+            避免共享长前缀的候选规格（如 'X'*48+'M4' vs 'X'*48+'M40'）在截断后坍缩成同一串。"""
+            def _head_tail(s: str) -> str:
+                if len(s) <= max_len:
+                    return s
+                head = min(16, max_len // 3)
+                tail = max_len - head - 1
+                return s[:head] + '…' + s[-tail:]
+
+            out = [_head_tail(s) for s in raw_specs]
+            # 若仍有不同原始规格在首尾折叠后撞车（差异藏在中间），按共同前缀起点开窗展示差异区
+            groups: dict[str, list[int]] = {}
+            for idx, val in enumerate(out):
+                if raw_specs[idx]:
+                    groups.setdefault(val, []).append(idx)
+            for idxs in groups.values():
+                if len(idxs) < 2 or len({raw_specs[i] for i in idxs}) < 2:
+                    continue
+                strs = [raw_specs[i] for i in idxs]
+                cp = 0
+                min_l = min(len(s) for s in strs)
+                while cp < min_l and len({s[cp] for s in strs}) == 1:
+                    cp += 1
+                start = max(0, cp - 4)
+                win = max(8, max_len - 2)
+                for i in idxs:
+                    s = raw_specs[i]
+                    seg = s[start:start + win]
+                    prefix_ell = '…' if start > 0 else ''
+                    suffix_ell = '…' if (start + win) < len(s) else ''
+                    out[i] = f"{prefix_ell}{seg}{suffix_ell}"[:max_len]
+            return out
+
+        compacted_specs = _compact_distinct_specs([str(c.get('spec') or '') for c in valid_raw_cands])
         compact_cands = []
-        for c in raw_cands[:3]:
-            if not isinstance(c, dict):
-                continue
+        for c, c_spec in zip(valid_raw_cands, compacted_specs):
             item = {
                 'name': str(c.get('name') or '')[:80],
                 'sku': str(c.get('sku') or '')[:48],
-                'spec': str(c.get('spec') or '')[:48],
+                'spec': c_spec,
             }
             if c.get('entity_id') is not None:
                 item['entity_id'] = c.get('entity_id')

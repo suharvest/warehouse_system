@@ -1061,3 +1061,50 @@ class TestReviewFindings:
         _item_cache.get(p3._cache_key()).last_refresh_attempt -= 60.0
         hit3b, err3b = p3._locate("m4", fuzzy=False)
         assert err3b is None and hit3b["code"] == "m4"
+
+        # 4) M-R31-01: 缓存中次要 spec 字段恰等于 'm4'（code='M4', name='Bolt', spec='m4'），
+        # 上游新增 code='m4', name='Washer', spec='flat'：
+        # 无论 fuzzy=False 或 fuzzy=True 均不得以 spec 跳过刷新，且刷新失败/受抑制时 fail-closed。
+        class _FailToggleP(LocalMatchMixin):
+            MATCH = MatchConfig(fields={"name": "name", "code": "code", "spec": "spec"})
+            CACHE_TTL = 3600
+
+            def __init__(self, tenant, items_ref):
+                self.config = {"api_base_url": "http://t", "external_tenant_id": tenant}
+                self._items_ref = items_ref
+                self.fail = False
+
+            def _fetch_items(self):
+                if self.fail:
+                    return None, {"success": False, "error": "timeout", "message": "ERP 超时"}
+                return list(self._items_ref), None
+
+        for mode_fuzzy in (False, True):
+            self._fresh()
+            live_s = [{"name": "Bolt", "code": "M4", "spec": "m4"}]
+            ps = _FailToggleP(f"TSPEC-COLL-{mode_fuzzy}", live_s)
+            assert ps._locate("M4", fuzzy=mode_fuzzy)[0]["code"] == "M4"
+            live_s.append({"name": "Washer", "code": "m4", "spec": "flat"})
+            hit_s, err_s = ps._locate("m4", fuzzy=mode_fuzzy)
+            assert hit_s is None and err_s is not None and err_s["error"] == "ambiguous_name"
+            assert {c["extra"]["sku"] for c in err_s["candidates"]} == {"M4", "m4"}
+
+            # 刷新失败时绝不授权仅靠 spec 匹配的旧缓存 M4
+            self._fresh()
+            live_f = [{"name": "Bolt", "code": "M4", "spec": "m4"}]
+            pf = _FailToggleP(f"TSPEC-FAIL-{mode_fuzzy}", live_f)
+            assert pf._locate("M4", fuzzy=mode_fuzzy)[0]["code"] == "M4"
+            pf.fail = True
+            hit_f, err_f = pf._locate("m4", fuzzy=mode_fuzzy)
+            assert hit_f is None and err_f is not None and err_f["error"] == "timeout"
+
+            # 刷新受防抖抑制时亦绝不授权仅靠 spec 匹配的旧缓存 M4
+            self._fresh()
+            live_d = [{"name": "Bolt", "code": "M4", "spec": "m4"}]
+            pd = _FailToggleP(f"TSPEC-SUPP-{mode_fuzzy}", live_d)
+            assert pd._locate("M4", fuzzy=mode_fuzzy)[0]["code"] == "M4"
+            assert pd._locate("绝不存在", fuzzy=mode_fuzzy)[0] is None
+            assert pd._may_force_refresh() is False
+            live_d.append({"name": "Washer", "code": "m4", "spec": "flat"})
+            hit_d, err_d = pd._locate("m4", fuzzy=mode_fuzzy)
+            assert hit_d is None and err_d is not None and err_d["error"] == "catalog_refresh_suppressed"

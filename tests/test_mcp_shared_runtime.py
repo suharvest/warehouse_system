@@ -1082,7 +1082,42 @@ async def test_domain_vocabulary_face_denied_and_frame_budget_over_mcp_protocol(
         bounded_spec = json.loads(mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_spec))
         spec_body = json.loads(bounded_spec['result']['content'][0]['text'])
         assert spec_body['say_kind'] == 'ask'
-        assert 'M4' in spec_body['say'] and 'M40' in spec_body['say']
+        assert '规格:M4，SKU:BOLT-1' in spec_body['say']
+        assert '规格:M40，SKU:BOLT-1' in spec_body['say']
+
+        # m-R31-01: 共享超长前缀（>48 字符）的两个不同规格（'X'*48+'M4' vs 'X'*48+'M40'）
+        # 压缩后在结构化 candidates 与播报 say 中均须保持可区分，绝不坍缩成同一串。
+        ov_ask_long_spec = {
+            'ok': False,
+            'executed': False,
+            'say': '候选过多：' + ('详' * 4500),
+            'say_kind': 'ask',
+            'data': {
+                'candidates': [
+                    {'name': '六角螺栓', 'sku': 'BOLT-1', 'spec': ('X' * 48) + 'M4', 'entity_id': 1},
+                    {'name': '六角螺栓', 'sku': 'BOLT-1', 'spec': ('X' * 48) + 'M40', 'entity_id': 1},
+                ],
+            },
+            'awaiting_confirm': None,
+        }
+        raw_ov_lspec = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 103,
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps(ov_ask_long_spec, ensure_ascii=False)}],
+                'structuredContent': ov_ask_long_spec,
+                'isError': False,
+            },
+        }, ensure_ascii=False)
+        assert len(raw_ov_lspec.encode('utf-8')) > mcp_shared_runtime.MAX_WS_FRAME_BYTES
+        bounded_lspec = json.loads(mcp_shared_runtime._enforce_ws_frame_budget(raw_ov_lspec))
+        lspec_body = json.loads(bounded_lspec['result']['content'][0]['text'])
+        assert lspec_body['say_kind'] == 'ask'
+        lspecs = [c['spec'] for c in lspec_body['data']['candidates']]
+        assert len(lspecs) == 2 and lspecs[0] != lspecs[1]
+        assert lspecs[0].endswith('M4') and lspecs[1].endswith('M40')
+        assert f"规格:{lspecs[0]}，SKU:BOLT-1" in lspec_body['say']
+        assert f"规格:{lspecs[1]}，SKU:BOLT-1" in lspec_body['say']
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):

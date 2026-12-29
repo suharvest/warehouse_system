@@ -473,6 +473,33 @@ class LocalMatchMixin:
             out.append((score, item))
         return out
 
+    def _is_authoritative_cache_hit(self, query: str, items: list) -> bool:
+        """M-R31-01: 判定缓存命中是否足以跳过强制刷新。
+
+        仅当目标在主标识字段（``code`` 或 ``name``，不含次要 ``spec``）上存在
+        大小写敏感的精确相等，且目标 ``code`` 不与 ``query`` 发生仅大小写差异冲突时，
+        才允许沿用温缓存快路径；仅命中 ``spec`` 或仅大小写折叠命中时一律强制刷新目录。
+        """
+        q_lit = str(query or "").strip()
+        if not q_lit or not items:
+            return False
+        q_cf = q_lit.casefold()
+        code_k = self.MATCH.fields.get("code")
+        name_k = self.MATCH.fields.get("name")
+        for entry in items:
+            it = entry.raw if isinstance(entry, _Indexed) else entry
+            if not isinstance(it, dict):
+                continue
+            code_v = str(it.get(code_k)).strip() if code_k and it.get(code_k) is not None else ""
+            name_v = str(it.get(name_k)).strip() if name_k and it.get(name_k) is not None else ""
+            if code_v and code_v == q_lit:
+                return True
+            if name_v and name_v == q_lit:
+                if code_v and code_v.casefold() == q_cf and code_v != q_lit:
+                    continue
+                return True
+        return False
+
     def _literal_matches(self, query: str, items: list, *, case_sensitive_only: bool = False) -> list:
         """严格字面匹配（供 ``fuzzy=False`` 与缓存权威性校验使用，绝不套用 ITN 或去标点）。
 
@@ -655,13 +682,15 @@ class LocalMatchMixin:
             return fb_item, fb_err
 
         if not fuzzy:
-            exact_lit = self._literal_matches(query, indexed, case_sensitive_only=True)
-            lit = exact_lit if exact_lit else self._literal_matches(query, indexed)
-            # M-R30-01: 缓存中若无大小写敏感的精确字面命中（包括未命中或仅靠 casefold 命中），
-            # 必须先强制权威刷新目录再判定，防止旧缓存的 'M4' 遮蔽新增的精确物料 'm4'。
-            if not exact_lit and from_cache:
+            lit = self._literal_matches(query, indexed)
+            # M-R30-01 / M-R31-01: 缓存中若无主标识（code/name）上的大小写敏感精确命中
+            # （包括未命中、仅靠 casefold 命中、或仅命中次要 spec 字段），
+            # 必须先强制权威刷新目录再判定，防止旧缓存记录（如 code='M4', spec='m4'）
+            # 遮蔽新增精确编码物料 'm4'。
+            has_auth_lit = bool(lit) and self._is_authoritative_cache_hit(query, [it for _, it in lit])
+            if from_cache and not has_auth_lit:
                 if self._may_force_refresh():
-                    logger.info("缓存中无精确字面命中 %r，强制刷新后重试", query)
+                    logger.info("缓存中无主标识精确字面命中 %r，强制刷新后重试", query)
                     fresh, err2, _ = self._load_items(force=True, allow_stale=False)
                     if err2 is not None:
                         return None, {
@@ -676,7 +705,7 @@ class LocalMatchMixin:
                     return None, {
                         "success": False,
                         "error": "catalog_refresh_suppressed",
-                        "message": "ERP 物料目录刷新暂受限，无法确认是否存在精确大小写同名物料，请稍后重试或提供准确编码",
+                        "message": "ERP 物料目录刷新暂受限，无法确认是否存在新增精确编码物料，请稍后重试或提供准确编码",
                     }
             if not lit:
                 err = self._not_found(query)
@@ -690,14 +719,15 @@ class LocalMatchMixin:
 
         ranked = self._dedupe(self._rank(query, indexed) if indexed else [])
 
-        # 缓存里没有**大小写敏感字面精确**命中 → 强制权威刷新一次再判（M-R3-05 / M-R4-01 / M-R7-02 / B-R9-01 / M-R30-01）。
-        # 无论是否覆写 _score()，仅靠 ITN/归一化/大小写折叠得到 1.0 分均不算精确字面命中；
+        # 缓存里没有**主标识（code/name）大小写敏感精确**命中 → 强制权威刷新一次再判
+        # （M-R3-05 / M-R4-01 / M-R7-02 / B-R9-01 / M-R30-01 / M-R31-01）。
+        # 无论是否覆写 _score()，仅靠 ITN/归一化/大小写折叠/次要 spec 字段得到 1.0 分均不算主标识精确命中；
         # 刷新返回空目录时也必须替换旧排序；刷新失败或受防抖/策略抑制时，
-        # 绝不可回退旧缓存授权非精确字面匹配目标（空命中允许走防抖直接返回 not_found）。
+        # 绝不可回退旧缓存授权非主标识精确匹配目标（空命中允许走防抖直接返回 not_found）。
         has_literal_top = (
             bool(ranked)
             and ranked[0][0] >= 0.999
-            and bool(self._literal_matches(query, [ranked[0][1]], case_sensitive_only=True))
+            and self._is_authoritative_cache_hit(query, [ranked[0][1]])
         )
         if from_cache and not has_literal_top:
             if self._may_force_refresh():

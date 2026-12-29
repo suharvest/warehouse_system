@@ -415,7 +415,7 @@ _EN_DASH_RE = re.compile(
 )
 _EN_X_RE = re.compile(
     rf"(?<![A-Za-z0-9])"
-    rf"(?:(?P<prefix_ar>[A-Za-z]{{1,4}})[\s\-]*(?=(?P<a_ar_la>\d))|"
+    rf"(?:(?P<prefix_ar>[A-Za-z]{{1,4}})(?P<psep_ar>[\s\-]*)(?=(?P<a_ar_la>\d))|"
     rf"(?P<prefix>[A-Za-z]{{1,4}})(?P<psep>[\s\-]+))?"
     rf"(?P<a>{_EN_NUM_OR_ARABIC_PAT})\s*(?P<op>by|[xX×])\s*(?P<b>{_EN_NUM_OR_ARABIC_PAT})"
     rf"(?:(?P<unit_sep>\s*)(?P<unit>{_EN_FULL_UNIT_PAT}))?"
@@ -630,7 +630,11 @@ def normalize_en_spoken_specs(text: str) -> str:
 
         unit_out = _EN_UNIT_MAP[unit_raw.lower()] if unit_raw else ""
         if prefix is not None:
-            psep = m.group("psep") or ""
+            psep = (
+                m.group("psep_ar")
+                if m.group("prefix_ar") is not None
+                else (m.group("psep") or "")
+            )
             if not valid_prefix:
                 return f"{prefix}{psep}{a}x{b}{unit_out}"
             return f"{prefix}{a}x{b}{unit_out}"
