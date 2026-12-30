@@ -6711,6 +6711,44 @@ def extract_variants(names: list) -> tuple:
     return common_name, variants
 
 
+def _resolve_import_identifier_keys(sa_conn, values, dialect_name: str) -> Dict[str, Any]:
+    """Map each non-empty identifier string to its DB-exact uniqueness key.
+
+    SQLite TEXT columns default to BINARY (exact codepoint match). MySQL tables
+    use utf8mb4_0900_ai_ci, so we query MySQL's own WEIGHT_STRING(... COLLATE
+    utf8mb4_0900_ai_ci) in batches to match its UCA 9.0.0 unique-index semantics
+    (case, accents, and ignorable format characters such as soft hyphen).
+    """
+    unique_vals = list(dict.fromkeys(v for v in values if v))
+    if not unique_vals or dialect_name != "mysql":
+        return {v: v for v in unique_vals}
+    key_map: Dict[str, Any] = {}
+    for start in range(0, len(unique_vals), 500):
+        chunk = unique_vals[start:start + 500]
+        params = {f"v{i}": v for i, v in enumerate(chunk)}
+        selects = " UNION ALL ".join(
+            f"SELECT {i} AS idx, "
+            f"WEIGHT_STRING(CAST(:v{i} AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_ai_ci) AS wk"
+            for i in range(len(chunk))
+        )
+        for row in sa_conn.execute(text(selects), params).fetchall():
+            key_map[chunk[row.idx]] = bytes(row.wk) if row.wk is not None else chunk[row.idx]
+    return key_map
+
+
+def _is_unique_integrity_error(exc: IntegrityError) -> bool:
+    """Return True only for UNIQUE / Duplicate-entry IntegrityErrors (not FK/NOT NULL)."""
+    orig = getattr(exc, "orig", exc)
+    args = getattr(orig, "args", None)
+    err_code = args[0] if args else None
+    err_text = str(orig)
+    return (
+        err_code == 1062
+        or "UNIQUE constraint failed" in err_text
+        or "Duplicate entry" in err_text
+    )
+
+
 @app.post("/api/materials/import-excel/preview", response_model=ExcelImportPreviewResponse)
 @limiter.limit("10/minute")  # Excel导入速率限制
 async def preview_import_excel(
@@ -6876,6 +6914,8 @@ async def preview_import_excel(
 
     preview_items = []
     new_skus = []
+    seen_new_skus_batch: Dict[str, ImportPreviewItem] = {}  # 批次模式下按 SKU 去重汇总 new_skus / total_new
+    seen_batch_nos: Dict[str, tuple[int, str]] = {}  # 批次模式下追踪同文件内非空批次号，防重复
     new_contacts_set = set()
     seen_skus_simple = set()  # 简化模式下追踪已见SKU，检测同SKU多行
     # {sku: 出现行数}，仅简化模式收集，用于预览告警
@@ -6895,6 +6935,28 @@ async def preview_import_excel(
         contact_tenant_id = resolve_tenant_id_for_write(current_user, wh_id) if wh_id is not None else current_user.tenant_id
         contact_preds_base = list(build_scope_predicates(_t_contacts, contact_tenant_id, None))
         mat_scope_preds = list(build_authorized_scope_predicates(_t_materials, current_user, wh_id))
+        batch_scope_preds = list(build_authorized_scope_predicates(_t_batches, current_user, wh_id))
+        dialect_name = sa_conn.dialect.name
+        if is_batch_mode and dialect_name == "mysql":
+            all_ids = []
+            pre_count = 0
+            for pre_idx, row in enumerate(data_rows, start=2):
+                if not row[col_mapping['sku']]:
+                    continue
+                pre_count += 1
+                if pre_count > MAX_IMPORT_ROWS:
+                    return _error_resp(f"数据行数 ({pre_count}) 超过限制 ({MAX_IMPORT_ROWS}行)")
+                s = _read_cell(row, 'sku')
+                b = _read_cell(row, 'batch_no')
+                if b and len(b) > 64:
+                    return _error_resp(f"第 {pre_idx} 行【批次号】长度 ({len(b)}) 超过 64 个字符限制")
+                if s:
+                    all_ids.append(s)
+                if b:
+                    all_ids.append(b)
+            id_key_map = _resolve_import_identifier_keys(sa_conn, all_ids, dialect_name)
+        else:
+            id_key_map = {}
 
         # 联系方解析辅助
         def resolve_contact(name):
@@ -6942,6 +7004,22 @@ async def preview_import_excel(
 
             variant_val = _read_cell(row, 'variant') or ""
             contact_id, contact_name = resolve_contact(contact_name_val) if contact_name_val else (None, None)
+
+            # 批次模式下，显式非空批次号的合法性与文件内唯一性必须在整行去重之前校验，
+            # 避免两行完全相同的显式批次号被 seen_import_rows 静默吞掉。
+            if is_batch_mode and batch_no_val:
+                if len(batch_no_val) > 64:
+                    return _error_resp(
+                        f"第 {idx} 行【批次号】长度 ({len(batch_no_val)}) 超过 64 个字符限制"
+                    )
+                bn_key = id_key_map.get(batch_no_val, batch_no_val)
+                if bn_key in seen_batch_nos:
+                    first_row, first_sku = seen_batch_nos[bn_key]
+                    return _error_resp(
+                        f"第 {idx} 行【批次号】'{batch_no_val}' 与第 {first_row} 行（SKU: {first_sku}）重复，同一仓库内批次号必须唯一"
+                    )
+                seen_batch_nos[bn_key] = (idx, sku)
+
             row_key = (
                 sku, name, category, unit, safe_stock, location,
                 batch_no_val, variant_val, contact_name_val, import_qty
@@ -6956,6 +7034,7 @@ async def preview_import_excel(
                 select(
                     _t_materials.c.id,
                     _t_materials.c.name,
+                    _t_materials.c.warehouse_id,
                     _sa_func.coalesce(
                         select(_sa_func.sum(_t_batches.c.quantity))
                         .where(and_(
@@ -6974,14 +7053,40 @@ async def preview_import_excel(
                 if material:
                     material_id = material.id
                     if batch_no_val:
-                        # 查找已有批次
-                        batch = sa_conn.execute(
-                            select(_t_batches.c.id, _t_batches.c.quantity)
-                            .where(and_(_t_batches.c.batch_no == batch_no_val,
-                                        _t_batches.c.material_id == material_id))
-                        ).first()
-                        if batch:
-                            current_qty = batch.quantity
+                        # 仅当目标仓库已明确解析（wh_id 非空）时才按全仓维度查跨 SKU 冲突；
+                        # 多仓管理员未选仓预览（wh_id is None）时只匹配当前物料自身批次，避免跨仓误拦截。
+                        if wh_id is not None:
+                            existing_batch = sa_conn.execute(
+                                select(
+                                    _t_batches.c.id,
+                                    _t_batches.c.quantity,
+                                    _t_batches.c.material_id,
+                                    _t_materials.c.sku.label('owner_sku'),
+                                )
+                                .select_from(_t_batches.join(_t_materials, _t_batches.c.material_id == _t_materials.c.id))
+                                .where(and_(
+                                    _t_batches.c.batch_no == batch_no_val,
+                                    *batch_scope_preds,
+                                ))
+                            ).first()
+                            if existing_batch and existing_batch.material_id != material_id:
+                                return _error_resp(
+                                    f"第 {idx} 行【批次号】'{batch_no_val}' 已被同仓库其他物料（SKU: {existing_batch.owner_sku}）占用"
+                                )
+                        else:
+                            existing_batch = sa_conn.execute(
+                                select(
+                                    _t_batches.c.id,
+                                    _t_batches.c.quantity,
+                                    _t_batches.c.material_id,
+                                )
+                                .where(and_(
+                                    _t_batches.c.batch_no == batch_no_val,
+                                    _t_batches.c.material_id == material_id,
+                                ))
+                            ).first()
+                        if existing_batch:
+                            current_qty = existing_batch.quantity
                             difference = import_qty - current_qty
                             if difference > 0:
                                 operation = RecordType.IN.value
@@ -7038,18 +7143,44 @@ async def preview_import_excel(
                             ))
                 else:
                     # 新SKU + 新批次
-                    total_new += 1
+                    if batch_no_val:
+                        if import_qty <= 0:
+                            return _error_resp(f"第 {idx} 行新批次 '{batch_no_val}' 数量必须大于 0：{import_qty}")
+                        # 仅当目标仓库已明确解析（wh_id 非空）时才拦截跨仓/跨 SKU 批次号冲突；
+                        # 多仓管理员未选仓预览（wh_id is None）时无法确定目标仓，留待 confirm 强制选仓后校验。
+                        if wh_id is not None:
+                            conflict_batch = sa_conn.execute(
+                                select(_t_batches.c.id, _t_materials.c.sku.label('owner_sku'))
+                                .select_from(_t_batches.join(_t_materials, _t_batches.c.material_id == _t_materials.c.id))
+                                .where(and_(
+                                    _t_batches.c.batch_no == batch_no_val,
+                                    *batch_scope_preds,
+                                ))
+                            ).first()
+                            if conflict_batch:
+                                return _error_resp(
+                                    f"第 {idx} 行【批次号】'{batch_no_val}' 已被同仓库其他物料（SKU: {conflict_batch.owner_sku}）占用"
+                                )
                     total_in += import_qty
                     new_item = ImportPreviewItem(
                         sku=sku, name=name, category=category, unit=unit,
                         safe_stock=safe_stock, location=location,
                         current_quantity=None, import_quantity=import_qty,
                         difference=import_qty, operation='new', is_new=True,
+                        batch_no=batch_no_val or None,
                         is_batch_new=(import_qty > 0), contact_name=contact_name, contact_id=contact_id,
                         variant=variant_val or None,
                     )
                     preview_items.append(new_item)
-                    new_skus.append(new_item)
+                    sku_key = id_key_map.get(sku, sku)
+                    if sku_key not in seen_new_skus_batch:
+                        total_new += 1
+                        summary_item = new_item.model_copy()
+                        seen_new_skus_batch[sku_key] = summary_item
+                        new_skus.append(summary_item)
+                    else:
+                        seen_new_skus_batch[sku_key].import_quantity += import_qty
+                        seen_new_skus_batch[sku_key].difference += import_qty
             else:
                 # === 简化模式 ===
                 # 同一 SKU 出现多次 → 每行作为新批次（不同位置/联系方）
@@ -7223,18 +7354,55 @@ async def confirm_import_excel(
     # check_warehouse_access ignores its conn parameter (Phase 2b SA Core).
     check_warehouse_access(None, current_user, wh_id)
 
-    # 校验所有导入数量合法性（阻止负库存写入）
+    if len(request.changes) > MAX_IMPORT_ROWS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"数据行数 ({len(request.changes)}) 超过限制 ({MAX_IMPORT_ROWS}行)",
+        )
+
+    # 校验所有导入数量与批次号长度合法性（先拦截超长/非法值，再做 DB 排序键查重）
     for item in request.changes:
         if item.import_quantity < 0:
             raise HTTPException(
                 status_code=400,
                 detail=f"SKU {item.sku} 导入数量不能为负数：{item.import_quantity}",
             )
-        if request.is_batch_mode and not item.is_new and item.is_batch_new and item.import_quantity <= 0:
+        if item.batch_no and len(item.batch_no) > 64:
             raise HTTPException(
                 status_code=400,
-                detail=f"SKU {item.sku} 新批次数量必须大于 0：{item.import_quantity}",
+                detail=f"SKU {item.sku} 批次号长度 ({len(item.batch_no)}) 超过 64 个字符限制",
             )
+        if request.is_batch_mode:
+            if not item.is_new and item.is_batch_new and item.import_quantity <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"SKU {item.sku} 新批次数量必须大于 0：{item.import_quantity}",
+                )
+            if item.is_new and item.batch_no and item.import_quantity <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"SKU {item.sku} 新批次 '{item.batch_no}' 数量必须大于 0：{item.import_quantity}",
+                )
+
+    confirm_dialect_name = get_engine().dialect.name
+    explicit_req_batch_nos = [item.batch_no for item in request.changes if item.batch_no]
+    if request.is_batch_mode and confirm_dialect_name == "mysql" and explicit_req_batch_nos:
+        with get_engine().connect() as _key_conn:
+            confirm_bn_keys = _resolve_import_identifier_keys(
+                _key_conn, explicit_req_batch_nos, confirm_dialect_name
+            )
+    else:
+        confirm_bn_keys = {}
+    if request.is_batch_mode and explicit_req_batch_nos:
+        seen_req_batch_nos = set()
+        for bn in explicit_req_batch_nos:
+            bn_key = confirm_bn_keys.get(bn, bn)
+            if bn_key in seen_req_batch_nos:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"批次号 '{bn}' 在导入请求中重复，同一仓库内批次号必须唯一",
+                )
+            seen_req_batch_nos.add(bn_key)
 
     # 校验所有显式传入的 contact_id 都属于本租户（防止跨租户写入引用）— uses its own SA read.
     target_tenant_for_contacts = resolve_tenant_id_for_write(current_user, wh_id)
@@ -7307,8 +7475,23 @@ async def confirm_import_excel(
 
                 # In-session batch_no allocator. Derive prefix from now_dt so
                 # prefix and initial sequence never straddle local midnight.
+                # Pre-register all explicit batch_nos in the request so auto-allocated
+                # numbers never collide with custom batch_nos in the same import.
                 today_prefix = now_dt.replace(tzinfo=timezone.utc).astimezone(request_tz).strftime('%Y%m%d')
-                allocated_batch_nos = set()
+                tx_dialect_name = sa_conn.dialect.name
+                has_explicit_batch_nos = bool(explicit_req_batch_nos)
+                tx_bn_keys = (
+                    confirm_bn_keys
+                    if tx_dialect_name == "mysql" and confirm_bn_keys
+                    else (
+                        _resolve_import_identifier_keys(sa_conn, explicit_req_batch_nos, tx_dialect_name)
+                        if has_explicit_batch_nos
+                        else {}
+                    )
+                )
+                allocated_batch_nos = {
+                    tx_bn_keys.get(bn, bn) for bn in explicit_req_batch_nos
+                }
                 _next_batch_seq = None  # lazily seeded from the committed max on first use
 
                 def _alloc_batch_no(material_id):
@@ -7330,13 +7513,31 @@ async def confirm_import_excel(
                     while True:
                         candidate = f'{today_prefix}-{_next_batch_seq:03d}'
                         _next_batch_seq += 1
-                        if candidate not in allocated_batch_nos:
-                            allocated_batch_nos.add(candidate)
-                            return candidate
+                        cand_key = (
+                            _resolve_import_identifier_keys(sa_conn, [candidate], tx_dialect_name).get(candidate, candidate)
+                            if (tx_dialect_name == "mysql" and has_explicit_batch_nos)
+                            else candidate
+                        )
+                        if cand_key in allocated_batch_nos:
+                            continue
+                        # 用数据库原生索引与排序规则二次核验是否已存在等价已提交批次号
+                        # （防止先前提交的含不可见字符如软连字符的批号与自动流水号在 MySQL collation 下冲突）。
+                        db_collision = sa_conn.execute(
+                            select(_t_batches.c.id).where(and_(
+                                _t_batches.c.batch_no == candidate,
+                                *batch_scope_preds,
+                            ))
+                        ).first()
+                        if db_collision is not None:
+                            allocated_batch_nos.add(cand_key)
+                            continue
+                        allocated_batch_nos.add(cand_key)
+                        return candidate
 
                 def _create_batch(material_id, quantity, location, contact_id, variant=None, batch_no=None):
                     """创建新批次并返回 batch_id"""
                     bn = batch_no or _alloc_batch_no(material_id)
+                    allocated_batch_nos.add(tx_bn_keys.get(bn, bn))
                     ins_res = sa_conn.execute(
                         insert(_t_batches).values(
                             batch_no=bn, material_id=material_id, quantity=quantity,
@@ -7460,7 +7661,7 @@ async def confirm_import_excel(
                                 material_id = existing_id
 
                             if item.import_quantity > 0:
-                                batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant)
+                                batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant, item.batch_no)
                                 # 单一真相源：不再写 materials.quantity，库存由 batches 派生。
                                 _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新建物料)', batch_id, contact_id)
                                 in_count += 1
@@ -7616,7 +7817,7 @@ async def confirm_import_excel(
                             )
                             material_id = ins_res.inserted_primary_key[0]
                             if item.import_quantity > 0:
-                                batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id)
+                                batch_id = _create_batch(material_id, item.import_quantity, item.location, contact_id, item.variant)
                                 _create_record(material_id, RecordType.IN.value, item.import_quantity, item.reason_category, ' (新建物料)', batch_id, contact_id)
                                 records_created += 1
                             new_count += 1
@@ -7714,6 +7915,19 @@ async def confirm_import_excel(
                                 records_created += 1
 
             break
+        except IntegrityError as exc:
+            if not _is_unique_integrity_error(exc):
+                raise
+            err_text = str(getattr(exc, "orig", exc))
+            if "batch_no" in err_text or "idx_batches_no_wh" in err_text:
+                raise HTTPException(
+                    status_code=409,
+                    detail="批次号冲突：同仓库内存在重复批次号，请检查导入文件后重试",
+                )
+            raise HTTPException(
+                status_code=409,
+                detail="导入数据违反唯一性约束，请检查 SKU 或批次号是否重复后重试",
+            )
         except OperationalError as exc:
             if _is_transient_db_lock_error(exc) and _tx_attempt < 2:
                 continue
